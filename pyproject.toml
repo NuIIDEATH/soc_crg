@@ -1,0 +1,18 @@
+[project]
+name = "soc-crg"
+version = "2.2.0"
+description = "SoC Clock & Reset Generator (CRG) Automation Toolchain"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+    "peakrdl>=1.1",
+    "peakrdl-regblock>=1.0",
+    "peakrdl-uvm>=2.3",
+    "peakrdl-cheader>=1.0",
+    "peakrdl-html>=2.10",
+    "peakrdl-ipxact>=1.1",
+]
+
+[tool.uv]
+package = false

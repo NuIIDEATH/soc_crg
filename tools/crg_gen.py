@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+"""Unified CLI for both Subsystem Owners (single Excel) and Top Owners (multi-Excel).
+
+CSR backend: Open-source PeakRDL (exports standard SystemRDL 2.0 .rdl with SET/CLR
+atomic strobes + PeakRDL build script; optionally runs `peakrdl` via --run-peakrdl).
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+_THIS_DIR = Path(__file__).resolve().parent
+if str(_THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(_THIS_DIR))
+
+from crg_tool.gen_constraints import write_constraint_files, write_full_soc_constraints
+from crg_tool.gen_diagram import write_diagram_files, write_full_soc_diagrams
+from crg_tool.gen_docs import write_docs_files, write_full_soc_overview
+from crg_tool.gen_rdl import write_full_soc_rdl, write_rdl_files
+from crg_tool.gen_rtl import write_full_soc_filelist, write_rtl_files
+from crg_tool.gen_sdc import write_full_soc_sdcs, write_sdc_files
+from crg_tool.gen_sva import write_sva_files
+from crg_tool.graph import AnalyzedCrg, analyze_crg
+from crg_tool.schema import (
+    CrgSpec,
+    SpecValidationError,
+    expand_sub_crgs,
+    export_spec_to_xlsx,
+    spec_to_yaml,
+)
+from crg_tool.soc_stitch import stitch_soc_crgs
+
+
+def _generate_single_crg(
+    crg: AnalyzedCrg,
+    out_dir: Path,
+    hier_prefix: str,
+    crg_lib_rel: str,
+    run_peakrdl: bool,
+) -> list[Path]:
+    written: list[Path] = []
+    written.extend(write_rdl_files(crg, out_dir / "csr", run_peakrdl=run_peakrdl))
+    written.extend(write_rtl_files(crg, out_dir / "rtl", crg_lib_rel=crg_lib_rel))
+    written.extend(write_sdc_files(crg, out_dir / "sdc", hier_prefix=hier_prefix))
+    written.extend(write_constraint_files(crg, out_dir / "constraints", hier_prefix=hier_prefix))
+    written.extend(write_diagram_files(crg, out_dir / "diagram"))
+    written.extend(write_docs_files(crg, out_dir / "docs"))
+    written.extend(write_sva_files(crg, out_dir / "dv"))
+    return written
+
+
+_MINIMAL_INIT_YAML = """# Minimal valid SoC CRG YAML SSOT template (passes `--check-only`)
+schema_version: "2.0"
+
+config:
+  module_name: demo_crg
+  crg_role: TOP
+  subsys_name: DEMO
+  apb_base_addr: "0x0000_0000"
+  apb_addr_width: 12
+  apb_clk_name: clk_apb
+  apb_rst_name: rst_apb_n
+  por_rst_name: por_rst_n
+
+clk_sources:
+  - name: clk_xtal
+    src_type: OSC
+    freq_mhz_max: 24.0
+    duty_cycle: 50.0
+    async_group: grp_xtal
+    description: External crystal oscillator
+
+rst_sources:
+  - name: por_rst_n
+    src_type: POR
+    active_low: true
+    description: Power-on reset
+
+clock_tree:
+  - subsystem: DEMO
+    clk_name: clk_apb
+    clk_src: clk_xtal
+    mux_type: NONE
+    div_type: NONE
+    icg_mode: NONE
+    occ: false
+    export_port: true
+    description: APB CSR clock
+
+reset_tree:
+  - subsystem: DEMO
+    rst_name: rst_apb_n
+    rst_src: por_rst_n
+    sync_clk: clk_apb
+    sync_stages: 2
+    rst_mode: SYNC
+    sw_rst: NONE
+    export_port: true
+    description: APB CSR synchronized reset
+"""
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Generate SystemVerilog CRG RTL (PeakRDL SET/CLR CSR, 4-Mode CBC, DVFS), "
+            "multi-OPP SDC, interactive SVG & Draw.io diagrams, and docs."
+        )
+    )
+    parser.add_argument("excels", nargs="*", type=Path, help="One or more CRG specs (.xlsx, .yaml, or .yml)")
+    parser.add_argument("-o", "--out-dir", type=Path, default=Path("output"), help="Output directory")
+    parser.add_argument(
+        "--no-recurse",
+        action="store_true",
+        help="Do not recursively expand [SUB_CRGS] mounted child specs",
+    )
+    parser.add_argument("--crg-lib-rel", type=str, default="../../crg_lib", help="Relative path to crg_lib")
+    parser.add_argument(
+        "--export-yaml",
+        type=Path,
+        default=None,
+        help="Optional directory to export parsed specs as Git-friendly YAML SSOT (.yaml)",
+    )
+    parser.add_argument(
+        "--export-xlsx",
+        type=Path,
+        default=None,
+        help="Optional directory to export parsed specs as formatted 3-sheet Excel workbooks (.xlsx)",
+    )
+    parser.add_argument(
+        "--run-peakrdl",
+        action="store_true",
+        help="Invoke installed `peakrdl` CLI automatically after generating SystemRDL (.rdl)",
+    )
+    parser.add_argument(
+        "--mux-policy",
+        type=str,
+        choices=["LOCK_MAX", "LOCK_FIRST", "EXPAND", "FORCE_LOCK_MAX", "FORCE_LOCK_FIRST", "FORCE_EXPAND"],
+        default="",
+        help=(
+            "Optional MUX policy override: LOCK_MAX/LOCK_FIRST/EXPAND overrides CONFIG.default_mux_policy "
+            "for blank MUX rows; FORCE_* overrides ALL MUX rows."
+        ),
+    )
+    parser.add_argument("--check-only", action="store_true", help="Run DRC only without writing files")
+    parser.add_argument(
+        "--json-report",
+        action="store_true",
+        help="Emit machine-readable JSON report {\"status\",\"errors\",\"warnings\"} to stdout",
+    )
+    parser.add_argument(
+        "--print-contract",
+        action="store_true",
+        help="Print the CRG LLM YAML SSOT contract (docs/CRG_LLM_YAML_CONTRACT.md) and exit",
+    )
+    parser.add_argument(
+        "--init-yaml",
+        type=Path,
+        default=None,
+        help="Write a minimal valid CRG YAML SSOT template to the given path and exit",
+    )
+    parser.add_argument(
+        "--hier",
+        type=str,
+        default=None,
+        help="Override hierarchy prefix for single-CRG output (use \"\" for bare top-level port SDCs)",
+    )
+    args = parser.parse_args(argv)
+
+    if args.print_contract:
+        contract_path = _THIS_DIR.parent / "docs" / "CRG_LLM_YAML_CONTRACT.md"
+        if contract_path.exists():
+            print(f"# Contract Path: {contract_path}\n")
+            print(contract_path.read_text(encoding="utf-8"))
+        else:
+            print(f"[ERROR] Contract file not found: {contract_path}", file=sys.stderr)
+            return 1
+        return 0
+
+    if args.init_yaml is not None:
+        args.init_yaml.parent.mkdir(parents=True, exist_ok=True)
+        args.init_yaml.write_text(_MINIMAL_INIT_YAML, encoding="utf-8")
+        print(f"[OK] Initialized minimal CRG YAML template at '{args.init_yaml}'.")
+        return 0
+
+    if not args.excels:
+        parser.error("at least one spec file is required unless --print-contract or --init-yaml is used")
+
+    def _log(msg: str) -> None:
+        if not args.json_report:
+            print(msg)
+
+    collected_warnings: list[str] = []
+
+    analyzed: list[AnalyzedCrg] = []
+    raw_specs_by_mod: dict[str, CrgSpec] = {}
+    try:
+      with (contextlib.redirect_stdout(sys.stderr) if args.json_report else contextlib.nullcontext()):
+        for xp in args.excels:
+            raw_spec, expanded_specs, sub_raw_map = expand_sub_crgs(
+                xp,
+                mux_policy=args.mux_policy,
+                recurse=not args.no_recurse,
+            )
+            for mod_k, r_sp in sub_raw_map.items():
+                raw_specs_by_mod.setdefault(mod_k, r_sp)
+            if args.export_yaml is not None:
+                args.export_yaml.mkdir(parents=True, exist_ok=True)
+                y_out = args.export_yaml / f"{raw_spec.config.crg_id}.yaml"
+                y_out.write_text(spec_to_yaml(raw_spec), encoding="utf-8")
+            if args.export_xlsx is not None:
+                args.export_xlsx.mkdir(parents=True, exist_ok=True)
+                x_out = args.export_xlsx / f"{raw_spec.config.crg_id}.xlsx"
+                export_spec_to_xlsx(raw_spec, x_out)
+
+            for spec in expanded_specs:
+                crg = analyze_crg(spec)
+                analyzed.append(crg)
+                cfg = crg.spec.config
+                lplls = sum(1 for s in crg.spec.clk_sources if s.src_type == "LOCAL_PLL")
+                id_tag = f"{cfg.crg_id} [RTL:{cfg.module_name}]" if cfg.instance_name else cfg.module_name
+                _log(
+                    f"[OK] Parsed '{xp}' -> {id_tag} ({cfg.crg_role}/{cfg.subsys_name}): "
+                    f"{len(spec.clk_nodes)} clks, {len(spec.rst_nodes)} rsts, "
+                    f"{lplls} local PLLs, {len(crg.cbc_bindings)} CBCs, "
+                    f"{len(crg.resolved_modes)} modes, {len(crg.registers)} RDL regs"
+                )
+
+        if len(analyzed) == 1:
+            crg = analyzed[0]
+            collected_warnings.extend(crg.warnings)
+            for w in crg.warnings:
+                _log(f"[WARN] {w}")
+            if args.check_only:
+                pass
+            else:
+                hier_ovr = crg.spec.config.hier_instance if args.hier is None else args.hier
+                written = _generate_single_crg(crg, args.out_dir, hier_ovr, args.crg_lib_rel, args.run_peakrdl)
+                _log(f"[OK] Generated {len(written)} files under '{args.out_dir}'.")
+        else:
+            soc = stitch_soc_crgs(analyzed, entry_crg_id=analyzed[0].spec.config.crg_id)
+            unique_rtl_mods = list(dict.fromkeys(c.spec.config.module_name for c in soc.crgs))
+            _log(
+                f"[OK] Stitched {len(soc.crgs)} CRG instance(s) ({len(unique_rtl_mods)} unique RTL module(s), scope={soc.scope_name}): "
+                f"{len(soc.plls)} PLLs, {len(soc.mode_items)} mode profiles, "
+                f"{len(soc.clock_links)} cross-CRG clks, {len(soc.reset_links)} cross-CRG rsts."
+            )
+            collected_warnings.extend(soc.warnings)
+            for w in soc.warnings:
+                _log(f"[WARN] {w}")
+
+            if not args.check_only:
+                total_written: list[Path] = []
+                sub_lib_rel = (
+                    f"../{args.crg_lib_rel}"
+                    if not Path(args.crg_lib_rel).is_absolute()
+                    else args.crg_lib_rel
+                )
+                generated_mods: set[str] = set()
+                for crg in soc.crgs:
+                    rtl_mod = crg.spec.config.module_name
+                    if rtl_mod in generated_mods:
+                        continue
+                    generated_mods.add(rtl_mod)
+                    mod_dir = args.out_dir / rtl_mod
+                    # Each unique CRG RTL module directory is generated ONCE using canonical pre-expansion spec
+                    block_crg = crg
+                    if crg.spec.config.instance_name and rtl_mod in raw_specs_by_mod:
+                        block_crg = analyze_crg(raw_specs_by_mod[rtl_mod])
+                    total_written.extend(
+                        _generate_single_crg(block_crg, mod_dir, block_crg.spec.config.hier_instance, sub_lib_rel, args.run_peakrdl)
+                    )
+
+                ov_folder = "soc_overview" if not soc.is_partial else f"{soc.scope_name}_overview"
+                ov_dir = args.out_dir / ov_folder
+                total_written.append(write_full_soc_filelist(soc, ov_dir / "rtl", crg_lib_rel=sub_lib_rel))
+                total_written.extend(write_full_soc_rdl(soc, ov_dir / "csr", run_peakrdl=args.run_peakrdl))
+                total_written.extend(write_full_soc_diagrams(soc, ov_dir / "diagram"))
+                total_written.extend(write_full_soc_sdcs(soc, ov_dir / "sdc"))
+                total_written.extend(write_full_soc_constraints(soc, ov_dir / "constraints"))
+                total_written.extend(write_full_soc_overview(soc, ov_dir / "docs"))
+                _log(f"[OK] Generated {len(total_written)} total files under '{args.out_dir}' (including {ov_folder}/).")
+
+      if args.json_report:
+          print(json.dumps({"status": "ok", "errors": [], "warnings": collected_warnings}, indent=2))
+      elif args.check_only:
+          print("[OK] Standalone DRC passed with 0 errors." if len(analyzed) == 1 else "[OK] Cross-CRG DRC passed with 0 errors.")
+      return 0
+
+    except (FileNotFoundError, SpecValidationError, ValueError, subprocess.CalledProcessError) as exc:
+        err_list = list(exc.errors) if isinstance(exc, SpecValidationError) else [str(exc)]
+        if args.json_report:
+            print(json.dumps({"status": "error", "errors": err_list, "warnings": collected_warnings}, indent=2))
+        else:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

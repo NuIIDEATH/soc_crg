@@ -1,0 +1,36 @@
+# Python / uv / virtualenvs
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Generated CRG outputs
+output/
+
+# Verilator / simulation / EDA build artifacts
+obj_dir/
+*.vcd
+*.fst
+*.fsdb
+*.shm/
+*.log
+xcelium.d/
+INCA_libs/
+
+# Office / Excel temporary lock files
+~$*.xlsx
+~$*.xls
+.#*
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/

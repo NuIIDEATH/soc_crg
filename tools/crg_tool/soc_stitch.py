@@ -1,0 +1,1125 @@
+"""Multi-CRG SoC Stitching, Inter-CRG Topological Ordering & Global Cross-Subsystem DRC."""
+
+from __future__ import annotations
+
+import copy
+import sys
+from collections import defaultdict, deque
+from dataclasses import dataclass, field
+
+from .graph import AnalyzedCrg, ResolvedMode, solve_single_mode
+from .schema import OperatingMode, SpecValidationError
+
+
+@dataclass
+class CrossLink:
+    kind: str           # "CLOCK" | "RESET"
+    src_crg: str
+    src_subsys: str
+    src_signal: str
+    dst_crg: str
+    dst_subsys: str
+    dst_signal: str
+    freq_mhz_max: float = 0.0
+    is_shared_root: bool = False  # True when src_signal is an input root (e.g. chip-level por_rst_n), not an output port
+
+
+@dataclass
+class ExternalBoundaryPin:
+    kind: str           # "CLOCK" | "RESET"
+    from_crg: str
+    up_sig: str
+    dst_crg: str
+    dst_subsys: str
+    dst_signal: str
+    freq_mhz_max: float = 0.0
+    active_low: bool = True
+    async_group: str = ""
+
+
+@dataclass
+class PllInventoryItem:
+    crg_module: str
+    subsys_name: str
+    pll_name: str
+    src_type: str
+    ref_clk: str
+    freq_mhz_max: float
+    async_group: str
+    has_lock: bool
+    description: str
+
+
+@dataclass
+class StitchedSoc:
+    crgs: list[AnalyzedCrg]
+    crg_by_mod: dict[str, AnalyzedCrg]
+    clock_links: list[CrossLink]
+    reset_links: list[CrossLink]
+    plls: list[PllInventoryItem]
+    mode_items: list[tuple[str, str, ResolvedMode]]  # (crg_id, subsys, ResolvedMode)
+    warnings: list[str] = field(default_factory=list)
+    scope_name: str = "soc_full"
+    is_partial: bool = False
+    rel_hier_by_crg: dict[str, str] = field(default_factory=dict)
+    rel_block_hier_by_crg: dict[str, str] = field(default_factory=dict)
+    mount_prefix_by_crg: dict[str, str] = field(default_factory=dict)
+    external_clk_ins: list[ExternalBoundaryPin] = field(default_factory=list)
+    external_rst_ins: list[ExternalBoundaryPin] = field(default_factory=list)
+    mode_map: dict[str, dict[str, ResolvedMode]] = field(default_factory=dict)
+    has_bidirectional_links: bool = False
+
+
+def _validate_signal_dag(
+    crgs: list[AnalyzedCrg],
+    clock_links: list[CrossLink],
+    reset_links: list[CrossLink],
+    errors: list[str],
+) -> bool:
+    """Validate that the full cross-CRG signal-level graph (clocks + resets) is a DAG.
+    Allows bidirectional CRG pairs (e.g. Top -> Sub refclk AND Sub -> Top recovered clk / clk_obs_out)
+    while rejecting any true signal-level combinational/clock/reset cycle!
+    """
+    adj: dict[tuple[str, str, str], set[tuple[str, str, str]]] = defaultdict(set)
+    indeg: dict[tuple[str, str, str], int] = {}
+
+    def _add_node(nid: tuple[str, str, str]) -> None:
+        if nid not in indeg:
+            indeg[nid] = 0
+
+    def _add_edge(u: tuple[str, str, str], v: tuple[str, str, str]) -> None:
+        _add_node(u)
+        _add_node(v)
+        if v not in adj[u]:
+            adj[u].add(v)
+            indeg[v] += 1
+
+    for c in crgs:
+        cid = c.spec.config.crg_id
+        for s in c.spec.clk_sources:
+            _add_node(("CLK", cid, s.name))
+            if s.ref_clk and (s.ref_clk in c.clk_sources_map or s.ref_clk in c.clk_nodes_map):
+                _add_edge(("CLK", cid, s.ref_clk), ("CLK", cid, s.name))
+        for n in c.spec.clk_nodes:
+            _add_node(("CLK", cid, n.name))
+            for p in n.parents:
+                _add_edge(("CLK", cid, p), ("CLK", cid, n.name))
+        if c.spec.config.enable_clk_obs and c.clk_obs_sources:
+            _add_node(("CLK", cid, "clk_obs_out"))
+            for obs_s in c.clk_obs_sources:
+                _add_edge(("CLK", cid, obs_s), ("CLK", cid, "clk_obs_out"))
+        for rs in c.spec.rst_sources:
+            _add_node(("RST", cid, rs.name))
+        for rn in c.spec.rst_nodes:
+            _add_node(("RST", cid, rn.name))
+            for p in rn.parents:
+                _add_edge(("RST", cid, p), ("RST", cid, rn.name))
+
+    for lk in clock_links:
+        if lk.src_crg == lk.dst_crg:
+            errors.append(
+                f"Cross-CRG DRC: self-referential CLOCK dependency detected on '{lk.src_crg}.{lk.dst_signal}'"
+            )
+            continue
+        _add_edge(("CLK", lk.src_crg, lk.src_signal), ("CLK", lk.dst_crg, lk.dst_signal))
+
+    for lk in reset_links:
+        if lk.src_crg == lk.dst_crg:
+            errors.append(
+                f"Cross-CRG DRC: self-referential RESET dependency detected on '{lk.src_crg}.{lk.dst_signal}'"
+            )
+            continue
+        _add_edge(("RST", lk.src_crg, lk.src_signal), ("RST", lk.dst_crg, lk.dst_signal))
+
+    q: deque[tuple[str, str, str]] = deque(n for n, d in indeg.items() if d == 0)
+    visited = 0
+    while q:
+        cur = q.popleft()
+        visited += 1
+        for nxt in adj[cur]:
+            indeg[nxt] -= 1
+            if indeg[nxt] == 0:
+                q.append(nxt)
+
+    if visited != len(indeg):
+        stuck_sigs = sorted(f"{cid}.{sig}" for (_, cid, sig), d in indeg.items() if d > 0)
+        stuck_crgs = sorted({cid for (_, cid, _), d in indeg.items() if d > 0})
+        errors.append(
+            f"Cross-CRG DRC: cyclic clock/reset dependency detected across CRG modules {stuck_crgs} "
+            f"(signals: {', '.join(stuck_sigs[:12])})"
+        )
+        return False
+    return True
+
+
+def _topo_order_crgs(
+    crgs: list[AnalyzedCrg],
+    links: list[CrossLink],
+    errors: list[str],
+    *,
+    allow_bidirectional: bool = True,
+) -> tuple[list[AnalyzedCrg], bool]:
+    """Topologically order CRGs from upstream producers to downstream consumers.
+    When signal-level DAG is valid, bidirectional CRG pairs are ordered deterministically (TOP first).
+    """
+    by_mod = {c.spec.config.crg_id: c for c in crgs}
+    adj: dict[str, set[str]] = defaultdict(set)
+    indeg: dict[str, int] = {m: 0 for m in by_mod}
+
+    for lnk in links:
+        if lnk.src_crg == lnk.dst_crg:
+            continue
+        if lnk.dst_crg not in adj[lnk.src_crg]:
+            adj[lnk.src_crg].add(lnk.dst_crg)
+            indeg[lnk.dst_crg] += 1
+
+    def _sort_key(mod: str) -> tuple[int, str]:
+        c = by_mod[mod]
+        return (0 if c.spec.config.crg_role == "TOP" else 1, mod)
+
+    ready = sorted((m for m, d in indeg.items() if d == 0), key=_sort_key)
+    q: deque[str] = deque(ready)
+    result_mods: list[str] = []
+
+    while q:
+        cur = q.popleft()
+        result_mods.append(cur)
+        newly_ready: list[str] = []
+        for nxt in adj[cur]:
+            indeg[nxt] -= 1
+            if indeg[nxt] == 0:
+                newly_ready.append(nxt)
+        if newly_ready:
+            merged = sorted(list(q) + newly_ready, key=_sort_key)
+            q = deque(merged)
+
+    if len(result_mods) != len(by_mod):
+        remaining = sorted(set(by_mod) - set(result_mods), key=_sort_key)
+        if not allow_bidirectional:
+            errors.append(
+                f"Cross-CRG DRC: cyclic clock/reset dependency detected across CRG modules: {remaining}"
+            )
+        result_mods.extend(remaining)
+        return [by_mod[m] for m in result_mods], True
+
+    return [by_mod[m] for m in result_mods], False
+
+
+def stitch_soc_crgs(crgs: list[AnalyzedCrg], *, entry_crg_id: str = "") -> StitchedSoc:
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    initial = sorted(crgs, key=lambda c: (0 if c.spec.config.crg_role == "TOP" else 1, c.spec.config.crg_id))
+
+    def _rtl_sig(ac: AnalyzedCrg) -> tuple[object, ...]:
+        cfg_i = ac.spec.config
+        return (
+            tuple((s.name, s.src_type, s.has_lock) for s in ac.spec.clk_sources),
+            tuple((r.name, r.src_type, r.active_low) for r in ac.spec.rst_sources),
+            tuple(
+                (
+                    n.name, n.cell_type, tuple(n.parents), n.div_min, n.div_max, n.div_default,
+                    n.sw_ctrl, n.icg_sw_ctrl, n.hw_cg, n.hw_clk_ack, n.sync_div_mode,
+                    n.clken_leading, n.default_en, n.dft_bypass, n.export_port, n.sync_group,
+                )
+                for n in ac.spec.clk_nodes
+            ),
+            tuple(
+                (
+                    rn.name, tuple(rn.parents), rn.sync_clk, rn.sync_stages, rn.rst_mode,
+                    tuple(rn.cbc_clks), rn.sw_ctrl, rn.default_deassert, rn.active_low,
+                    rn.dft_bypass, rn.export_port,
+                )
+                for rn in ac.spec.rst_nodes
+            ),
+            tuple(
+                (r.name, r.offset, tuple((f.field_name, f.lsb, f.msb, f.reset_val) for f in r.fields))
+                for r in ac.registers
+            ),
+            cfg_i.apb_addr_width,
+            cfg_i.occ_capture_pulses,
+            cfg_i.cbc_pre_cycles,
+            cfg_i.cbc_hold_cycles,
+            cfg_i.cbc_post_cycles,
+            cfg_i.clk_obs_div_bits,
+            cfg_i.auto_clk_anchor,
+            cfg_i.enable_clk_obs,
+            cfg_i.enable_clk_en_status,
+            cfg_i.enable_rst_status,
+            cfg_i.dft_occ_mode,
+            cfg_i.cdc_sync_stages,
+            cfg_i.default_rst_sync_stages,
+            cfg_i.export_hw_status,
+            cfg_i.apb_clk_name,
+            cfg_i.apb_rst_name,
+            cfg_i.por_rst_name,
+            cfg_i.dft_scan_mode,
+            cfg_i.dft_atpg_mode,
+            cfg_i.dft_atspeed_mode,
+            cfg_i.dft_scan_en,
+            cfg_i.dft_cg_en,
+            cfg_i.dft_rst_bypass,
+            cfg_i.dft_rst_n,
+            cfg_i.dft_scan_clk,
+            cfg_i.dft_occ_bypass,
+            cfg_i.dft_pll_bypass,
+        )
+
+    crg_by_mod: dict[str, AnalyzedCrg] = {}
+    seen_by_rtl_mod: dict[str, AnalyzedCrg] = {}
+    apb_windows: list[tuple[int, int, str]] = []
+    for c in initial:
+        m = c.spec.config.crg_id
+        if m in crg_by_mod:
+            errors.append(f"Duplicate CRG instance/module ID '{m}' across input CRG specs")
+        crg_by_mod[m] = c
+        rtl_mod = c.spec.config.module_name
+        if rtl_mod in seen_by_rtl_mod:
+            prev_c = seen_by_rtl_mod[rtl_mod]
+            if _rtl_sig(prev_c) != _rtl_sig(c):
+                errors.append(
+                    f"Duplicate RTL module_name '{rtl_mod}' across incompatible CRG specs "
+                    f"('{prev_c.spec.config.crg_id}' vs '{m}'): use distinct module_name or reuse via [INSTANCES]"
+                )
+        else:
+            seen_by_rtl_mod[rtl_mod] = c
+        warnings.extend(c.warnings)
+        try:
+            base = int(c.spec.config.apb_base_addr.replace("_", ""), 0)
+            size = 1 << c.spec.config.apb_addr_width
+            apb_windows.append((base, base + size, m))
+        except ValueError:
+            pass
+
+    # Cross-CRG APB base-address aperture overlap DRC
+    apb_windows.sort()
+    for i in range(len(apb_windows) - 1):
+        b0, e0, m0 = apb_windows[i]
+        b1, e1, m1 = apb_windows[i + 1]
+        if b1 < e0:
+            errors.append(
+                f"Cross-CRG APB Overlap: '{m0}' [0x{b0:08X}..0x{e0-1:08X}] overlaps "
+                f"'{m1}' [0x{b1:08X}..0x{e1-1:08X}]"
+            )
+
+    clk_providers: dict[str, list[AnalyzedCrg]] = {}
+    rst_providers: dict[str, list[AnalyzedCrg]] = {}
+    for c in initial:
+        for n in c.spec.clk_nodes:
+            if n.export_port:
+                clk_providers.setdefault(n.name, []).append(c)
+        for s in c.spec.clk_sources:
+            if s.src_type != "TOP_IN":
+                clk_providers.setdefault(s.name, []).append(c)
+        if c.spec.config.enable_clk_obs and c.clk_obs_sources:
+            clk_providers.setdefault("clk_obs_out", []).append(c)
+
+        for rn in c.spec.rst_nodes:
+            if rn.export_port:
+                rst_providers.setdefault(rn.name, []).append(c)
+        for rs in c.spec.rst_sources:
+            if rs.src_type != "TOP_IN":
+                rst_providers.setdefault(rs.name, []).append(c)
+
+    clock_links: list[CrossLink] = []
+    reset_links: list[CrossLink] = []
+    external_clk_ins: list[ExternalBoundaryPin] = []
+    external_rst_ins: list[ExternalBoundaryPin] = []
+    is_partial = bool(initial) and not any(c.spec.config.crg_role == "TOP" for c in initial)
+
+    def _scope_rank(consumer: AnalyzedCrg, provider: AnalyzedCrg) -> tuple[int, int, int, str]:
+        c_path = consumer.spec.config.mount_path.strip("/")
+        c_parent = consumer.spec.config.mount_scope.strip("/")
+        p_path = provider.spec.config.mount_path.strip("/")
+        p_parent = provider.spec.config.mount_scope.strip("/")
+        if c_path and p_path == c_parent:
+            s_rank = 0  # Direct parent
+            depth_neg = 0
+        elif p_parent == c_parent:
+            s_rank = 1  # Same-parent sibling
+            depth_neg = 0
+        elif not p_path or (c_parent and c_parent.startswith(p_path + "/")):
+            s_rank = 2  # Higher ancestor (deeper wins)
+            depth_neg = -(len(p_path.split("/")) if p_path else 0)
+        else:
+            s_rank = 3  # Collateral branch
+            depth_neg = 0
+        r_rank = 0 if provider.spec.config.crg_role == "TOP" else 1
+        return (s_rank, depth_neg, r_rank, provider.spec.config.crg_id)
+
+    def _resolve_from_crg(consumer: AnalyzedCrg, ref: str) -> AnalyzedCrg | None | str:
+        """Resolve from_crg by exact crg_id or scoped mount_id/module_name.
+        Returns AnalyzedCrg if unique, None if not in stitch set, 'SELF' on self-ref, or 'AMBIGUOUS' on conflict.
+        """
+        mod = consumer.spec.config.crg_id
+        exact = crg_by_mod.get(ref)
+        if exact is not None:
+            if exact.spec.config.crg_id == mod:
+                return "SELF"
+            return exact
+        if ref == consumer.spec.config.mount_id or ref == consumer.spec.config.module_name:
+            other_cands = [
+                p for p in initial
+                if p.spec.config.crg_id != mod
+                and (p.spec.config.mount_id == ref or p.spec.config.module_name == ref)
+            ]
+            if not other_cands:
+                return "SELF"
+        cands = [
+            p for p in initial
+            if p.spec.config.crg_id != mod
+            and (p.spec.config.mount_id == ref or p.spec.config.module_name == ref)
+        ]
+        if not cands:
+            return None
+        cands.sort(key=lambda p: _scope_rank(consumer, p))
+        best_rank = _scope_rank(consumer, cands[0])[:3]
+        tied = [p for p in cands if _scope_rank(consumer, p)[:3] == best_rank]
+        if len(tied) > 1:
+            return "AMBIGUOUS"
+        return tied[0]
+
+    for c in initial:
+        mod = c.spec.config.crg_id
+        sub = c.spec.config.subsys_name
+
+        for s in c.spec.clk_sources:
+            if s.src_type != "TOP_IN":
+                continue
+            up_sig = s.src_signal or s.name
+            provider: AnalyzedCrg | None = None
+            if s.from_crg:
+                cand_res = _resolve_from_crg(c, s.from_crg)
+                if cand_res == "SELF":
+                    errors.append(
+                        f"Cross-CRG DRC: {mod} TOP_IN clock '{s.name}' self-references its own CRG '{s.from_crg}'"
+                    )
+                    continue
+                if cand_res == "AMBIGUOUS":
+                    errors.append(
+                        f"Cross-CRG DRC: {mod} TOP_IN clock '{s.name}' from_crg '{s.from_crg}' is ambiguous across scopes"
+                    )
+                    continue
+                if cand_res is None:
+                    if is_partial:
+                        external_clk_ins.append(
+                            ExternalBoundaryPin(
+                                kind="CLOCK",
+                                from_crg=s.from_crg,
+                                up_sig=up_sig,
+                                dst_crg=mod,
+                                dst_subsys=sub,
+                                dst_signal=s.name,
+                                freq_mhz_max=s.freq_mhz_max,
+                                async_group=s.async_group,
+                            )
+                        )
+                    else:
+                        errors.append(f"Cross-CRG DRC: {mod} TOP_IN clock '{s.name}' unknown from_crg '{s.from_crg}'")
+                    continue
+                cand = cand_res
+                if (
+                    (up_sig in cand.clk_nodes_map and cand.clk_nodes_map[up_sig].export_port)
+                    or (up_sig in cand.clk_sources_map and cand.clk_sources_map[up_sig].src_type != "TOP_IN")
+                    or (up_sig == "clk_obs_out" and cand.spec.config.enable_clk_obs and bool(cand.clk_obs_sources))
+                ):
+                    provider = cand
+                else:
+                    errors.append(
+                        f"Cross-CRG DRC: {mod} TOP_IN clock '{s.name}' (upstream '{up_sig}') is not exported by '{s.from_crg}'"
+                    )
+                    continue
+            else:
+                cands = [p for p in clk_providers.get(up_sig, []) if p.spec.config.crg_id != mod]
+                if not cands:
+                    if is_partial:
+                        external_clk_ins.append(
+                            ExternalBoundaryPin(
+                                kind="CLOCK",
+                                from_crg="",
+                                up_sig=up_sig,
+                                dst_crg=mod,
+                                dst_subsys=sub,
+                                dst_signal=s.name,
+                                freq_mhz_max=s.freq_mhz_max,
+                                async_group=s.async_group,
+                            )
+                        )
+                    else:
+                        errors.append(
+                            f"Cross-CRG DRC: {mod} TOP_IN clock '{s.name}' (upstream '{up_sig}') has no matching upstream export"
+                        )
+                    continue
+                cands.sort(key=lambda p: _scope_rank(c, p))
+                if len(cands) > 1 and _scope_rank(c, cands[0])[:3] == _scope_rank(c, cands[1])[:3]:
+                    cand_names = [p.spec.config.crg_id for p in cands]
+                    errors.append(
+                        f"Cross-CRG DRC: {mod} TOP_IN clock '{s.name}' (upstream '{up_sig}') is ambiguous across providers "
+                        f"{cand_names}; specify explicit from_crg"
+                    )
+                    continue
+                provider = cands[0]
+
+            # Guard: cannot import an upstream CLKEN data-enable pulse as a TOP_IN clock
+            if up_sig in provider.clk_nodes_map and provider.clk_nodes_map[up_sig].cell_type == "CLKEN":
+                errors.append(
+                    f"Cross-CRG DRC: {mod} TOP_IN clock '{s.name}' references upstream CLKEN enable pulse "
+                    f"'{up_sig}' in '{provider.spec.config.crg_id}' (CLKEN is a synchronous data enable, not a clock!)"
+                )
+                continue
+
+            is_shared_root = (
+                up_sig != "clk_obs_out"
+                and up_sig not in provider.clk_nodes_map
+                and up_sig in provider.clk_sources_map
+            )
+            if up_sig == "clk_obs_out":
+                up_max = max(
+                    (provider.clk_freq_max.get(cs, 0.0) for cs in provider.clk_obs_sources),
+                    default=s.freq_mhz_max,
+                ) / 2.0
+            else:
+                up_max = provider.clk_freq_max[up_sig]
+            if abs(up_max - s.freq_mhz_max) / max(up_max, 1e-6) > 0.01:
+                warnings.append(
+                    f"Cross-CRG Freq Mismatch: {mod}.{s.name} declares max={s.freq_mhz_max:g} MHz, "
+                    f"but upstream {provider.spec.config.crg_id}.{up_sig} produces max={up_max:g} MHz"
+                )
+            # Check async_group consistency when explicitly declared on both sides
+            up_grps = set(provider.clk_async_groups.get(up_sig, []))
+            if up_grps and s.async_group and s.async_group != f"grp_{s.name}" and s.async_group not in up_grps:
+                warnings.append(
+                    f"Cross-CRG Async Group Mismatch: {mod}.{s.name} declares async_group='{s.async_group}', "
+                    f"upstream {provider.spec.config.crg_id}.{up_sig} has {sorted(up_grps)}"
+                )
+            clock_links.append(
+                CrossLink(
+                    kind="CLOCK",
+                    src_crg=provider.spec.config.crg_id,
+                    src_subsys=provider.spec.config.subsys_name,
+                    src_signal=up_sig,
+                    dst_crg=mod,
+                    dst_subsys=sub,
+                    dst_signal=s.name,
+                    freq_mhz_max=up_max,
+                    is_shared_root=is_shared_root,
+                )
+            )
+
+        for rs in c.spec.rst_sources:
+            if rs.src_type != "TOP_IN":
+                continue
+            up_sig = rs.src_signal or rs.name
+            provider = None
+            if rs.from_crg:
+                cand_res = _resolve_from_crg(c, rs.from_crg)
+                if cand_res == "SELF":
+                    errors.append(
+                        f"Cross-CRG DRC: {mod} TOP_IN reset '{rs.name}' self-references its own CRG '{rs.from_crg}'"
+                    )
+                    continue
+                if cand_res == "AMBIGUOUS":
+                    errors.append(
+                        f"Cross-CRG DRC: {mod} TOP_IN reset '{rs.name}' from_crg '{rs.from_crg}' is ambiguous across scopes"
+                    )
+                    continue
+                if cand_res is None:
+                    if is_partial:
+                        external_rst_ins.append(
+                            ExternalBoundaryPin(
+                                kind="RESET",
+                                from_crg=rs.from_crg,
+                                up_sig=up_sig,
+                                dst_crg=mod,
+                                dst_subsys=sub,
+                                dst_signal=rs.name,
+                                active_low=rs.active_low,
+                            )
+                        )
+                    else:
+                        errors.append(f"Cross-CRG DRC: {mod} TOP_IN reset '{rs.name}' unknown from_crg '{rs.from_crg}'")
+                    continue
+                cand = cand_res
+                if (up_sig in cand.rst_nodes_map and cand.rst_nodes_map[up_sig].export_port) or (
+                    up_sig in cand.rst_sources_map and cand.rst_sources_map[up_sig].src_type != "TOP_IN"
+                ):
+                    provider = cand
+                else:
+                    errors.append(
+                        f"Cross-CRG DRC: {mod} TOP_IN reset '{rs.name}' (upstream '{up_sig}') is not exported by '{rs.from_crg}'"
+                    )
+                    continue
+            else:
+                cands = [p for p in rst_providers.get(up_sig, []) if p.spec.config.crg_id != mod]
+                if not cands:
+                    if is_partial:
+                        external_rst_ins.append(
+                            ExternalBoundaryPin(
+                                kind="RESET",
+                                from_crg="",
+                                up_sig=up_sig,
+                                dst_crg=mod,
+                                dst_subsys=sub,
+                                dst_signal=rs.name,
+                                active_low=rs.active_low,
+                            )
+                        )
+                    else:
+                        errors.append(
+                            f"Cross-CRG DRC: {mod} TOP_IN reset '{rs.name}' (upstream '{up_sig}') has no matching upstream export"
+                        )
+                    continue
+                cands.sort(key=lambda p: _scope_rank(c, p))
+                if len(cands) > 1 and _scope_rank(c, cands[0])[:3] == _scope_rank(c, cands[1])[:3]:
+                    cand_names = [p.spec.config.crg_id for p in cands]
+                    errors.append(
+                        f"Cross-CRG DRC: {mod} TOP_IN reset '{rs.name}' (upstream '{up_sig}') is ambiguous across providers "
+                        f"{cand_names}; specify explicit from_crg"
+                    )
+                    continue
+                provider = cands[0]
+
+            # Cross-CRG reset polarity consistency check
+            is_shared_root = (
+                up_sig not in provider.rst_nodes_map and up_sig in provider.rst_sources_map
+            )
+            if is_shared_root:
+                up_active_low = provider.rst_sources_map[up_sig].active_low
+            else:
+                up_active_low = provider.rst_nodes_map[up_sig].active_low
+            if rs.active_low != up_active_low:
+                errors.append(
+                    f"Cross-CRG Reset Polarity Mismatch: {mod}.{rs.name} has active_low={rs.active_low}, "
+                    f"but upstream {provider.spec.config.crg_id}.{up_sig} has active_low={up_active_low}"
+                )
+                continue
+
+            reset_links.append(
+                CrossLink(
+                    kind="RESET",
+                    src_crg=provider.spec.config.crg_id,
+                    src_subsys=provider.spec.config.subsys_name,
+                    src_signal=up_sig,
+                    dst_crg=mod,
+                    dst_subsys=sub,
+                    dst_signal=rs.name,
+                    is_shared_root=is_shared_root,
+                )
+            )
+
+    # Validate signal-level DAG (allows bidirectional CRG pairs when signal graph is acyclic!)
+    sig_dag_ok = _validate_signal_dag(initial, clock_links, reset_links, errors)
+    ordered, has_bidir = _topo_order_crgs(
+        initial, clock_links + reset_links, errors, allow_bidirectional=sig_dag_ok
+    )
+
+    # Cross-CRG DFT broadcast port name consistency check (Phase 2 Block 3)
+    if len(ordered) > 1:
+        ref_cfg = ordered[0].spec.config
+        dft_port_fields = (
+            "dft_scan_clk", "dft_scan_mode", "dft_atpg_mode", "dft_atspeed_mode",
+            "dft_scan_en", "dft_cg_en", "dft_occ_bypass", "dft_pll_bypass",
+            "dft_rst_bypass", "dft_rst_n",
+        )
+        for c_dft in ordered[1:]:
+            c_cfg = c_dft.spec.config
+            mismatches = [
+                f"{fn}: '{getattr(ref_cfg, fn)}' vs '{getattr(c_cfg, fn)}'"
+                for fn in dft_port_fields
+                if getattr(ref_cfg, fn) != getattr(c_cfg, fn)
+            ]
+            if mismatches:
+                warnings.append(
+                    f"Cross-CRG DFT Port Mismatch ({ref_cfg.crg_id} vs {c_cfg.crg_id}): "
+                    + "; ".join(mismatches)
+                )
+
+    # Determine deterministic entry CRG (TOP if full stitch, else explicit entry_crg_id or ordered[0])
+    if not is_partial:
+        entry_crg = next((c for c in ordered if c.spec.config.crg_role == "TOP"), ordered[0] if ordered else None)
+    elif entry_crg_id and entry_crg_id in crg_by_mod:
+        entry_crg = crg_by_mod[entry_crg_id]
+    else:
+        entry_crg = ordered[0] if ordered else None
+
+    # Build recursive Sub Modes mapping helpers (used for both entry-with-modes and subsys-only-modes)
+    by_mpath = {c.spec.config.mount_path.strip("/"): c for c in ordered if c.spec.config.mount_path.strip("/")}
+    topo_parents_by_dst: dict[str, list[str]] = defaultdict(list)
+    for lk in clock_links + reset_links:
+        if lk.src_crg != lk.dst_crg and lk.src_crg not in topo_parents_by_dst[lk.dst_crg]:
+            topo_parents_by_dst[lk.dst_crg].append(lk.src_crg)
+
+    def _match_sub_crg_key(target_id: str, owner_cid: str) -> tuple[list[AnalyzedCrg], str | None]:
+        pool = [ch for ch in ordered if ch.spec.config.crg_id != owner_cid]
+        for pred in (
+            lambda ch: ch.spec.config.crg_id == target_id,
+            lambda ch: ch.spec.config.mount_id == target_id,
+            lambda ch: ch.spec.config.module_name == target_id,
+        ):
+            m = [ch for ch in pool if pred(ch)]
+            if m:
+                return m, None
+        m_sub = [ch for ch in pool if ch.spec.config.subsys_name.upper() == target_id.upper()]
+        if len(m_sub) == 1:
+            return m_sub, None
+        if len(m_sub) > 1:
+            cids = ", ".join(ch.spec.config.crg_id for ch in m_sub)
+            return [], (
+                f"ambiguous subsys_name '{target_id}' matches multiple CRGs [{cids}]; "
+                f"use crg_id or mount_id instead"
+            )
+        return [], None
+
+    def _lookup_explicit_mode(sub_modes: dict[str, str], child_c: AnalyzedCrg, owner_cid: str) -> str | None:
+        cid_ch = child_c.spec.config.crg_id
+        for key_cand in (cid_ch, child_c.spec.config.mount_id, child_c.spec.config.module_name):
+            if key_cand and key_cand in sub_modes:
+                return sub_modes[key_cand]
+        sub_u = child_c.spec.config.subsys_name.upper()
+        for k, v in sub_modes.items():
+            if k.upper() == sub_u:
+                matched, _ = _match_sub_crg_key(k, owner_cid)
+                if len(matched) == 1 and matched[0].spec.config.crg_id == cid_ch:
+                    return v
+        return None
+
+    # Duplicate hier_instance DRC across stitched CRGs (P1-16)
+    seen_hiers: dict[str, str] = {}
+    for c in ordered:
+        hi = c.spec.config.hier_instance.strip("/")
+        cid_c = c.spec.config.crg_id
+        if hi:
+            if hi in seen_hiers:
+                errors.append(
+                    f"Cross-CRG Hierarchy Collision: '{seen_hiers[hi]}' and '{cid_c}' "
+                    f"share identical hier_instance '{hi}'"
+                )
+            else:
+                seen_hiers[hi] = cid_c
+
+    # Validate sub_modes keys on every CRG (even when entry_crg has no [MODES])
+    for c in ordered:
+        cid_c = c.spec.config.crg_id
+        for rm_c in c.resolved_modes:
+            for target_id in rm_c.mode.sub_modes:
+                matched_children, amb_err = _match_sub_crg_key(target_id, cid_c)
+                if amb_err:
+                    errors.append(f"Cross-CRG Sub Modes: {cid_c} mode '{rm_c.mode.name}': {amb_err}")
+                elif not matched_children:
+                    if is_partial:
+                        warnings.append(
+                            f"Cross-CRG Sub Modes: {cid_c} mode '{rm_c.mode.name}' references out-of-scope "
+                            f"sub-CRG '{target_id}' (skipped in partial stitch)"
+                        )
+                    else:
+                        errors.append(
+                            f"Cross-CRG Sub Modes: {cid_c} mode '{rm_c.mode.name}' references unknown sub-CRG '{target_id}'"
+                        )
+
+    mode_map: dict[str, dict[str, ResolvedMode]] = {}
+    if entry_crg is not None and entry_crg.resolved_modes:
+        entry_id = entry_crg.spec.config.crg_id
+        ordered_pos = {c.spec.config.crg_id: idx for idx, c in enumerate(ordered)}
+
+        for rm_entry in entry_crg.resolved_modes:
+            pmode = rm_entry.mode.name
+            mapping: dict[str, ResolvedMode] = {entry_id: rm_entry}
+            # Iterate in topological order so parents always resolve before children (supports 3+ CLI & SUB_CRGS tiers)
+            non_entry = [c for c in ordered if c.spec.config.crg_id != entry_id]
+            for child_c in non_entry:
+                cid = child_c.spec.config.crg_id
+                mscope = child_c.spec.config.mount_scope.strip("/")
+                parent_c = by_mpath.get(mscope) if mscope else None
+                if parent_c is None:
+                    # Fallback for CLI multi-file stitches without mount_scope: use topological upstream parents
+                    up_cands = [
+                        crg_by_mod[pid] for pid in topo_parents_by_dst.get(cid, [])
+                        if pid in mapping
+                    ]
+                    if up_cands:
+                        # Prefer an upstream parent that explicitly names child_c in its active sub_modes,
+                        # else the deepest (latest in topological order) non-entry parent
+                        exp_p = next(
+                            (
+                                p for p in reversed(sorted(up_cands, key=lambda x: ordered_pos.get(x.spec.config.crg_id, -1)))
+                                if _lookup_explicit_mode(mapping[p.spec.config.crg_id].mode.sub_modes, child_c, p.spec.config.crg_id) is not None
+                            ),
+                            None,
+                        )
+                        if exp_p is not None:
+                            parent_c = exp_p
+                        else:
+                            non_root_ups = [p for p in up_cands if p.spec.config.crg_id != entry_id]
+                            parent_c = max(
+                                non_root_ups or up_cands,
+                                key=lambda x: ordered_pos.get(x.spec.config.crg_id, -1),
+                            )
+                    else:
+                        parent_c = entry_crg
+                parent_rm = mapping.get(parent_c.spec.config.crg_id)
+                explicit_m = _lookup_explicit_mode(rm_entry.mode.sub_modes, child_c, entry_id)
+                if explicit_m is None and parent_rm is not None:
+                    explicit_m = _lookup_explicit_mode(
+                        parent_rm.mode.sub_modes, child_c, parent_c.spec.config.crg_id
+                    )
+                if explicit_m is not None:
+                    chosen = next((rm for rm in child_c.resolved_modes if rm.mode.name == explicit_m), None)
+                    if chosen is None:
+                        errors.append(
+                            f"Cross-CRG Sub Modes: {entry_id} mode '{pmode}' maps '{cid}' to missing mode '{explicit_m}'"
+                        )
+                        continue
+                    mapping[cid] = copy.deepcopy(chosen)
+                else:
+                    target_name = parent_rm.mode.name if parent_rm is not None else pmode
+                    chosen = next((rm for rm in child_c.resolved_modes if rm.mode.name == target_name), None)
+                    if chosen is None and target_name != pmode:
+                        chosen = next((rm for rm in child_c.resolved_modes if rm.mode.name == pmode), None)
+                    if chosen is not None:
+                        mapping[cid] = copy.deepcopy(chosen)
+                    else:
+                        # Pass-through inherited mode so 3+ level chains never break
+                        inh_parent_cid = parent_c.spec.config.crg_id
+                        inh_parent_m = parent_rm.mode.name if parent_rm is not None else pmode
+                        inh_mv = parent_rm.mode.voltage_mv if parent_rm is not None else rm_entry.mode.voltage_mv
+                        syn_mode = OperatingMode(
+                            name=pmode,
+                            voltage_mv=inh_mv,
+                            description=f"Inherited from {inh_parent_cid}.{inh_parent_m}",
+                        )
+                        mapping[cid] = solve_single_mode(
+                            child_c.spec,
+                            syn_mode,
+                            child_c.clk_topo_order,
+                            child_c.clk_sources_map,
+                            child_c.clk_nodes_map,
+                            errors,
+                            external_src_freqs=None,
+                            inherited=True,
+                        )
+            mode_map[pmode] = mapping
+
+        # Orphan sub-CRG mode warning check
+        mapped_sub_modes: set[tuple[str, str]] = set()
+        for m_by_crg in mode_map.values():
+            for m_cid, m_rm in m_by_crg.items():
+                if not m_rm.inherited:
+                    mapped_sub_modes.add((m_cid, m_rm.mode.name))
+        for c in ordered:
+            cid_c = c.spec.config.crg_id
+            if cid_c == entry_id:
+                continue
+            for rm_c in c.resolved_modes:
+                if (cid_c, rm_c.mode.name) not in mapped_sub_modes:
+                    wmsg = (
+                        f"Sub-CRG '{cid_c}' mode '{rm_c.mode.name}' is not mapped by any "
+                        f"top-level mode in [MODES].sub_modes"
+                    )
+                    if wmsg not in warnings:
+                        warnings.append(wmsg)
+
+    # Propagate upstream Operating Mode frequencies into downstream TOP_IN clocks (Scheme A re-solve)
+    links_by_dst: dict[str, list[CrossLink]] = defaultdict(list)
+    for lk in clock_links:
+        links_by_dst[lk.dst_crg].append(lk)
+
+    if mode_map:
+        max_iters = (len(clock_links) + len(ordered) + 2) if has_bidir else 1
+        for pmode, m_by_crg in mode_map.items():
+            last_pass_errs: list[str] = []
+            for _pass in range(max_iters):
+                pass_changed = False
+                last_pass_errs = []
+                for dst_c in ordered:
+                    cid = dst_c.spec.config.crg_id
+                    if cid not in m_by_crg:
+                        continue
+                    dst_links = links_by_dst.get(cid, [])
+                    if not dst_links:
+                        continue
+                    ext_freqs: dict[str, float] = {}
+                    for lk in dst_links:
+                        rm_src = m_by_crg.get(lk.src_crg)
+                        if rm_src is None:
+                            continue
+                        src_c = crg_by_mod[lk.src_crg]
+                        src_node = src_c.clk_nodes_map.get(lk.src_signal)
+                        src_ch = src_node.channel_name if (src_node is not None and src_node.channel_name) else lk.src_signal
+                        if lk.src_signal in rm_src.gated_off or src_ch in rm_src.gated_off:
+                            ext_freqs[lk.dst_signal] = 0.0
+                        elif lk.src_signal in rm_src.clk_freqs:
+                            ext_freqs[lk.dst_signal] = rm_src.clk_freqs[lk.src_signal]
+                    if not ext_freqs:
+                        continue
+                    old_rm = m_by_crg[cid]
+                    top_in_changed = any(
+                        (up_f == 0.0)
+                        or abs(up_f - dst_c.clk_sources_map[sig].freq_mhz_max)
+                        > max(1e-4, 1e-4 * dst_c.clk_sources_map[sig].freq_mhz_max)
+                        or abs(up_f - old_rm.clk_freqs.get(sig, dst_c.clk_sources_map[sig].freq_mhz_max))
+                        > max(1e-4, 1e-4 * max(1.0, dst_c.clk_sources_map[sig].freq_mhz_max))
+                        for sig, up_f in ext_freqs.items()
+                        if sig in dst_c.clk_sources_map
+                    )
+                    if top_in_changed or old_rm.inherited:
+                        re_errs: list[str] = []
+                        new_rm = solve_single_mode(
+                            dst_c.spec,
+                            old_rm.mode,
+                            dst_c.clk_topo_order,
+                            dst_c.clk_sources_map,
+                            dst_c.clk_nodes_map,
+                            re_errs,
+                            external_src_freqs=ext_freqs,
+                            inherited=old_rm.inherited,
+                        )
+                        if re_errs:
+                            last_pass_errs.extend(re_errs)
+                        else:
+                            if (
+                                new_rm.clk_freqs != old_rm.clk_freqs
+                                or new_rm.gated_off != old_rm.gated_off
+                                or new_rm.div_overrides != old_rm.div_overrides
+                                or new_rm.mux_locks != old_rm.mux_locks
+                            ):
+                                pass_changed = True
+                            if not old_rm.inherited and (
+                                new_rm.div_overrides != old_rm.div_overrides or new_rm.mux_locks != old_rm.mux_locks
+                            ):
+                                diffs: list[str] = []
+                                for k in sorted(set(old_rm.div_overrides) | set(new_rm.div_overrides)):
+                                    if old_rm.div_overrides.get(k) != new_rm.div_overrides.get(k):
+                                        diffs.append(
+                                            f"{k}: /{old_rm.div_overrides.get(k, '?')}->/{new_rm.div_overrides.get(k, '?')}"
+                                        )
+                                for k in sorted(set(old_rm.mux_locks) | set(new_rm.mux_locks)):
+                                    if old_rm.mux_locks.get(k) != new_rm.mux_locks.get(k):
+                                        op = old_rm.mux_locks[k][1] if k in old_rm.mux_locks else "auto"
+                                        np_ = new_rm.mux_locks[k][1] if k in new_rm.mux_locks else "auto"
+                                        diffs.append(f"{k}: {op}->{np_}")
+                                msg = (
+                                    f"Cross-CRG Mode '{pmode}': {cid} re-solved dividers/muxes against upstream "
+                                    f"TOP_IN freqs ({', '.join(diffs)})"
+                                )
+                                if msg not in warnings:
+                                    warnings.append(msg)
+                            m_by_crg[cid] = new_rm
+                if not pass_changed:
+                    break
+            errors.extend(last_pass_errs)
+
+    if errors:
+        raise SpecValidationError(errors)
+
+    # Compute scope_name, LCA-based relative hierarchy paths, and mount prefixes
+    scope_name = entry_crg.spec.config.crg_id if is_partial and entry_crg is not None else "soc_full"
+    lca_str = ""
+    if is_partial and ordered:
+        bh_parts_list = [
+            [seg for seg in c.spec.config.block_hier.strip("/").split("/") if seg]
+            for c in ordered
+        ]
+        lca_parts = list(bh_parts_list[0])
+        for parts in bh_parts_list[1:]:
+            k = 0
+            while k < len(lca_parts) and k < len(parts) and lca_parts[k] == parts[k]:
+                k += 1
+            lca_parts = lca_parts[:k]
+        lca_str = "/".join(lca_parts)
+
+    def _strip_lca(path_val: str) -> str:
+        p = path_val.strip("/")
+        if not lca_str:
+            return p
+        if p == lca_str:
+            return ""
+        if p.startswith(lca_str + "/"):
+            return p[len(lca_str) + 1 :]
+        return p
+
+    rel_hier_by_crg: dict[str, str] = {}
+    rel_block_hier_by_crg: dict[str, str] = {}
+    mount_prefix_by_crg: dict[str, str] = {}
+    for c in ordered:
+        cid = c.spec.config.crg_id
+        rel_hier_by_crg[cid] = _strip_lca(c.spec.config.hier_instance)
+        rel_block_hier_by_crg[cid] = _strip_lca(c.spec.config.block_hier)
+        mount_prefix_by_crg[cid] = _strip_lca(c.spec.config.mount_prefix)
+
+    if is_partial and (external_clk_ins or external_rst_ins):
+        print(f"[PARTIAL STITCH] scope='{scope_name}' external boundary pins:", file=sys.stderr)
+        for ep in external_clk_ins:
+            src_lbl = f"{ep.from_crg}.{ep.up_sig}" if ep.from_crg else ep.up_sig
+            print(f"  - EXT_CLK: {ep.dst_crg}.{ep.dst_signal} <- {src_lbl} ({ep.freq_mhz_max:g} MHz)", file=sys.stderr)
+        for ep in external_rst_ins:
+            src_lbl = f"{ep.from_crg}.{ep.up_sig}" if ep.from_crg else ep.up_sig
+            pol = "active_low" if ep.active_low else "active_high"
+            print(f"  - EXT_RST: {ep.dst_crg}.{ep.dst_signal} <- {src_lbl} ({pol})", file=sys.stderr)
+
+    if not mode_map:
+        sub_mode_names = list(dict.fromkeys(rm.mode.name for c in ordered for rm in c.resolved_modes))
+        pending_mode_map: dict[str, dict[str, ResolvedMode]] = {}
+        any_mode_changed = False
+        max_sub_iters = (len(clock_links) + len(ordered) + 2) if has_bidir else 1
+        for mname in sub_mode_names:
+            m_entries: dict[str, ResolvedMode] = {}
+            last_sub_errs: list[str] = []
+            for _pass in range(max_sub_iters):
+                pass_changed = False
+                last_sub_errs = []
+                for dst_c in ordered:
+                    cid = dst_c.spec.config.crg_id
+                    dst_links = links_by_dst.get(cid, [])
+                    upstream_cids = set(topo_parents_by_dst.get(cid, [])) | {lk.src_crg for lk in dst_links}
+                    # Check if an already-resolved topological upstream parent explicitly maps dst_c via sub_modes
+                    explicit_sub_m: str | None = None
+                    explicit_owner = ""
+                    for up_cid in upstream_cids:
+                        if up_cid == cid or up_cid not in m_entries:
+                            continue
+                        up_rm = m_entries[up_cid]
+                        em = _lookup_explicit_mode(up_rm.mode.sub_modes, dst_c, up_cid)
+                        if em is not None:
+                            explicit_sub_m = em
+                            explicit_owner = up_cid
+                    if explicit_sub_m is not None:
+                        rm_orig = next((rm for rm in dst_c.resolved_modes if rm.mode.name == explicit_sub_m), None)
+                        if rm_orig is None:
+                            last_sub_errs.append(
+                                f"Cross-CRG Sub Modes: {explicit_owner} mode '{mname}' maps '{cid}' to missing mode '{explicit_sub_m}'"
+                            )
+                            continue
+                        any_mode_changed = True
+                    else:
+                        rm_orig = next((rm for rm in dst_c.resolved_modes if rm.mode.name == mname), None)
+                    ext_freqs: dict[str, float] = {}
+                    for lk in dst_links:
+                        rm_src = m_entries.get(lk.src_crg)
+                        if rm_src is None:
+                            continue
+                        src_c = crg_by_mod[lk.src_crg]
+                        src_node = src_c.clk_nodes_map.get(lk.src_signal)
+                        src_ch = src_node.channel_name if (src_node is not None and src_node.channel_name) else lk.src_signal
+                        if lk.src_signal in rm_src.gated_off or src_ch in rm_src.gated_off:
+                            ext_freqs[lk.dst_signal] = 0.0
+                        elif lk.src_signal in rm_src.clk_freqs:
+                            ext_freqs[lk.dst_signal] = rm_src.clk_freqs[lk.src_signal]
+                    prev_sub_rm = m_entries.get(cid)
+                    top_in_changed = any(
+                        (up_f == 0.0)
+                        or abs(up_f - dst_c.clk_sources_map[sig].freq_mhz_max)
+                        > max(1e-4, 1e-4 * dst_c.clk_sources_map[sig].freq_mhz_max)
+                        or (
+                            prev_sub_rm is not None
+                            and abs(up_f - prev_sub_rm.clk_freqs.get(sig, dst_c.clk_sources_map[sig].freq_mhz_max))
+                            > max(1e-4, 1e-4 * max(1.0, dst_c.clk_sources_map[sig].freq_mhz_max))
+                        )
+                        for sig, up_f in ext_freqs.items()
+                        if sig in dst_c.clk_sources_map
+                    )
+                    if rm_orig is None:
+                        if not top_in_changed:
+                            continue
+                        src_mv = next(
+                            (m_entries[lk.src_crg].mode.voltage_mv for lk in dst_links if lk.src_crg in m_entries),
+                            800,
+                        )
+                        syn_mode = OperatingMode(name=mname, voltage_mv=src_mv, description=f"Inherited mode {mname}")
+                        re_errs: list[str] = []
+                        new_syn = solve_single_mode(
+                            dst_c.spec,
+                            syn_mode,
+                            dst_c.clk_topo_order,
+                            dst_c.clk_sources_map,
+                            dst_c.clk_nodes_map,
+                            re_errs,
+                            external_src_freqs=ext_freqs,
+                            inherited=True,
+                        )
+                        if re_errs:
+                            last_sub_errs.extend(re_errs)
+                        else:
+                            if m_entries.get(cid) != new_syn:
+                                pass_changed = True
+                            m_entries[cid] = new_syn
+                            any_mode_changed = True
+                        continue
+
+                    rm_cur = copy.deepcopy(rm_orig)
+                    if top_in_changed:
+                        re_errs = []
+                        new_rm = solve_single_mode(
+                            dst_c.spec,
+                            rm_cur.mode,
+                            dst_c.clk_topo_order,
+                            dst_c.clk_sources_map,
+                            dst_c.clk_nodes_map,
+                            re_errs,
+                            external_src_freqs=ext_freqs,
+                            inherited=rm_cur.inherited,
+                        )
+                        if re_errs:
+                            last_sub_errs.extend(re_errs)
+                        else:
+                            if new_rm.div_overrides != rm_cur.div_overrides or new_rm.mux_locks != rm_cur.mux_locks:
+                                msg = (
+                                    f"Cross-CRG Mode '{mname}': {cid} re-solved dividers/muxes against "
+                                    f"upstream TOP_IN freqs"
+                                )
+                                if msg not in warnings:
+                                    warnings.append(msg)
+                            rm_cur = new_rm
+                            any_mode_changed = True
+                    if cid not in m_entries or m_entries[cid].clk_freqs != rm_cur.clk_freqs or m_entries[cid].gated_off != rm_cur.gated_off:
+                        pass_changed = True
+                    m_entries[cid] = rm_cur
+                if not pass_changed:
+                    break
+            errors.extend(last_sub_errs)
+            if m_entries:
+                pending_mode_map[mname] = m_entries
+        if errors:
+            raise SpecValidationError(errors)
+        if any_mode_changed:
+            mode_map.update(pending_mode_map)
+
+    plls: list[PllInventoryItem] = []
+    mode_items: list[tuple[str, str, ResolvedMode]] = []
+    for c in ordered:
+        cid = c.spec.config.crg_id
+        for s in c.spec.clk_sources:
+            if s.src_type in {"PLL", "LOCAL_PLL"}:
+                plls.append(
+                    PllInventoryItem(
+                        crg_module=cid,
+                        subsys_name=c.spec.config.subsys_name,
+                        pll_name=s.name,
+                        src_type=s.src_type,
+                        ref_clk=s.ref_clk or "-",
+                        freq_mhz_max=s.freq_mhz_max,
+                        async_group=s.async_group,
+                        has_lock=s.has_lock,
+                        description=s.description,
+                    )
+                )
+        for rm in c.resolved_modes:
+            mode_items.append((cid, c.spec.config.subsys_name, rm))
+
+    return StitchedSoc(
+        crgs=ordered,
+        crg_by_mod=crg_by_mod,
+        clock_links=clock_links,
+        reset_links=reset_links,
+        plls=plls,
+        mode_items=mode_items,
+        warnings=warnings,
+        scope_name=scope_name,
+        is_partial=is_partial,
+        rel_hier_by_crg=rel_hier_by_crg,
+        rel_block_hier_by_crg=rel_block_hier_by_crg,
+        mount_prefix_by_crg=mount_prefix_by_crg,
+        external_clk_ins=external_clk_ins,
+        external_rst_ins=external_rst_ins,
+        mode_map=mode_map,
+        has_bidirectional_links=has_bidir,
+    )

@@ -1,0 +1,443 @@
+#!/usr/bin/env python3
+"""Lightweight IR ABI & Constraint Drift Auditor (`old_ir.yaml` vs `new_ir.yaml`).
+
+Supports both block-level (`crg_block_ir`) and full-chip (`soc_full_crg_ir`) IRs.
+Classifies changes into:
+  - BREAKING     : port/boundary removal or dir/width/polarity drift, CSR offset/bits/reset_val/
+                   singlepulse drift, config APB base/width drift, instance base/width/hier drift,
+                   cross-link removal/rewire, SDC clock max-freq overshoot or async_group drift,
+                   mode removal or voltage drift.
+  - NON-BREAKING : additive ports, registers/fields, instances, cross-links, modes, SDC clocks.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+_THIS_DIR = Path(__file__).resolve().parent
+if str(_THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(_THIS_DIR))
+
+from crg_tool.yaml_io import load_yaml
+
+
+def _index_sdc_clocks(ir: dict[str, Any]) -> dict[tuple[str, str, str], dict[str, Any]]:
+    idx: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for entry in ir.get("sdc_clocks") or []:
+        if not isinstance(entry, dict):
+            continue
+        inst = str(entry.get("crg_instance", ""))
+        node = str(entry.get("node", ""))
+        for clk in entry.get("clocks") or []:
+            if not isinstance(clk, dict):
+                continue
+            sdc_name = str(clk.get("sdc_name", ""))
+            idx[(inst, node, sdc_name)] = clk
+    return idx
+
+
+def _diff_sdc_clocks(
+    old_ir: dict[str, Any],
+    new_ir: dict[str, Any],
+    breaking: list[str],
+    non_breaking: list[str],
+) -> None:
+    old_clks = _index_sdc_clocks(old_ir)
+    new_clks = _index_sdc_clocks(new_ir)
+    for key, oc in old_clks.items():
+        inst, node, sdc_name = key
+        label = f"{inst + ':' if inst else ''}{node}/{sdc_name}"
+        if key not in new_clks:
+            breaking.append(f"sdc_clocks: clock '{label}' removed")
+            continue
+        nc = new_clks[key]
+        old_f = float(oc.get("freq_mhz_max", 0.0) or 0.0)
+        new_f = float(nc.get("freq_mhz_max", 0.0) or 0.0)
+        if new_f > old_f + 1e-6:
+            breaking.append(
+                f"sdc_clocks: '{label}' freq_mhz_max exceeded previous cap ({old_f} -> {new_f} MHz)"
+            )
+        if str(oc.get("async_group", "")) != str(nc.get("async_group", "")):
+            breaking.append(
+                f"sdc_clocks: '{label}' async_group changed ({oc.get('async_group')} -> {nc.get('async_group')})"
+            )
+    for key, nc in new_clks.items():
+        if key not in old_clks:
+            inst, node, sdc_name = key
+            label = f"{inst + ':' if inst else ''}{node}/{sdc_name}"
+            non_breaking.append(f"sdc_clocks: added clock '{label}' ({nc.get('freq_mhz_max')} MHz)")
+
+
+def _diff_block_ir(old_ir: dict[str, Any], new_ir: dict[str, Any]) -> tuple[list[str], list[str]]:
+    breaking: list[str] = []
+    non_breaking: list[str] = []
+
+    # 0. config APB window
+    ocfg = old_ir.get("config") or {}
+    ncfg = new_ir.get("config") or {}
+    if isinstance(ocfg, dict) and isinstance(ncfg, dict):
+        for ck in ("apb_base_addr", "apb_addr_width"):
+            if ck in ocfg and ck in ncfg and str(ocfg[ck]) != str(ncfg[ck]):
+                breaking.append(f"config: '{ck}' changed ({ocfg[ck]} -> {ncfg[ck]})")
+
+    # 1. top_ports ABI
+    old_ports = {str(p["name"]): p for p in (old_ir.get("top_ports") or []) if isinstance(p, dict) and "name" in p}
+    new_ports = {str(p["name"]): p for p in (new_ir.get("top_ports") or []) if isinstance(p, dict) and "name" in p}
+    for pname, op in old_ports.items():
+        if pname not in new_ports:
+            breaking.append(f"top_ports: port '{pname}' removed (was {op.get('direction')}[{op.get('width')}])")
+            continue
+        np = new_ports[pname]
+        if str(op.get("direction")) != str(np.get("direction")):
+            breaking.append(
+                f"top_ports: port '{pname}' direction changed ({op.get('direction')} -> {np.get('direction')})"
+            )
+        if str(op.get("width")) != str(np.get("width")):
+            breaking.append(
+                f"top_ports: port '{pname}' width changed ({op.get('width')} -> {np.get('width')})"
+            )
+        if str(op.get("active_polarity", "")) != str(np.get("active_polarity", "")):
+            breaking.append(
+                f"top_ports: port '{pname}' active_polarity changed ({op.get('active_polarity')} -> {np.get('active_polarity')})"
+            )
+    for pname, np in new_ports.items():
+        if pname not in old_ports:
+            non_breaking.append(f"top_ports: added port '{pname}' ({np.get('direction')}[{np.get('width')}])")
+
+    # 2. registers & bitfields ABI
+    old_regs = {str(r["name"]): r for r in (old_ir.get("registers") or []) if isinstance(r, dict) and "name" in r}
+    new_regs = {str(r["name"]): r for r in (new_ir.get("registers") or []) if isinstance(r, dict) and "name" in r}
+    for rname, oreg in old_regs.items():
+        if rname not in new_regs:
+            breaking.append(f"registers: register '{rname}' removed (was @ {oreg.get('offset')})")
+            continue
+        nreg = new_regs[rname]
+        if str(oreg.get("offset")) != str(nreg.get("offset")):
+            breaking.append(
+                f"registers: '{rname}' offset drifted ({oreg.get('offset')} -> {nreg.get('offset')})"
+            )
+        if str(oreg.get("has_set_clr")) != str(nreg.get("has_set_clr")):
+            breaking.append(
+                f"registers: '{rname}' has_set_clr changed ({oreg.get('has_set_clr')} -> {nreg.get('has_set_clr')})"
+            )
+
+        old_flds = {str(f["name"]): f for f in (oreg.get("fields") or []) if isinstance(f, dict) and "name" in f}
+        new_flds = {str(f["name"]): f for f in (nreg.get("fields") or []) if isinstance(f, dict) and "name" in f}
+        for fname, of in old_flds.items():
+            if fname not in new_flds:
+                breaking.append(f"registers: '{rname}.{fname}' field removed (was {of.get('bits')})")
+                continue
+            nf = new_flds[fname]
+            for fk in ("bits", "reset_val", "is_ro", "singlepulse"):
+                if str(of.get(fk)) != str(nf.get(fk)):
+                    breaking.append(
+                        f"registers: '{rname}.{fname}' {fk} changed ({of.get(fk)} -> {nf.get(fk)})"
+                    )
+        for fname, nf in new_flds.items():
+            if fname not in old_flds:
+                non_breaking.append(f"registers: added field '{rname}.{fname}' ({nf.get('bits')})")
+    for rname, nreg in new_regs.items():
+        if rname not in old_regs:
+            non_breaking.append(f"registers: added register '{rname}' (@ {nreg.get('offset')})")
+
+    # 3. sdc_clocks timing & CDC boundary
+    _diff_sdc_clocks(old_ir, new_ir, breaking, non_breaking)
+
+    # 4. operating modes
+    old_modes = {str(m["name"]): m for m in (old_ir.get("modes") or []) if isinstance(m, dict) and "name" in m}
+    new_modes = {str(m["name"]): m for m in (new_ir.get("modes") or []) if isinstance(m, dict) and "name" in m}
+    for mname, om in old_modes.items():
+        if mname not in new_modes:
+            breaking.append(f"modes: operating mode '{mname}' removed")
+            continue
+        nm = new_modes[mname]
+        if str(om.get("voltage_mv")) != str(nm.get("voltage_mv")):
+            breaking.append(
+                f"modes: operating mode '{mname}' voltage_mv changed ({om.get('voltage_mv')} -> {nm.get('voltage_mv')})"
+            )
+        old_off = {str(c) for c in (om.get("gated_off") or [])}
+        new_off = {str(c) for c in (nm.get("gated_off") or [])}
+        for ch in sorted(new_off - old_off):
+            breaking.append(f"modes: '{mname}' channel '{ch}' newly gated OFF")
+        for ch in sorted(old_off - new_off):
+            breaking.append(f"modes: '{mname}' channel '{ch}' un-gated (was OFF)")
+
+        old_pll_ovr = om.get("pll_overrides") or {}
+        new_pll_ovr = nm.get("pll_overrides") or {}
+        if isinstance(old_pll_ovr, dict) and isinstance(new_pll_ovr, dict):
+            for pll_k, old_pf in old_pll_ovr.items():
+                if pll_k in new_pll_ovr:
+                    of_v = float(old_pf or 0.0)
+                    nf_v = float(new_pll_ovr[pll_k] or 0.0)
+                    if nf_v > of_v + 1e-6:
+                        breaking.append(
+                            f"modes: '{mname}' PLL '{pll_k}' freq exceeded previous cap ({of_v} -> {nf_v} MHz)"
+                        )
+
+        old_chs = {
+            str(r["channel"]): r
+            for r in (om.get("channels") or [])
+            if isinstance(r, dict) and "channel" in r
+        }
+        new_chs = {
+            str(r["channel"]): r
+            for r in (nm.get("channels") or [])
+            if isinstance(r, dict) and "channel" in r
+        }
+        for ch, och in old_chs.items():
+            if ch not in new_chs:
+                continue
+            nch = new_chs[ch]
+            if och.get("off") or nch.get("off"):
+                continue
+            old_f = float(och.get("freq_mhz", 0.0) or 0.0)
+            new_f = float(nch.get("freq_mhz", 0.0) or 0.0)
+            if new_f > old_f + 1e-6:
+                breaking.append(
+                    f"modes: '{mname}.{ch}' freq_mhz exceeded previous cap ({old_f} -> {new_f} MHz)"
+                )
+            elif new_f < old_f - 1e-6:
+                non_breaking.append(
+                    f"modes: '{mname}.{ch}' freq_mhz relaxed ({old_f} -> {new_f} MHz)"
+                )
+    for mname, nm in new_modes.items():
+        if mname not in old_modes:
+            non_breaking.append(f"modes: added operating mode '{mname}' ({nm.get('voltage_mv')} mV)")
+
+    return breaking, non_breaking
+
+
+def _diff_soc_full_ir(old_ir: dict[str, Any], new_ir: dict[str, Any]) -> tuple[list[str], list[str]]:
+    breaking: list[str] = []
+    non_breaking: list[str] = []
+
+    # 1. boundary_ports
+    old_bp = {
+        (str(p.get("crg_id", "")), str(p.get("port", ""))): p
+        for p in (old_ir.get("boundary_ports") or [])
+        if isinstance(p, dict) and "port" in p
+    }
+    new_bp = {
+        (str(p.get("crg_id", "")), str(p.get("port", ""))): p
+        for p in (new_ir.get("boundary_ports") or [])
+        if isinstance(p, dict) and "port" in p
+    }
+    for k, op in old_bp.items():
+        lbl = f"{k[0]}.{k[1]}"
+        if k not in new_bp:
+            breaking.append(f"boundary_ports: port '{lbl}' removed (was {op.get('direction')}[{op.get('width')}])")
+            continue
+        np = new_bp[k]
+        for fk in ("direction", "width", "active_polarity"):
+            if str(op.get(fk, "")) != str(np.get(fk, "")):
+                breaking.append(f"boundary_ports: port '{lbl}' {fk} changed ({op.get(fk)} -> {np.get(fk)})")
+    for k, np in new_bp.items():
+        if k not in old_bp:
+            non_breaking.append(f"boundary_ports: added port '{k[0]}.{k[1]}' ({np.get('direction')}[{np.get('width')}])")
+
+    # 2. instances
+    old_inst = {
+        str(i["instance_name"]): i
+        for i in (old_ir.get("instances") or [])
+        if isinstance(i, dict) and "instance_name" in i
+    }
+    new_inst = {
+        str(i["instance_name"]): i
+        for i in (new_ir.get("instances") or [])
+        if isinstance(i, dict) and "instance_name" in i
+    }
+    for iname, oi in old_inst.items():
+        if iname not in new_inst:
+            breaking.append(f"instances: CRG instance '{iname}' removed")
+            continue
+        ni = new_inst[iname]
+        for fk in ("apb_base_addr", "apb_addr_width", "hier_instance"):
+            if str(oi.get(fk, "")) != str(ni.get(fk, "")):
+                breaking.append(f"instances: '{iname}' {fk} changed ({oi.get(fk)} -> {ni.get(fk)})")
+    for iname, ni in new_inst.items():
+        if iname not in old_inst:
+            non_breaking.append(f"instances: added CRG instance '{iname}' (@ {ni.get('apb_base_addr')})")
+
+    # 3. cross_links
+    old_xl = {
+        (str(l.get("kind", "")), str(l.get("dst_crg", "")), str(l.get("dst_signal", ""))): l
+        for l in (old_ir.get("cross_links") or [])
+        if isinstance(l, dict)
+    }
+    new_xl = {
+        (str(l.get("kind", "")), str(l.get("dst_crg", "")), str(l.get("dst_signal", ""))): l
+        for l in (new_ir.get("cross_links") or [])
+        if isinstance(l, dict)
+    }
+    for k, ol in old_xl.items():
+        lbl = f"{k[0]} {k[1]}.{k[2]}"
+        if k not in new_xl:
+            breaking.append(f"cross_links: link '{lbl}' removed (was <- {ol.get('src_crg')}.{ol.get('src_signal')})")
+            continue
+        nl = new_xl[k]
+        if (str(ol.get("src_crg", "")), str(ol.get("src_signal", ""))) != (
+            str(nl.get("src_crg", "")),
+            str(nl.get("src_signal", "")),
+        ):
+            breaking.append(
+                f"cross_links: '{lbl}' source changed "
+                f"({ol.get('src_crg')}.{ol.get('src_signal')} -> {nl.get('src_crg')}.{nl.get('src_signal')})"
+            )
+    for k, nl in new_xl.items():
+        if k not in old_xl:
+            non_breaking.append(
+                f"cross_links: added {k[0]} link '{k[1]}.{k[2]}' <- {nl.get('src_crg')}.{nl.get('src_signal')}"
+            )
+
+    # 4. mode_map
+    old_mm = old_ir.get("mode_map") or {}
+    new_mm = new_ir.get("mode_map") or {}
+    if isinstance(old_mm, dict) and isinstance(new_mm, dict):
+        for pmode, o_by_c in old_mm.items():
+            if pmode not in new_mm:
+                breaking.append(f"mode_map: chip mode '{pmode}' removed")
+                continue
+            n_by_c = new_mm[pmode] if isinstance(new_mm[pmode], dict) else {}
+            if isinstance(o_by_c, dict):
+                for cid, orm in o_by_c.items():
+                    if cid not in n_by_c:
+                        breaking.append(f"mode_map: '{pmode}.{cid}' removed")
+                        continue
+                    nrm = n_by_c[cid]
+                    if isinstance(orm, dict) and isinstance(nrm, dict):
+                        if str(orm.get("mode", "")) != str(nrm.get("mode", "")):
+                            breaking.append(
+                                f"mode_map: '{pmode}.{cid}' sub-mode mapping changed "
+                                f"({orm.get('mode')} -> {nrm.get('mode')})"
+                            )
+                        if str(orm.get("voltage_mv")) != str(nrm.get("voltage_mv")):
+                            breaking.append(
+                                f"mode_map: '{pmode}.{cid}' voltage_mv changed "
+                                f"({orm.get('voltage_mv')} -> {nrm.get('voltage_mv')})"
+                            )
+                        old_off_m = {str(c) for c in (orm.get("gated_off") or [])}
+                        new_off_m = {str(c) for c in (nrm.get("gated_off") or [])}
+                        off_toggled = (new_off_m - old_off_m) | (old_off_m - new_off_m)
+                        for ch in sorted(new_off_m - old_off_m):
+                            breaking.append(f"mode_map: '{pmode}.{cid}' channel '{ch}' newly gated OFF")
+                        for ch in sorted(old_off_m - new_off_m):
+                            breaking.append(f"mode_map: '{pmode}.{cid}' channel '{ch}' un-gated (was OFF)")
+
+                        old_cf = orm.get("clk_freqs") or {}
+                        new_cf = nrm.get("clk_freqs") or {}
+                        if isinstance(old_cf, dict) and isinstance(new_cf, dict):
+                            for ck, old_fv in old_cf.items():
+                                if str(ck) in off_toggled:
+                                    continue
+                                if ck not in new_cf:
+                                    breaking.append(f"mode_map: '{pmode}.{cid}.{ck}' clock removed")
+                                    continue
+                                of_v = float(old_fv or 0.0)
+                                nf_v = float(new_cf[ck] or 0.0)
+                                if nf_v > of_v + 1e-6:
+                                    breaking.append(
+                                        f"mode_map: '{pmode}.{cid}.{ck}' freq exceeded previous cap ({of_v} -> {nf_v} MHz)"
+                                    )
+                                elif nf_v < of_v - 1e-6:
+                                    non_breaking.append(
+                                        f"mode_map: '{pmode}.{cid}.{ck}' freq relaxed ({of_v} -> {nf_v} MHz)"
+                                    )
+                            for ck, new_fv in new_cf.items():
+                                if str(ck) in off_toggled:
+                                    continue
+                                if ck not in old_cf:
+                                    non_breaking.append(
+                                        f"mode_map: added clock '{pmode}.{cid}.{ck}' ({new_fv} MHz)"
+                                    )
+        for pmode in new_mm:
+            if pmode not in old_mm:
+                non_breaking.append(f"mode_map: added chip mode '{pmode}'")
+
+    # 5. sdc_clocks
+    _diff_sdc_clocks(old_ir, new_ir, breaking, non_breaking)
+
+    return breaking, non_breaking
+
+
+def diff_ir_dicts(old_ir: dict[str, Any], new_ir: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """Compare two IR dicts (block or full-SoC) and return ``(breaking, non_breaking)``."""
+    old_kind = str(old_ir.get("ir_kind", "crg_block_ir"))
+    new_kind = str(new_ir.get("ir_kind", "crg_block_ir"))
+    if old_kind != new_kind:
+        return [f"ir_kind changed ({old_kind} -> {new_kind})"], []
+    if old_kind == "soc_full_crg_ir":
+        return _diff_soc_full_ir(old_ir, new_ir)
+    return _diff_block_ir(old_ir, new_ir)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Audit ABI & timing drift between two CRG *_ir.yaml files.")
+    parser.add_argument("old_ir", type=Path, help="Baseline *_ir.yaml path")
+    parser.add_argument("new_ir", type=Path, help="Updated *_ir.yaml path")
+    parser.add_argument(
+        "--fail-on-breaking",
+        action="store_true",
+        help="Exit with code 1 if any BREAKING change is detected",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output to stdout",
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        old_doc = load_yaml(args.old_ir.read_text(encoding="utf-8"))
+        new_doc = load_yaml(args.new_ir.read_text(encoding="utf-8"))
+        if not isinstance(old_doc, dict) or not isinstance(new_doc, dict):
+            raise ValueError("Both IR files must be YAML mappings.")
+    except (FileNotFoundError, OSError, ValueError) as exc:
+        if args.json:
+            print(json.dumps({"status": "error", "breaking": [], "non_breaking": [], "errors": [str(exc)]}, indent=2))
+        else:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+        return 2
+
+    ir_kind = str(old_doc.get("ir_kind", "crg_block_ir"))
+    breaking, non_breaking = diff_ir_dicts(old_doc, new_doc)
+
+    if args.json:
+        status = "breaking" if breaking else "ok"
+        print(
+            json.dumps(
+                {
+                    "status": status,
+                    "ir_kind": ir_kind,
+                    "breaking": breaking,
+                    "non_breaking": non_breaking,
+                    "errors": [],
+                },
+                indent=2,
+            )
+        )
+    else:
+        use_color = sys.stdout.isatty()
+        red = "\033[31m" if use_color else ""
+        green = "\033[32m" if use_color else ""
+        reset = "\033[0m" if use_color else ""
+
+        if breaking:
+            for item in breaking:
+                print(f"{red}[BREAKING]{reset} {item}")
+        if non_breaking:
+            for item in non_breaking:
+                print(f"{green}[NON-BREAKING]{reset} {item}")
+        if not breaking and not non_breaking:
+            print("[OK] No ABI, CSR, mode, or SDC clock differences detected.")
+
+    if args.fail_on_breaking and breaking:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
