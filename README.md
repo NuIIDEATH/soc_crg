@@ -1,4 +1,4 @@
-# SoC CRG Automation Toolchain (v2.2.0)
+# SoC CRG Automation Toolchain (v2.2.1)
 
 Production-grade Clock & Reset Generator (CRG) automation toolchain for hierarchical SoCs.
 Core generation uses pure Python 3.10+ stdlib with **zero external pip dependencies** (ready for air-gapped EDA servers; optional `peakrdl` plugins for one-shot CSR RTL/RAL/C-Header/HTML/IP-XACT compilation). Generates **SystemVerilog-2012 RTL**, **Accellera SystemRDL 2.0 (PeakRDL-regblock native)** CSR definitions, **Track A Pure Static Standard SDC 2.1** & **Track B Hierarchical Top-Integration Tcl (`*_top_integ.tcl`)**, **Synopsys DC/FC/ICC2 & Cadence Genus/Innovus preservation scripts**, **Synopsys VC SpyGlass** & **Cadence JasperGold CDC/RDC** signoff scripts, **non-Graphviz interactive SVG/HTML + per-mode static SVG + Draw.io** diagrams, and **Verilator-verified** testbenches.
@@ -83,7 +83,68 @@ python3 tools/crg_gen.py \
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
+## Cadence regression example
+
+For builds outside the generated `rtl/` directory, use `crg_filelist_abs.f` or `soc_overview/rtl/soc_full_crg_filelist_abs.f`. For example, use `read_hdl -language sv -f /path/to/soc_overview/rtl/soc_full_crg_filelist_abs.f` in Genus. Regenerate these files after moving the design or library. The relative filelists remain available for local builds.
+
+For Genus, source `*_dont_touch.tcl` after elaboration to preserve clock anchors and again after `syn_map` to protect mapped leaf cells. Check each skipped DFT constraint against the mapped netlist. The Track B procedure for `npu_subsys_crg` is now `apply_npu_subsys_crg_sdc`. Update calls that used the repeated suffix.
+
+For FPV, define `FORMAL` or `JASPER` when analyzing SVA to omit the simulation-only APB X/Z check. The RTL library, generated RTL, CSR and SVA use 1 ns / 1 ps. Use `xrun -timescale 1ns/1ps` for any additional source files without a timescale.
+
+
+Generate the CPU example with bare top-level ports. Run the EDA commands from the generated `rtl/` directory so the filelist and SDC paths resolve. PeakRDL creates the CSR package and RTL referenced by the filelist.
+
+```bash
+uv sync
+.venv/bin/python tools/crg_gen.py examples/subsys_cpu_crg.xlsx \
+  --hier "" --run-peakrdl -o output/cadence_cpu
+cd output/cadence_cpu/rtl
+xrun -sv -f crg_filelist.f ../../../tb/tb_crg_mbist.sv -top tb_crg_mbist
+```
+
+The CPU smoke test clears the debug clock enable via APB and checks the clock and reset overrides. The MBIST code is `dft_scan_mode=1`, `dft_atpg_mode=0`, `dft_atspeed_mode=1`, `dft_occ_bypass=1`. Keep these controls static during test. The normal handoff also drives `dft_cg_en=1` and `dft_rst_bypass=1`. The smoke test holds both low to exercise the internal override. Per-channel DFT opt-outs, PLL lock protection and divider cadence still apply.
+
+For a Genus CUI elaboration and SDC smoke test, use the same directory. Provide the target library through the site's normal Genus setup for mapped synthesis.
+
+```bash
+cat > read_crg.tcl <<'TCL'
+set f [open crg_filelist.f r]
+set files {}
+while {[gets $f line] >= 0} {
+    if {[regexp {^\+incdir\+(.+)$} $line -> dir]} {set_db init_hdl_search_path [list $dir]}
+    if {[string match *.sv $line]} {lappend files $line}
+}
+close $f
+read_hdl -sv $files
+elaborate cpu_subsys_crg
+read_sdc ../sdc/cpu_subsys_crg_func.sdc
+source ../constraints/cpu_subsys_crg_dont_touch.tcl
+exit
+TCL
+genus -files read_crg.tcl
+```
+
+For JasperGold CDC (target releases 22.03–25.09), initialize CDC before elaboration. The generated script reads the functional SDC, configures detection and runs structural extraction. Inspect the log for errors and deprecated commands, including WCD001.
+
+```bash
+cat > run_cdc.tcl <<'TCL'
+clear -all
+check_cdc -init
+analyze -sv12 -f crg_filelist.f
+elaborate -top cpu_subsys_crg
+source ../constraints/cpu_subsys_crg_jaspergold_cdc.tcl
+exit
+TCL
+jg -cdc -batch run_cdc.tcl
+```
+
+For a stitched run, analyze the integration wrapper together with `<scope>_crg_filelist.f` and elaborate the wrapper. JasperGold paths use dots. SDC and Genus use slashes between instances. Queries inside generate scopes support both dot and slash notation. The script accepts per-instance `CRG_HIER(id)` overrides. Mixed designs use the minimum configured CDC and reset depths across instances. Set `CRG_JG_BLACKBOX_SYNC` to 1 only for a black-box `crg_cdc_sync`. Review optional DFT constants against the functional SDC before enabling them.
+
+**Waiver review is the design owner's responsibility.** The main CDC script never loads waivers. The example CDC filters cover entire violation tags across the design. Review each finding and narrow the filters before sourcing `../constraints/cpu_subsys_crg_jg_cdc_waiver.tcl`. In a separate `jg -superlint` session, analyze and elaborate the same RTL, then source `../constraints/cpu_subsys_crg_jg_superlint_waiver.tcl` only after reviewing the `RST_IS_DCMB` finding in `crg_dft_rst_mux`.
+
 ## Documentation
+
+- [EDA reference review and signoff limits (中文)](docs/EDA_REFERENCE_REVIEW.md)
 
 - User Guide: [docs/USER_GUIDE.md](docs/USER_GUIDE.md) | [docs/USER_GUIDE_EN.md](docs/USER_GUIDE_EN.md)
 - Developer Guide: [docs/DEVELOPER_GUIDE.md](docs/DEVELOPER_GUIDE.md) | [docs/DEVELOPER_GUIDE_EN.md](docs/DEVELOPER_GUIDE_EN.md)

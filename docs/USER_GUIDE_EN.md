@@ -1,4 +1,4 @@
-# SoC CRG Automation Toolchain (V2.2.0) — User Guide
+# SoC CRG Automation Toolchain (V2.2.1) — User Guide
 
 > **Target Audience**: SoC Architects, RTL/DV Engineers, Synthesis/PnR/STA Backend Engineers, DFT Engineers, CDC/RDC Signoff Engineers, and Embedded Firmware (FW) Engineers.
 > **Core Architecture**: Zero-dependency Python Toolchain + 23-Module Silicon-Hardened `crg_lib` Primitive Library + Open-Source PeakRDL (SystemRDL 2.0).
@@ -12,9 +12,9 @@ Using a **3-Sheet Excel workbook (`.xlsx`)** or **Git-friendly YAML (`.yaml`/`.y
 | Directory | Key Deliverables | Target Team & Purpose |
 | :--- | :--- | :--- |
 | `csr/` | `<mod>_csr.rdl`, `gen_csr.sh`, `soc_crg_top.rdl` | **RTL / DV / FW**: SystemRDL 2.0 CSR definitions (atomic `_SET`/`_CLR` triplets + cold/warm reset separation). Run PeakRDL to generate APB3 RTL, UVM RAL, C Headers, HTML docs, and IP-XACT. |
-| `rtl/` | `<mod>.sv`, `<mod>_clk_tree.sv`, `<mod>_rst_tree.sv`, `crg_filelist.f` | **RTL / DV / Synthesis**: Synthesizable SystemVerilog-2012 RTL featuring 1-bit toggle CDC handshakes, 4-mode CBC sequencers, phase-aligned divider groups, and DFT bypasses. |
-| `sdc/` | `<mod>_func.sdc`, `<mod>_mode_<m>.sdc`, `<mod>_top_integ.tcl` | **STA / Synthesis / PnR**: 100% Functional & DVFS Mode signoff (Track A pure static standard SDC 2.1 + Track B top-level integration Tcl; test clocks owned by commercial DFT tools). |
-| `constraints/` | `<mod>_dont_touch.tcl`, `<mod>_vc_spyglass.tcl`, `<mod>_jaspergold_cdc.tcl`, `<mod>_dft_nonscan.tcl`, `<mod>_dft_crg_case.tcl`, `<mod>_dft_handoff.yaml`, `<mod>_upf_handoff.yaml` | **PnR/CTS / CDC/RDC / DFT / Low-Power**: Adaptive 3-vendor scripts (Synopsys, Cadence, Siemens Tessent), clockless 6-Mode (incl. MBIST) DFT handoff package, and UPF power-domain handoff manifests. |
+| `rtl/` | `<mod>.sv`, `<mod>_clk_tree.sv`, `<mod>_rst_tree.sv`, `crg_filelist.f`, `crg_filelist_abs.f` | **RTL / DV / Synthesis**: Synthesizable SystemVerilog-2012 RTL featuring 1-bit toggle CDC handshakes, 4-mode CBC sequencers, phase-aligned divider groups, and DFT bypasses. |
+| `sdc/` | `<mod>_vc_cdc.sdc`, `<mod>_func.sdc`, `<mod>_mode_<m>.sdc`, `<mod>_top_integ.tcl` | **STA / Synthesis / PnR**: 100% Functional & DVFS Mode signoff (Track A pure static standard SDC 2.1 + Track B top-level integration Tcl; test clocks owned by commercial DFT tools). |
+| `constraints/` | `<mod>_dont_touch.tcl`, `<mod>_vc_spyglass.tcl`, `<mod>_jaspergold_cdc.tcl`, `<mod>_jg_cdc_waiver.tcl`, `<mod>_jg_superlint_waiver.tcl`, `<mod>_dft_nonscan.tcl`, `<mod>_dft_crg_case.tcl`, `<mod>_dft_handoff.yaml`, `<mod>_upf_handoff.yaml` | **PnR/CTS / CDC/RDC / DFT / Low-Power**: Adaptive 3-vendor scripts (Synopsys, Cadence, Siemens Tessent), clockless 6-Mode (incl. MBIST) DFT handoff package, and UPF power-domain handoff manifests. |
 | `dv/` | `<mod>_sva.sv`, `<mod>_sva.f` | **DV / Formal**: Zero-intrusive `bind` SVA (10 assertion categories + coverage; opt-in via `+define+CRG_SVA_AUTO_BIND`, disabled by default; excluded from synthesis `crg_filelist.f`). |
 | `diagram/` | `<mod>_{clock,reset}_tree.{html,svg,drawio}` | **Architecture / Review**: Zero-CDN offline interactive schematic viewer (search, trace, async domain highlight), pure SVG, and editable Draw.io XML. |
 | `docs/` | `<mod>_spec.md`, `<mod>_ir.yaml`, `soc_full_overview.md` | **All Teams / FW**: Markdown architecture specification, copy-pasteable Firmware Bring-Up sequences, and machine-readable post-analysis IR. |
@@ -36,7 +36,7 @@ python3 tools/crg_gen.py <spec1.xlsx|yaml> [spec2.xlsx|yaml ...] [OPTIONS]
 | `excels` (positional) | Required | One or more `.xlsx` / `.yaml` / `.yml` spec files. A single file enters **Standalone Mode**; multiple files or specs expanding `[SUB_CRGS]` / `[INSTANCES]` automatically enter **Multi-CRG Stitch Mode** (generating `soc_overview/` or `<scope>_overview/`). | Pass 1 file for block-level work; pass the top-level file (with `[SUB_CRGS]`) or multiple files for full-chip/subsystem stitching. |
 | `-o`, `--out-dir` | `output` | Root output directory. Standalone mode writes `csr/ rtl/ sdc/ ...` directly under it; Multi-CRG mode creates `<out-dir>/<module_name>/` per unique RTL module plus `<out-dir>/<scope>_overview/`. | Isolate builds by release or milestone (e.g., `-o build/crg_v2_1`). |
 | `--no-recurse` | Off | Disables automatic recursive expansion of `[SUB_CRGS]` mounted child specs. Only processes files explicitly passed on the CLI. | Use when checking or regenerating only a parent CRG block without triggering full-chip stitching. |
-| `--crg-lib-rel` | `../../crg_lib` | Relative path to `crg_lib` written into `crg_filelist.f`. Multi-CRG mode automatically prepends `../` for sub-directories and `overview/rtl/`. | Adjust to match your repository depth so simulators/synthesizers can compile directly with `-f crg_filelist.f`. |
+| `--crg-lib-rel` | Auto (relative to `rtl/`) | Relative path to `crg_lib` written into `crg_filelist.f`. Multi-CRG mode automatically prepends `../` for sub-directories and `overview/rtl/`. | Adjust to match your repository depth so simulators/synthesizers can compile directly with `-f crg_filelist.f`. |
 | `--export-yaml <DIR>` | Disabled | Exports parsed top-level specs as clean, Git-diff-friendly `.yaml` SSOT files into `<DIR>`. | Edit in Excel for visual convenience, then export YAML to commit into Git for code review. |
 | `--export-xlsx <DIR>` | Disabled | Exports parsed specs back into formatted 3-Sheet `.xlsx` workbooks with native dropdowns, conditional gray-out, and hidden `_MC`/`_MD` formula engines. | Regenerate polished Excel sheets from YAML SSOT for cross-team architecture reviews. |
 | `--run-peakrdl` | Off | Automatically invokes `peakrdl` (`csr/gen_csr.sh`) after generating `.rdl` files to produce `*_csr_pkg.sv`, `*_csr.sv`, UVM RAL, C headers, and HTML CSR docs. | Enable in CI or local RTL/DV builds once PeakRDL is installed (`pip install peakrdl peakrdl-regblock peakrdl-uvm peakrdl-cheader peakrdl-html`). |
@@ -118,7 +118,7 @@ python3 tools/crg_gen.py specs/top_crg.xlsx -o build/crg --export-yaml specs/yam
 python3 tools/crg_gen.py specs/top_crg.xlsx -o build/crg --run-peakrdl
 
 # Lint with Verilator (-Wall)
-verilator --lint-only -Wall -f build/crg/soc_overview/rtl/soc_full_crg_filelist.f
+verilator --lint-only -Wall -f build/crg/soc_overview/rtl/soc_full_crg_filelist_abs.f
 ```
 *Note*: Behavioral `crg_lib` requires no macro defines for simulation. For ASIC gate-level synthesis, pass `+define+CRG_TECH_ASIC_STD`.
 
@@ -134,7 +134,7 @@ verilator --lint-only -Wall -f build/crg/soc_overview/rtl/soc_full_crg_filelist.
 * **Track B (Top-Level Integration with External / 3rd-Party Subsystems)**: Dynamically detects existing upstream clocks on `TOP_IN` pins and defers cross-domain async grouping:
   ```tcl
   source sdc/subsys_crg_top_integ.tcl
-  apply_subsys_crg_crg_sdc -hier u_soc/u_subsys -mode NOM -defer_async_groups
+  apply_subsys_crg_sdc -hier u_soc/u_subsys -mode NOM -defer_async_groups
   apply_crg_deferred_async_groups
   ```
 
@@ -145,8 +145,8 @@ Keep `dft_occ_mode = PLACEHOLDER` (default) so the commercial DFT tool retains 1
 3. Source `constraints/<scope>_dft_crg_case.tcl` and apply per-mode case analysis (e.g., `apply_<scope>_dft_crg_case -hier u_crg -mode atspeed_capture` or `-mode mbist`).
 
 ### 4.5 CDC / RDC Signoff (VC SpyGlass & JasperGold)
-* **Synopsys VC SpyGlass**: Source `constraints/<scope>_vc_spyglass.tcl` (auto-loads `*_func.sdc`, registers `crg_cdc_sync`/`crg_rst_sync`, and binds destination-domain qualifiers).
-* **Cadence JasperGold**: Source `constraints/<scope>_jaspergold_cdc.tcl` (registers 2-phase toggle handshakes and static debug signals).
+* **Synopsys VC SpyGlass**: Enable CDC/RDC before design read, then source `<scope>_vc_spyglass.tcl` from `constraints/` after elaboration. It reads `*_vc_cdc.sdc`, configures NFF depths and scopes destination qualifiers to divider payloads. This SDC omits STA exclusivity groups ignored by VC CDC.
+* **Cadence JasperGold** requires `check_cdc -init` before elaboration. Source `../constraints/<scope>_jaspergold_cdc.tcl` from `rtl/` after elaboration. It uses dot-separated paths, automatic handshake detection and dynamic divider `sync_enabler` mappings. Review and narrow the separate CDC and SuperLint waiver templates before use. See the [Cadence example](../README.md#cadence-regression-example).
 * *Expected Waiver Note*: `crg_clk_mux_n` multi-bit synchronizer reconvergence (`other_en_sync`, `sel_1hot_sync_ch0 & dead_clr_sync_ch0`) is glitch-safe by design via mutual exclusion and ICG negative-level latching.
 
 ### 4.6 Embedded Firmware (FW)

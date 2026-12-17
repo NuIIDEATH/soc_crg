@@ -35,12 +35,18 @@ module crg_icg (
     initial en_latched = 1'b0;
 `endif
 
-    always_latch begin
+    // Use a nonblocking transparent latch. The simulation initializer above
+    // is separate, so avoid always_latch's single-writer restriction.
+    /* verilator lint_off COMBDLY */
+    /* verilator lint_off LATCH */
+    always @* begin
         if (!clk_in) begin
-            en_latched = en | scan_en;
+            en_latched <= en | scan_en;
         end
     end
 
+    /* verilator lint_on LATCH */
+    /* verilator lint_on COMBDLY */
     assign clk_out = clk_in & en_latched;
 `endif
 

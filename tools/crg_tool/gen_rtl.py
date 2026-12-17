@@ -15,9 +15,11 @@ Tapeout-grade features:
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from .script_io import write_script
 from .graph import AnalyzedCrg, RegField, SyncDivGroupBinding
 from .gen_rdl import has_cold_csr_regs
 from .soc_stitch import StitchedSoc
@@ -486,6 +488,7 @@ def generate_clk_tree_sv(crg: AnalyzedCrg) -> str:
             f"SyncDivGrps: {len(crg.sync_div_groups)} | Locked PLLs: {len(crg.locked_plls)}",
         ),
         "",
+        "`timescale 1ns/1ps",
         f"module {mod} (",
         ",\n".join(ports),
         ");",
@@ -506,11 +509,12 @@ def generate_clk_tree_sv(crg: AnalyzedCrg) -> str:
     if not crg.locked_plls and not unlocked_plls:
         unused_dft_sigs.append(cfg.dft_pll_bypass)
     if not has_internal_occ:
-        unused_dft_sigs.extend([cfg.dft_atpg_mode, cfg.dft_occ_bypass])
+        if len(scan_bypass_has_occ) == len(scan_bypass_srcs):
+            unused_dft_sigs.extend([cfg.dft_atpg_mode, cfg.dft_occ_bypass])
         if not crg.locked_plls and not unlocked_plls and not scan_bypass_srcs and not has_obs:
             unused_dft_sigs.append(cfg.dft_scan_clk)
     uses_atspeed_in_clk = bool(
-        crg.locked_plls or unlocked_plls or has_internal_occ or crg.sync_div_groups or scan_bypass_has_occ
+        crg.locked_plls or unlocked_plls or has_internal_occ or crg.sync_div_groups or scan_bypass_srcs
         or any(
             n.cell_type in {"DIV", "CLKEN", "MUX", "GF_MUX"} and n.dft_bypass
             for n in crg.spec.clk_nodes
@@ -618,8 +622,13 @@ def generate_clk_tree_sv(crg: AnalyzedCrg) -> str:
             lines.append(f"    assign dft_non_atspeed_scan = {cfg.dft_scan_mode} & (~{cfg.dft_atspeed_mode});")
             lines.append("")
         occ_bypass_names = {s.name for s in scan_bypass_has_occ}
+        if len(occ_bypass_names) < len(scan_bypass_srcs):
+            lines.append("    // MBIST parks scan_clk. Keep OSC/PAD running without changing ATPG shift.")
+            lines.append("    logic dft_root_scan;")
+            lines.append(f"    assign dft_root_scan = {cfg.dft_scan_mode} & ~("
+                         f"~{cfg.dft_atpg_mode} & {cfg.dft_atspeed_mode} & {cfg.dft_occ_bypass});")
         for s in scan_bypass_srcs:
-            sel_sig = "dft_non_atspeed_scan" if s.name in occ_bypass_names else cfg.dft_scan_mode
+            sel_sig = "dft_non_atspeed_scan" if s.name in occ_bypass_names else "dft_root_scan"
             lines.extend(
                 [
                     f"    crg_dft_clk_mux u_dft_scan_mux_{s.name} (",
@@ -1084,6 +1093,7 @@ def generate_rst_tree_sv(crg: AnalyzedCrg) -> str:
         "",
         "// Note: Shared warm resets intentionally feed both async crg_rst_sync and sync-sampled crg_cbc",
         "/* verilator lint_off SYNCASYNCNET */",
+        "`timescale 1ns/1ps",
         f"module {mod} (",
         ",\n".join(ports),
         ");",
@@ -1427,7 +1437,7 @@ def collect_top_ports(crg: AnalyzedCrg) -> list[TopPortSpec]:
 
     # 3. DFT & Scan Interface
     dft_defs = [
-        (cfg.dft_scan_mode, "dft_scan_mode", "Active-High", "Func tie 1'b0; 1 = Stuck-At / At-Speed scan test mode (bypasses OSC/PAD & reset muxes)."),
+        (cfg.dft_scan_mode, "dft_scan_mode", "Active-High", "Func tie 1'b0; 1 = scan or MBIST. MBIST retains functional OSC/PAD roots with scan_clk parked low."),
         (cfg.dft_atpg_mode, "dft_atpg_mode", "Active-High", "Func tie 1'b0; 1 = ATPG test mode (enables internal OCC At-Speed capture path together with dft_scan_mode & dft_atspeed_mode)."),
         (cfg.dft_atspeed_mode, "dft_atspeed_mode", "Active-High", "Func tie 1'b0; 0 = Stuck-At (scan_clk), 1 = At-Speed (fast PLL clock through OCC)."),
         (cfg.dft_scan_en, "dft_scan_en", "Active-High", "Func tie 1'b0; 1 = scan shift (drives ICG TE & OCC shift), 0 = capture."),
@@ -1725,6 +1735,7 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
             f"OCC: {occ_cnt} | SyncDivGrps: {len(crg.sync_div_groups)} | CBC: {len(crg.cbc_bindings)} | Modes: {len(crg.resolved_modes)}",
         ),
         "",
+        "`timescale 1ns/1ps",
         f"module {mod} (",
         ",\n".join(ports),
         ");",
@@ -1849,11 +1860,16 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
             "    //--------------------------------------------------------------------------",
             "    // 0. ATPG-Safe POR Async-Reset Bypass MUX & Scan-Safe APB Clock/Reset",
             "    //--------------------------------------------------------------------------",
+            "    // Static MBIST code from the DFT handoff. Keep PLL lock and divider cadence intact.",
+            "    logic crg_mbist_mode, crg_test_cg_en, crg_test_rst_bypass;",
+            f"    assign crg_mbist_mode = {cfg.dft_scan_mode} & ~{cfg.dft_atpg_mode} & {cfg.dft_atspeed_mode} & {cfg.dft_occ_bypass};",
+            f"    assign crg_test_cg_en = {cfg.dft_cg_en} | crg_mbist_mode;",
+            f"    assign crg_test_rst_bypass = {cfg.dft_rst_bypass} | crg_mbist_mode;",
             "    logic por_rst_dft_n;",
             "    crg_dft_rst_mux u_dft_por_rst_mux (",
             f"        .func_rst_n     ({cfg.por_rst_name}),",
             f"        .dft_rst_n      ({cfg.dft_rst_n}),",
-            f"        .dft_rst_bypass ({cfg.dft_rst_bypass}),",
+            "        .dft_rst_bypass (crg_test_rst_bypass),",
             "        .rst_out_n      (por_rst_dft_n)",
             "    );",
         ]
@@ -2262,10 +2278,10 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
             (cfg.dft_atpg_mode, cfg.dft_atpg_mode),
             (cfg.dft_atspeed_mode, cfg.dft_atspeed_mode),
             (cfg.dft_scan_en, cfg.dft_scan_en),
-            (cfg.dft_cg_en, cfg.dft_cg_en),
+            (cfg.dft_cg_en, "crg_test_cg_en"),
             (cfg.dft_occ_bypass, cfg.dft_occ_bypass),
             (cfg.dft_pll_bypass, cfg.dft_pll_bypass),
-            (cfg.dft_rst_bypass, cfg.dft_rst_bypass),
+            (cfg.dft_rst_bypass, "crg_test_rst_bypass"),
             (cfg.dft_rst_n, cfg.dft_rst_n),
         ]
     )
@@ -2307,10 +2323,10 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
         rst_conns.append((cname, rst_safe_src_map.get(cname, cname)))
     if crg.cbc_bindings:
         rst_conns.append((cfg.dft_scan_mode, cfg.dft_scan_mode))
-        rst_conns.append((cfg.dft_cg_en, cfg.dft_cg_en))
+        rst_conns.append((cfg.dft_cg_en, "crg_test_cg_en"))
     rst_conns.extend(
         [
-            (cfg.dft_rst_bypass, cfg.dft_rst_bypass),
+            (cfg.dft_rst_bypass, "crg_test_rst_bypass"),
             (cfg.dft_rst_n, cfg.dft_rst_n),
         ]
     )
@@ -2374,7 +2390,7 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
                 "    ) u_rst_cause (",
                 f"        .clk_apb        ({apb_clk_eff}),",
                 f"        .por_rst_n      ({cfg.por_rst_name}),",
-                f"        .dft_rst_bypass ({cfg.dft_rst_bypass}),",
+                "        .dft_rst_bypass (crg_test_rst_bypass),",
                 f"        .dft_rst_n      ({cfg.dft_rst_n}),",
                 f"        .cause_req_hi   ({req_vec}),",
                 "        .sw_clr_por     (reg_rst_cause_clr_por),",
@@ -2407,7 +2423,30 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
     return "\n".join(lines)
 
 
-def write_rtl_files(crg: AnalyzedCrg, out_dir: Path, crg_lib_rel: str = "../../crg_lib") -> list[Path]:
+def _write_absolute_filelist(path: Path, lines: list[str]) -> Path:
+    """Genus read_hdl -f resolves relative entries from the caller's cwd."""
+    absolute = path.with_name(path.stem + "_abs.f")
+    entries = []
+    for line in lines:
+        entry = line.removeprefix("+incdir+")
+        if not entry or entry.startswith(("//", "$")):
+            entries.append(line)
+        else:
+            prefix = "+incdir+" if line.startswith("+incdir+") else ""
+            entries.append(prefix + str((path.parent / entry).resolve()))
+    write_script(absolute, "\n".join(entries))
+    return absolute
+
+
+def _filelist_library(out_dir: Path, override: str | None) -> str:
+    """Resolve paths from the directory where -f is invoked, including nested outputs."""
+    if override and not Path(override).is_absolute():
+        return override.rstrip("/")
+    library = Path(override) if override else Path(__file__).resolve().parents[2] / "crg_lib"
+    return Path(os.path.relpath(library, out_dir.resolve())).as_posix()
+
+
+def write_rtl_files(crg: AnalyzedCrg, out_dir: Path, crg_lib_rel: str | None = None) -> list[Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     mod = crg.spec.config.module_name
 
@@ -2423,6 +2462,7 @@ def write_rtl_files(crg: AnalyzedCrg, out_dir: Path, crg_lib_rel: str = "../../c
         p.write_text(content, encoding="utf-8")
         written.append(p)
 
+    crg_lib_rel = _filelist_library(out_dir, crg_lib_rel)
     fl_lines = [
         "// Auto-generated CRG SystemVerilog Filelist (23-Module Tapeout Signoff Library)",
         "// Note: Run ../csr/gen_csr.sh with PeakRDL to generate *_csr_pkg.sv & *_csr.sv",
@@ -2436,12 +2476,13 @@ def write_rtl_files(crg: AnalyzedCrg, out_dir: Path, crg_lib_rel: str = "../../c
         "",
     ]
     fl_path = out_dir / "crg_filelist.f"
-    fl_path.write_text("\n".join(fl_lines), encoding="utf-8")
+    write_script(fl_path, "\n".join(fl_lines))
     written.append(fl_path)
+    written.append(_write_absolute_filelist(fl_path, fl_lines))
     return written
 
 
-def write_full_soc_filelist(soc: StitchedSoc, out_dir: Path, crg_lib_rel: str = "../../../crg_lib") -> Path:
+def write_full_soc_filelist(soc: StitchedSoc, out_dir: Path, crg_lib_rel: str | None = None) -> Path:
     """Write a deduplicated full-chip SystemVerilog filelist (crg_lib once + each unique CRG RTL module once)."""
     out_dir.mkdir(parents=True, exist_ok=True)
     unique_mods: list[tuple[str, list[str]]] = []
@@ -2453,6 +2494,7 @@ def write_full_soc_filelist(soc: StitchedSoc, out_dir: Path, crg_lib_rel: str = 
             unique_mods.append((m, by_mod[m]))
         by_mod[m].append(c.spec.config.crg_id)
 
+    crg_lib_rel = _filelist_library(out_dir, crg_lib_rel)
     fl_lines = [
         "//==============================================================================",
         "// Auto-generated Full-Chip Deduplicated CRG SystemVerilog Filelist",
@@ -2478,5 +2520,6 @@ def write_full_soc_filelist(soc: StitchedSoc, out_dir: Path, crg_lib_rel: str = 
         )
     fl_lines.append("")
     p = out_dir / f"{soc.scope_name}_crg_filelist.f"
-    p.write_text("\n".join(fl_lines), encoding="utf-8")
+    write_script(p, "\n".join(fl_lines))
+    _write_absolute_filelist(p, fl_lines)
     return p

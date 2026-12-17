@@ -1,3 +1,4 @@
+`timescale 1ns/1ps
 //==============================================================================
 // File        : crg_lib_defines.svh
 // Description : Global technology selection macros for the 23-module CRG library.

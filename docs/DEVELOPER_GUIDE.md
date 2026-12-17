@@ -1,4 +1,4 @@
-# SoC CRG 自动化工具链（V2.2.0）开发者架构与扩展指南
+# SoC CRG 自动化工具链（V2.2.1）开发者架构与扩展指南
 
 > **适用对象**：工具链维护者、CAD/EDA 自动化工程师、需要做工艺库移植或二次开发的 RTL/STA/DFT/CDC 架构师。
 > **设计原则**：Python 端 **100% 零第三方依赖**（纯标准库，适配隔离内网 EDA 服务器）；RTL 端 **23 模块硅片级 `crg_lib`** + **Open-Source PeakRDL**。
@@ -15,7 +15,7 @@
 │   ├── crg_gen.py                 # 统一 CLI 入口（单块 / 多块拼接 / 双向格式转换 / Check-Only / JSON 报告 / 契约）
 │   ├── crg_diff.py                # 单块 & 全芯片 IR ABI/时序漂移审计器（BREAKING vs NON-BREAKING）
 │   └── crg_tool/
-│       ├── __init__.py            # 版本号（__version__ = "2.2.0"）
+│       ├── __init__.py            # 版本号（__version__ = "2.2.1"）
 │       ├── xlsx_io.py             # 零依赖 OpenXML (.xlsx) 读写引擎（支持公式、下拉、条件格式、合并单元格）
 │       ├── yaml_io.py             # 零依赖 YAML 1.2 序列化与解析器
 │       ├── excel_template.py      # 3-Sheet Excel 生成器 + 隐藏公式引擎（_MC / _MD）
@@ -80,13 +80,13 @@ StitchedSoc（多 CRG 拓扑序、CrossLink、Partial Stitch 外部边界引脚�
 | 路径/实例模式 | 依赖方 | 说明 |
 | :--- | :--- | :--- |
 | `*u_icg_cell*`, `*u_clk_buf*`, `*u_clk_inv*`, `*u_clk_and2*`, `*u_clk_or2*`, `*u_mux_cell*`, `*u_dft_rst_mux*`, `*u_rst_and*`, `*u_rst_or*` | `dont_touch.tcl` | `CRG_TECH_ASIC_STD` 叶单元必须保留上述实例名，以自动命中 `size_only`。 |
-| `*u_occ_macro*`, `*u_sync_cell*`, `*u_rst_sync_ff*` | `dont_touch.tcl`, `gen_sdc.py` | 2-FF MTBF 同步器与 OCC 宏必须保留上述实例名，以命中 `dont_touch` 及 4 级 CDC `set_max_delay -datapath_only` 通配符（`u_sync_*/.../u_sync_cell/D` 与 `s1_q*/D`）。 |
+| `*u_occ_macro*`, `*u_sync_cell*`, `*u_rst_sync_ff*` | `dont_touch.tcl`, `gen_sdc.py` | 2-FF MTBF 同步器与 OCC 宏必须保留上述实例名，以命中 `dont_touch` 及 4 级 CDC `set_max_delay <ns> -datapath_only` 通配符（`u_sync_*/.../u_sync_cell/D` 与 `s1_q*/D`）。 |
 | `u_clk_tree/u_<mux>/gen_gf_n/gen_ch[i]/u_ch_icg/en` | `gen_sdc.py`, `dont_touch.tcl` | `GF_MUX` 锁定/剪枝支路时的 `set_case_analysis 0` 路径。 |
 | `u_clk_tree/u_<div >/u_div_out_mux/sel`, `u_odd_even_mux/sel` | `gen_sdc.py`, `dont_touch.tcl` | 动态分频器 `/1` 与奇偶分频的静态 `case_analysis` 路径。 |
 | `u_clk_tree/u_sync_grp_<g>/gen_sync_50duty/gen_ch[i]/u_div_mux/sel` | `gen_sdc.py`, `dont_touch.tcl` | `SYNC_50DUTY` 分频组各通道的静态 `case_analysis` 路径。 |
 | `u_clk_tree/u_pll_gate_*/u_sync_{pll_lock,pll_en}/*` | `dont_touch.tcl` | PLL 预门控同步器的 CTS ignore pin 路径。 |
 | `u_clk_tree/u_dft_scan_mux_*`, `u_clk_tree/u_dft_pll_bypass_*` | `gen_sdc.py`, `dont_touch.tcl` | 无 OCC 支路 At-Speed `-source` 锚点及综合 ungroup 保护路径。 |
-| `load_pending` / `upd_pending` / `do_atomic_upd` | `gen_constraints.py` | VC SpyGlass `create_cdc_qualifier` 绑定的接收端使能网名。 |
+| `load_pending` / `upd_pending` / `do_atomic_upd` | `gen_constraints.py` | VC SpyGlass `configure_cdc_data_sync -des_qual` 绑定的接收端使能网名。 |
 
 ### 3.2 PeakRDL `hwif` 与冷/暖复位契约（`gen_rdl.py` $\leftrightarrow$ `gen_rtl.py`）
 * `gen_rtl.py` 通过 `has_hwif_in` / `has_hwif_out` 条件决定是否在 `u_csr` 端口列表声明 `.hwif_in` / `.hwif_out`，必须与 `gen_rdl.py` 中实际生成的字段方向（`hw = r/w/na`、`hwset`/`hwclr`、`cold_arst_n`）严格一致。

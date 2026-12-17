@@ -1,3 +1,4 @@
+`timescale 1ns/1ps
 //==============================================================================
 // Module : crg_occ_stub
 // Purpose: Synthesis-safe OCC placeholder wrapper for commercial DFT tools

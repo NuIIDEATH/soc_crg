@@ -22,6 +22,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from .script_io import write_script
 from .graph import AnalyzedCrg, RegDef
 from .soc_stitch import StitchedSoc
 
@@ -177,6 +178,10 @@ def generate_peakrdl_script(crg: AnalyzedCrg) -> str:
             "",
             "# 1. Generate SystemVerilog APB3-flat regblock (matches top module hwif_in/hwif_out, PSLVERR on bad addr/rw)",
             'peakrdl regblock "${RDL_FILE}" -o "${SCRIPT_DIR}/../rtl" --cpuif apb3-flat --default-reset arst_n --err-if-bad-addr --err-if-bad-rw',
+            f'for sv in "${{SCRIPT_DIR}}/../rtl/{mod_csr}"{{_pkg,}}.sv; do',
+            '    { echo \'`timescale 1ns/1ps\'; cat "$sv"; } > "$sv.tmp"',
+            '    mv "$sv.tmp" "$sv"',
+            "done",
             "",
             "# 2. Generate UVM Register Abstraction Layer (RAL) package",
             f'peakrdl uvm "${{RDL_FILE}}" -o "${{SCRIPT_DIR}}/../docs/{mod_csr}_ral_pkg.sv"',
@@ -223,7 +228,7 @@ def write_rdl_files(crg: AnalyzedCrg, out_dir: Path, run_peakrdl: bool = False) 
     p_rdl.write_text(generate_systemrdl(crg), encoding="utf-8")
 
     p_sh = out_dir / "gen_csr.sh"
-    p_sh.write_text(generate_peakrdl_script(crg), encoding="utf-8")
+    write_script(p_sh, generate_peakrdl_script(crg))
     p_sh.chmod(0o755)
 
     written = [p_rdl, p_sh]
@@ -329,7 +334,7 @@ def write_full_soc_rdl(soc: StitchedSoc, out_dir: Path, run_peakrdl: bool = Fals
     p_rdl.write_text(generate_full_soc_rdl(soc), encoding="utf-8")
 
     p_sh = out_dir / sh_name
-    p_sh.write_text(generate_full_soc_peakrdl_script(top_name=top_name), encoding="utf-8")
+    write_script(p_sh, generate_full_soc_peakrdl_script(top_name=top_name))
     p_sh.chmod(0o755)
 
     written = [p_rdl, p_sh]

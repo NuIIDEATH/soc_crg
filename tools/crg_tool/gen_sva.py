@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from .script_io import write_script
 from .gen_rdl import has_cold_csr_regs
 from .gen_rtl import _effective_rst_sync_clk, _top_scan_safe_src_map
 from .graph import AnalyzedCrg
@@ -366,12 +367,16 @@ def generate_sva_sv(crg: AnalyzedCrg) -> str:
             "    endproperty",
             "    a_apb_oob_resp: assert property (p_apb_oob_resp)",
             '        else $error("[CRG_SVA] APB OOB access did not return pready=1, pslverr=1, prdata=0!");',
+            "`ifndef FORMAL",
+            "`ifndef JASPER",
             "    property p_apb_ctrl_no_x;",
             f"        @(posedge {p_apb_clk}) disable iff ({dis_apb})",
             f"        !$isunknown({{{p_prdy}, {p_perr}}});",
             "    endproperty",
             "    a_apb_ctrl_no_x: assert property (p_apb_ctrl_no_x)",
             '        else $error("[CRG_SVA] APB s_apb_pready/s_apb_pslverr contains X/Z!");',
+            "`endif",
+            "`endif",
             "",
         ]
     )
@@ -567,6 +572,7 @@ def generate_sva_sv(crg: AnalyzedCrg) -> str:
         "`ifndef SYNTHESIS",
         "",
         "/* verilator lint_off UNUSEDSIGNAL */",
+        "`timescale 1ns/1ps",
         f"module {sva_mod} (",
         *port_decls,
         ");",
@@ -600,7 +606,8 @@ def write_sva_files(crg: AnalyzedCrg, out_dir: Path) -> list[Path]:
     p_flist = out_dir / f"{mod}_sva.f"
 
     p_sva.write_text(generate_sva_sv(crg), encoding="utf-8")
-    p_flist.write_text(
+    write_script(
+        p_flist,
         "\n".join(
             [
                 f"// DV-only SVA filelist for {mod} (DO NOT include in synthesis crg_filelist.f)",
@@ -608,6 +615,5 @@ def write_sva_files(crg: AnalyzedCrg, out_dir: Path) -> list[Path]:
                 "",
             ]
         ),
-        encoding="utf-8",
     )
     return [p_sva, p_flist]

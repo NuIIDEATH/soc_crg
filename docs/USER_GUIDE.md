@@ -1,4 +1,4 @@
-# SoC CRG 自动化工具链（V2.2.0）详细用户使用手册
+# SoC CRG 自动化工具链（V2.2.1）详细用户使用手册
 
 > **适用对象**：SoC 架构师、RTL/DV 工程师、综合/PnR/STA 后端工程师、DFT 工程师、CDC/RDC 签核工程师、嵌入式固件（FW）工程师。
 > **核心架构**：零外部依赖 Python 工具链 + 23 模块硅片级 `crg_lib` 原语库 + Open-Source PeakRDL（SystemRDL 2.0）。
@@ -12,9 +12,9 @@
 | 目录 | 核心产出文件 | 目标团队与用途 |
 | :--- | :--- | :--- |
 | `csr/` | `<mod>_csr.rdl`、`gen_csr.sh`、`soc_crg_top.rdl` | **RTL / DV / FW**：SystemRDL 2.0 寄存器描述（支持原子 `_SET`/`_CLR` 与冷/暖复位分离），经 PeakRDL 生成 APB3 RTL、UVM RAL、C Header、HTML、IP-XACT |
-| `rtl/` | `<mod>.sv`、`<mod>_clk_tree.sv`、`<mod>_rst_tree.sv`、`crg_filelist.f` | **RTL / DV / 综合**：SystemVerilog-2012 可综合 RTL（含 1-bit Toggle CDC 握手、4 态 CBC、相对齐分频组、DFT 旁路） |
-| `sdc/` | `<mod>_func.sdc`、`<mod>_mode_<m>.sdc`、`<mod>_top_integ.tcl` | **STA / 综合 / PnR**：100% 功能与多 Mode DVFS 签核（Track A 纯静态标准 SDC 2.1 + Track B 顶层动态集成脚本；测试时钟归属商用 DFT 工具） |
-| `constraints/` | `<mod>_dont_touch.tcl`、`<mod>_vc_spyglass.tcl`、`<mod>_jaspergold_cdc.tcl`、`<mod>_dft_nonscan.tcl`、`<mod>_dft_crg_case.tcl`、`<mod>_dft_handoff.yaml`、`<mod>_upf_handoff.yaml` | **PnR/CTS / CDC/RDC / DFT / 低功耗**：三厂商（Synopsys / Cadence / Siemens Tessent）自适应约束、无时钟 6-Mode（含 MBIST）商业 DFT 交接三件套与 UPF 电源域交接清单 |
+| `rtl/` | `<mod>.sv`、`<mod>_clk_tree.sv`、`<mod>_rst_tree.sv`、`crg_filelist.f`, `crg_filelist_abs.f` | **RTL / DV / 综合**：SystemVerilog-2012 可综合 RTL（含 1-bit Toggle CDC 握手、4 态 CBC、相对齐分频组、DFT 旁路） |
+| `sdc/` | `<mod>_vc_cdc.sdc`, `<mod>_func.sdc`、`<mod>_mode_<m>.sdc`、`<mod>_top_integ.tcl` | **STA / 综合 / PnR**：100% 功能与多 Mode DVFS 签核（Track A 纯静态标准 SDC 2.1 + Track B 顶层动态集成脚本；测试时钟归属商用 DFT 工具） |
+| `constraints/` | `<mod>_dont_touch.tcl`、`<mod>_vc_spyglass.tcl`、`<mod>_jaspergold_cdc.tcl`、`<mod>_jg_cdc_waiver.tcl`、`<mod>_jg_superlint_waiver.tcl`、`<mod>_dft_nonscan.tcl`、`<mod>_dft_crg_case.tcl`、`<mod>_dft_handoff.yaml`、`<mod>_upf_handoff.yaml` | **PnR/CTS / CDC/RDC / DFT / 低功耗**：三厂商（Synopsys / Cadence / Siemens Tessent）自适应约束、无时钟 6-Mode（含 MBIST）商业 DFT 交接三件套与 UPF 电源域交接清单 |
 | `dv/` | `<mod>_sva.sv`、`<mod>_sva.f` | **DV / Formal**：零侵入 `bind` 10 类并发断言与功能覆盖率（默认不自动绑定，需加 `+define+CRG_SVA_AUTO_BIND` 启用；独立于综合 `crg_filelist.f`） |
 | `diagram/` | `<mod>_{clock,reset}_tree.{html,svg,drawio}` | **架构 / 评审**：零 CDN 离线交互式原理图（支持搜索、溯源、时钟域高亮）、纯 SVG 与可编辑 Draw.io |
 | `docs/` | `<mod>_spec.md`、`<mod>_ir.yaml`、`soc_full_overview.md` | **全团队 / FW**：Markdown 架构规格书、固件 Bring-Up 编程序列、机器可读后分析 IR |
@@ -36,7 +36,7 @@ python3 tools/crg_gen.py <spec1.xlsx|yaml> [spec2.xlsx|yaml ...] [OPTIONS]
 | `excels`（位置参数） | 必填 | 一个或多个 `.xlsx` / `.yaml` / `.yml` 规格文件。单文件进入**单块模式**；多文件或含 `[SUB_CRGS]` / `[INSTANCES]` 展开出多个实例时自动进入**多 CRG 拼接模式**（生成 `soc_overview/` 或 `<scope>_overview/`）。 | 单子系统开发传 1 个文件；全芯片装配传顶层文件（配合 `[SUB_CRGS]`）或平铺传多个文件 |
 | `-o`, `--out-dir` | `output` | 输出根目录。单块模式下直接在该目录下生成 `csr/ rtl/ sdc/ ...`；多块模式下为每个**唯一 RTL 模块**生成 `<out-dir>/<module_name>/`，并生成 `<out-dir>/<scope>_overview/`。 | 建议按项目/版本隔离输出目录，如 `-o build/crg_v2` |
 | `--no-recurse` | 关闭 | **禁用 `[SUB_CRGS]` 递归展开**。开启后仅解析命令行显式传入的规格文件，不自动加载其 `[SUB_CRGS]` 中挂载的子表。 | 仅需独立检查或生成父级单个 CRG 模块（不想触发子系统拼接）时使用 |
-| `--crg-lib-rel` | `../../crg_lib` | 写入 `crg_filelist.f` 中的 `crg_lib` 相对路径。多块模式下工具会自动为子目录与 `overview/rtl/` 补加一级 `../`。 | 根据你的仓库目录深度调整，确保仿真/综合直接 `-f crg_filelist.f` 即可编译 |
+| `--crg-lib-rel` | 自动计算相对 `rtl/` 的路径 | 写入 `crg_filelist.f` 中的 `crg_lib` 相对路径。多块模式下工具会自动为子目录与 `overview/rtl/` 补加一级 `../`。 | 根据你的仓库目录深度调整，确保仿真/综合直接 `-f crg_filelist.f` 即可编译 |
 | `--export-yaml <DIR>` | 不导出 | 将解析后的顶层规格导出为 Git 友好的 `.yaml` SSOT 文件到指定目录。 | 架构师用 Excel 编辑后，导出 YAML 提交 Git 做 Code Review 与 Diff |
 | `--export-xlsx <DIR>` | 不导出 | 将解析后的规格反向导出为带下拉菜单、条件灰显和隐藏公式引擎的 3-Sheet `.xlsx` 工作簿。 | 从 YAML SSOT 重新生成精美 Excel 发给跨团队评审或填写 |
 | `--run-peakrdl` | 关闭 | 生成 `.rdl` 后自动调用环境中的 `peakrdl`（自动搜寻 `PATH`、当前 Python 环境及仓库 `.venv/bin`），直接产出 `*_csr.sv`、UVM RAL、C Header 和 HTML 文档。 | 本地或 CI 已安装 `peakrdl` 时强烈推荐开启，一步出齐完整可编译 RTL |
@@ -215,7 +215,7 @@ python3 tools/crg_gen.py specs/pcie_sub_crg.xlsx -o build/pcie_partial
 
 1. **Track A（纯静态标准 SDC 2.1，推荐用于独立 Block 与全芯片常规 MMMC 签核）**
    * 文件：`*_func.sdc`、`*_mode_<m>.sdc`（不产出 Scan SDC，避免与商用 DFT 工具测试时钟冲突）。
-   * 特点：零 `proc`、零 `eval`、零工具私有命令，PrimeTime / Tempus / DC / Genus / Innovus / SpyGlass / JasperGold 均可直接 `read_sdc`。
+   * 特点：零 `proc`、零 `eval`、零工具私有命令，PrimeTime / Tempus / DC / Genus / Innovus / JasperGold 均可直接 `read_sdc`。
    * 每个 MMMC View 直接加载对应的 `*_mode_<m>.sdc`（无需先读 `func.sdc`），且所有档位时钟名保持一致。
 
 2. **Track B（顶层集成辅助 Tcl，推荐用于集成进第三方/异构 SoC 顶层）**
@@ -264,7 +264,7 @@ python3 tools/crg_gen.py specs/pcie_sub_crg.xlsx -o build/pcie_partial
 
 ### 场景 G：CDC / RDC 签核（VC SpyGlass & JasperGold）
 
-* 直接运行生成的 `constraints/*_vc_spyglass.tcl` 或 `constraints/*_jaspergold_cdc.tcl`。脚本已自动导入 `*_func.sdc`、注册 `crg_cdc_sync` / `crg_rst_sync`（**不黑盒化 `crg_cbc`**）、声明根复位极性、静态控制信号以及动态分频器的 2-Phase Toggle 握手协议。
+* 在 `rtl/` 目录下运行。JasperGold CDC 先执行 `check_cdc -init`、`analyze`、`elaborate`，再加载 `../constraints/<scope>_jaspergold_cdc.tcl`。脚本使用点分层次路径，导入功能 SDC，配置同步器、根复位与准静态信号检测，在时钟域配对后为动态分频添加 `sync_enabler`。VC SpyGlass 在读入设计前启用相应应用，展开后从 `constraints/` 加载 `*_vc_spyglass.tcl`，脚本读取专用 `*_vc_cdc.sdc`。详见[工具核对报告](EDA_REFERENCE_REVIEW.md)。CDC 和 SuperLint 豁免模板需由设计负责人审阅并缩小适用范围后手动加载。详见 [Cadence 示例](../README.md#cadence-regression-example)。
 * **实机常见预期 Waiver（按设计意图确认即可）**：
   1. `crg_clk_mux_n` 内 `other_en_sync` 与 `sel_1hot_sync_ch0 & dead_clr_sync_ch0` 的多比特同步后重汇聚（硬件由互斥锁与负电平锁存 ICG 保证无毛刺）；
   2. `crg_rst_cause` 独立 `u_sync_por_rst` 与顶层 `u_sync_por_apb` 之间的冷 POR 释放 1 拍偏斜（`sw_clr_*` 复位为 `0` 且软件远晚于复位释放后才访问）。

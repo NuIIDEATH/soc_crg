@@ -408,6 +408,7 @@ module tb_crg_lib;
     always @(posedge obs_clk_out) obs_edges++;
 
     /* verilator lint_off UNUSEDSIGNAL */
+    logic clken_en_stat;
     logic unused_tb = &{1'b0, div_busy_out, div_clk_out,
                         sg_icg_busy, sg_icg_pulse, sg_icg_en_stat, sg50_ack, sg50_busy, sg50_pulse, sg50_en_stat,
                         cbc_s_busy, cbc_a_en_stat, cbc_s_en_stat, clken_en_stat, occ_so_out, fw_div_busy};
@@ -503,7 +504,7 @@ module tb_crg_lib;
     logic       clken_load_tgl = 1'b0;
     logic       clken_sw_en    = 1'b1;
     logic       clken_scan     = 1'b0;
-    logic       clken_ack, clken_busy, clken_out, clken_en_stat;
+    logic       clken_ack, clken_busy, clken_out;
     logic [3:0] clken_curr;
 
     crg_clken_gen #(
@@ -1031,7 +1032,7 @@ module tb_crg_lib;
         m3_sel_1hot = 3'b010;
         #120;
         begin
-            bit ch0_hijacked = 1'b0;
+            automatic bit ch0_hijacked = 1'b0;
             m3_sel_1hot = 3'b100;
             for (int cyc = 0; cyc < 20; cyc++) begin
                 #5;

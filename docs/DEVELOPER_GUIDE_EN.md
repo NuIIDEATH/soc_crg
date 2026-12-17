@@ -1,4 +1,4 @@
-# SoC CRG Automation Toolchain (V2.2.0) — Developer Architecture & Extension Guide
+# SoC CRG Automation Toolchain (V2.2.1) — Developer Architecture & Extension Guide
 
 > **Target Audience**: Toolchain Maintainers, CAD/EDA Automation Engineers, and RTL/STA/DFT/CDC Architects performing foundry porting or custom extensions.
 > **Design Principles**: **100% Zero-Dependency Python** (standard library only, air-gapped EDA server ready) + **23-Module Silicon-Hardened `crg_lib`** + **Open-Source PeakRDL**.
@@ -15,7 +15,7 @@
 │   ├── crg_gen.py                 # Unified CLI (Standalone / Multi-CRG Stitch / Format Conversion / Check-Only / JSON / Contract)
 │   ├── crg_diff.py                # Block & Full-Chip IR ABI/Timing Drift Auditor (BREAKING vs NON-BREAKING)
 │   └── crg_tool/
-│       ├── __init__.py            # Package version (__version__ = "2.2.0")
+│       ├── __init__.py            # Package version (__version__ = "2.2.1")
 │       ├── xlsx_io.py             # Zero-dependency OpenXML (.xlsx) reader & styled writer (formulas, DV, CF, merges)
 │       ├── yaml_io.py             # Zero-dependency YAML 1.2 serializer & parser
 │       ├── excel_template.py      # 3-Sheet Excel builder + hidden formula engine (_MC / _MD)
@@ -78,13 +78,13 @@ Before modifying any generator or `crg_lib` primitive, verify these **4 strict c
 | Instance / Pin Pattern | Consumers | Purpose |
 | :--- | :--- | :--- |
 | `*u_icg_cell*`, `*u_clk_buf*`, `*u_clk_inv*`, `*u_clk_and2*`, `*u_clk_or2*`, `*u_mux_cell*`, `*u_dft_rst_mux*`, `*u_rst_and*`, `*u_rst_or*` | `dont_touch.tcl` | `CRG_TECH_ASIC_STD` leaf cells MUST keep these instance names to hit `size_only` preservation. |
-| `*u_occ_macro*`, `*u_sync_cell*`, `*u_rst_sync_ff*` | `dont_touch.tcl`, `gen_sdc.py` | 2-FF MTBF sync cells and OCC macros MUST keep these names to hit `dont_touch` and the 4-level CDC `set_max_delay -datapath_only` wildcards (`u_sync_*/.../u_sync_cell/D` and `s1_q*/D`). |
+| `*u_occ_macro*`, `*u_sync_cell*`, `*u_rst_sync_ff*` | `dont_touch.tcl`, `gen_sdc.py` | 2-FF MTBF sync cells and OCC macros MUST keep these names to hit `dont_touch` and the 4-level CDC `set_max_delay <ns> -datapath_only` wildcards (`u_sync_*/.../u_sync_cell/D` and `s1_q*/D`). |
 | `u_clk_tree/u_<mux>/gen_gf_n/gen_ch[i]/u_ch_icg/en` | `gen_sdc.py`, `dont_touch.tcl` | `set_case_analysis 0` target for pruned/locked `GF_MUX` branches. |
 | `u_clk_tree/u_<div >/u_div_out_mux/sel`, `u_odd_even_mux/sel` | `gen_sdc.py`, `dont_touch.tcl` | Static `/1` and even/odd `case_analysis` targets for dynamic integer dividers. |
 | `u_clk_tree/u_sync_grp_<g>/gen_sync_50duty/gen_ch[i]/u_div_mux/sel` | `gen_sdc.py`, `dont_touch.tcl` | Static `case_analysis` targets for `SYNC_50DUTY` divider group channels. |
 | `u_clk_tree/u_pll_gate_*/u_sync_{pll_lock,pll_en}/*` | `dont_touch.tcl` | CTS ignore-pin targets for pre-gate PLL lock synchronizers. |
 | `u_clk_tree/u_dft_scan_mux_*`, `u_clk_tree/u_dft_pll_bypass_*` | `gen_sdc.py`, `dont_touch.tcl` | At-Speed `-source` anchor pins for non-OCC branches and synthesis ungroup protection. |
-| `load_pending` / `upd_pending` / `do_atomic_upd` | `gen_constraints.py` | VC SpyGlass `create_cdc_qualifier` destination-domain qualifier nets. |
+| `load_pending` / `upd_pending` / `do_atomic_upd` | `gen_constraints.py` | VC SpyGlass `configure_cdc_data_sync -des_qual` destination-domain qualifier nets. |
 
 ### 3.2 PeakRDL `hwif` & Cold/Warm Reset Contract (`gen_rdl.py` $\leftrightarrow$ `gen_rtl.py`)
 * `gen_rtl.py` conditionally emits `.hwif_in` / `.hwif_out` on `u_csr` via `has_hwif_in` / `has_hwif_out`; this must strictly match the fields emitted in `gen_rdl.py`.

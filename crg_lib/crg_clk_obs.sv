@@ -121,14 +121,11 @@ module crg_clk_obs #(
                 /* verilator lint_on UNUSEDSIGNAL */
             end
         end else begin : gen_tap_multi
-            localparam int TAP_W = $clog2(MAX_STAGE);
+            // Constant tap indices after unrolling. Saturate at both endpoints.
             always_comb begin
-                if (obs_div_sync <= DIV_W'(1)) begin
-                    tap_bit = div_cnt_q[0];
-                end else if ((int'(obs_div_sync) - 1) >= MAX_STAGE) begin
-                    tap_bit = div_cnt_q[MAX_STAGE - 1];
-                end else begin
-                    tap_bit = div_cnt_q[TAP_W'(int'(obs_div_sync) - 1)];
+                tap_bit = div_cnt_q[0];
+                for (int i = 1; i < MAX_STAGE; i++) begin
+                    if (int'(obs_div_sync) > i) tap_bit = div_cnt_q[i];
                 end
             end
         end

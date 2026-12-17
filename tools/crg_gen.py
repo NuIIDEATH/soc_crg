@@ -40,7 +40,7 @@ def _generate_single_crg(
     crg: AnalyzedCrg,
     out_dir: Path,
     hier_prefix: str,
-    crg_lib_rel: str,
+    crg_lib_rel: str | None,
     run_peakrdl: bool,
 ) -> list[Path]:
     written: list[Path] = []
@@ -119,7 +119,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Do not recursively expand [SUB_CRGS] mounted child specs",
     )
-    parser.add_argument("--crg-lib-rel", type=str, default="../../crg_lib", help="Relative path to crg_lib")
+    parser.add_argument("--crg-lib-rel", type=str, default=None, help="Override library path relative to the single-block rtl/ directory")
     parser.add_argument(
         "--export-yaml",
         type=Path,
@@ -256,11 +256,9 @@ def main(argv: list[str] | None = None) -> int:
 
             if not args.check_only:
                 total_written: list[Path] = []
-                sub_lib_rel = (
-                    f"../{args.crg_lib_rel}"
-                    if not Path(args.crg_lib_rel).is_absolute()
-                    else args.crg_lib_rel
-                )
+                sub_lib_rel = args.crg_lib_rel
+                if sub_lib_rel and not Path(sub_lib_rel).is_absolute():
+                    sub_lib_rel = f"../{sub_lib_rel}"
                 generated_mods: set[str] = set()
                 for crg in soc.crgs:
                     rtl_mod = crg.spec.config.module_name
@@ -278,7 +276,8 @@ def main(argv: list[str] | None = None) -> int:
 
                 ov_folder = "soc_overview" if not soc.is_partial else f"{soc.scope_name}_overview"
                 ov_dir = args.out_dir / ov_folder
-                total_written.append(write_full_soc_filelist(soc, ov_dir / "rtl", crg_lib_rel=sub_lib_rel))
+                filelist = write_full_soc_filelist(soc, ov_dir / "rtl", crg_lib_rel=sub_lib_rel)
+                total_written.extend([filelist, filelist.with_name(filelist.stem + "_abs.f")])
                 total_written.extend(write_full_soc_rdl(soc, ov_dir / "csr", run_peakrdl=args.run_peakrdl))
                 total_written.extend(write_full_soc_diagrams(soc, ov_dir / "diagram"))
                 total_written.extend(write_full_soc_sdcs(soc, ov_dir / "sdc"))

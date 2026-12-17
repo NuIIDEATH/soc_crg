@@ -1,6 +1,6 @@
 [project]
 name = "soc-crg"
-version = "2.2.0"
+version = "2.2.1"
 description = "SoC Clock & Reset Generator (CRG) Automation Toolchain"
 readme = "README.md"
 license = { text = "MIT" }

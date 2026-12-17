@@ -1589,6 +1589,10 @@ def analyze_crg(spec: CrgSpec) -> AnalyzedCrg:
                 if rs.src_type in {"EXT", "WDT", "DBG", "SW_GLB"}:
                     reserved_ports.add(f"hw_rst_cause_{rs.name}")
     user_sigs = (set(clk_sources_map) | set(clk_nodes_map) | set(rst_sources_map) | set(rst_nodes_map))
+    internal_dft = {"crg_mbist_mode", "crg_test_cg_en", "crg_test_rst_bypass"}
+    dft_conflicts = sorted((user_sigs | reserved_ports | {cfg.dft_scan_clk}) & internal_dft)
+    if dft_conflicts:
+        errors.append(f"{mod}: Signal name(s) collide with internal MBIST controls: {dft_conflicts}")
     port_collisions = sorted(user_sigs & reserved_ports)
     if port_collisions:
         errors.append(f"{mod}: Signal name(s) collide with auto-generated top-level ports: {port_collisions}")
