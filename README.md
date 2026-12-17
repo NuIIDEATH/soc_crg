@@ -1,11 +1,11 @@
 # SoC CRG Automation Toolchain (v2.2.1)
 
 Production-grade Clock & Reset Generator (CRG) automation toolchain for hierarchical SoCs.
-Core generation uses pure Python 3.10+ stdlib with **zero external pip dependencies** (ready for air-gapped EDA servers; optional `peakrdl` plugins for one-shot CSR RTL/RAL/C-Header/HTML/IP-XACT compilation). Generates **SystemVerilog-2012 RTL**, **Accellera SystemRDL 2.0 (PeakRDL-regblock native)** CSR definitions, **Track A Pure Static Standard SDC 2.1** & **Track B Hierarchical Top-Integration Tcl (`*_top_integ.tcl`)**, **Synopsys DC/FC/ICC2 & Cadence Genus/Innovus preservation scripts**, **Synopsys VC SpyGlass** & **Cadence JasperGold CDC/RDC** signoff scripts, **non-Graphviz interactive SVG/HTML + per-mode static SVG + Draw.io** diagrams, and **Verilator-verified** testbenches.
+The core generator uses the Python 3.10+ standard library. It produces SystemVerilog RTL, SystemRDL 2.0 register definitions, SDC 2.1 constraints, integration Tcl, CDC/RDC and DFT scripts, and interactive diagrams. Optional PeakRDL plugins generate CSR RTL, register models, C headers, HTML and IP-XACT.
 
-## 3-Sheet Excel & YAML SSOT Specification
+## 3-Sheet XLSX & YAML SSOT Specification
 
-Clock and reset topologies stay cleanly decoupled (supporting 1:1, 1:N, N:1, and 1:N CBC fan-out) across three compact English sheets with native Excel data-validation dropdowns (losslessly convertible to/from Git-friendly YAML 1.2):
+Clock and reset topologies stay cleanly decoupled (supporting 1:1, 1:N, N:1, and 1:N CBC fan-out) across three compact English sheets with native XLSX data-validation dropdowns (losslessly convertible to/from Git-friendly YAML 1.2):
 
 1. **`1_Overview`**:
    - **`[CONFIG]`**: Module identity (`module_name`, `crg_role`, `subsys_name`), hierarchy (`block_hier`, `crg_hier`, `hier_instance`), APB window (`apb_base_addr`, `apb_addr_width`, `apb_data_width`, `apb_clk_name`, `apb_rst_name`, `por_rst_name`), STA/DFT/CDC/Status controls (`default_mux_policy`, `dft_occ_mode`, `auto_clk_anchor`, `enable_clk_obs`, `enable_clk_en_status`, `enable_rst_status`, `cdc_sync_stages`, `export_hw_status`).
@@ -23,7 +23,7 @@ Clock and reset topologies stay cleanly decoupled (supporting 1:1, 1:N, N:1, and
 ## Hardware, V2.2 Features & EDA Signoff Architecture
 
 - **23-Module Foundry-Neutral `crg_lib/`**: Behavioral, FPGA (`CRG_TECH_FPGA`), ASIC standard-cell (`CRG_TECH_ASIC_STD`), and DFT OCC (`CRG_TECH_DFT_OCC`) wrappers using neutral placeholder cell names (`TECH_CLK_ICG`, `TECH_CLK_BUF`, `TECH_CLK_INV`, `TECH_CLK_AND2`, `TECH_CLK_OR2`, `TECH_CLK_MUX2`, `TECH_RST_MUX2`, `TECH_RST_AND2`, `TECH_RST_OR2`, `TECH_CDC_SYNC2_ARST`, `TECH_CDC_SYNC2_ASET`, `TECH_RST_SYNC_FF`) for clean open-source distribution and zero-friction PDK porting:
-  - ICGs (`crg_icg`, `crg_icg_sync`), glitch-free N-way clock muxes with dead-clock recovery (`crg_clk_mux_n`), dedicated clock/reset leaf wrappers (`crg_clk_buf`, `crg_clk_inv`, `crg_clk_and2`, `crg_clk_or2`, `crg_rst_and2`, `crg_rst_or2`, `crg_dft_clk_mux`, `crg_dft_rst_mux`), lookahead glitch-free integer dividers (`crg_clk_div_int`, `crg_clk_div_fixed`), phase-aligned synchronous divider groups (`crg_sync_div_grp`), ARM synchronous enable-pulse dividers (`crg_clken_gen`), glitch-free CBC (`crg_cbc`), 2-FF lock-gated PLL gate (`crg_pll_gate`), configurable OCC (`dft_occ_mode`: `PLACEHOLDER` `crg_occ_stub` / `INTERNAL` `crg_occ` / `EXTERNAL`), clock observation monitor (`crg_clk_obs`), reset synchronizer (`crg_rst_sync`), and pure single-async-reset DFF + 2-FF synchronizer cold-POR reset-cause latch (`crg_rst_cause`).
+  - ICGs (`crg_icg`, `crg_icg_sync`), glitch-free N-way clock muxes with dead-clock recovery (`crg_clk_mux_n`), dedicated clock/reset leaf wrappers (`crg_clk_buf`, `crg_clk_inv`, `crg_clk_and2`, `crg_clk_or2`, `crg_rst_and2`, `crg_rst_or2`, `crg_dft_clk_mux`, `crg_dft_rst_mux`), lookahead glitch-free integer dividers (`crg_clk_div_int`, `crg_clk_div_fixed`), phase-aligned synchronous divider groups (`crg_sync_div_grp`), synchronous enable-pulse dividers (`crg_clken_gen`), glitch-free CBC (`crg_cbc`), 2-FF lock-gated PLL gate (`crg_pll_gate`), configurable OCC (`dft_occ_mode`: `PLACEHOLDER` `crg_occ_stub` / `INTERNAL` `crg_occ` / `EXTERNAL`), clock observation monitor (`crg_clk_obs`), reset synchronizer (`crg_rst_sync`), and pure single-async-reset DFF + 2-FF synchronizer cold-POR reset-cause latch (`crg_rst_cause`).
 - **Cross-Hierarchy DVFS Solver (Scheme A Re-Solve & Upstream-OFF Closure)**:
   - Propagates upstream `TOP_IN` frequencies and upstream `OFF` gates across 3+ CRG levels in topological order (synthesizing `inherited` pass-through modes for intermediate CRGs without `[MODES]`), automatically re-solving downstream `div_overrides` / `mux_locks` in `soc_stitch.py` while keeping standalone per-block `resolved_modes` completely unpolluted.
   - Emits `[WARN]` on divider/mux re-solves and unmapped orphan sub-CRG modes; fails loudly on unachievable explicit targets over upstream-gated clocks.
@@ -31,13 +31,13 @@ Clock and reset topologies stay cleanly decoupled (supporting 1:1, 1:N, N:1, and
   - Lock-free atomic W1S/W1C `_SET` / `_CLR` strobes (`singlepulse` -> `hwset`/`hwclr`), cold-POR `cold_arst_n` separation (`activelow = true; async = true;`), pinned `reg_offset`, per-block `csr/gen_csr.sh`, full-chip aggregated `soc_overview/csr/soc_crg_top.rdl`, and automatic `--run-peakrdl` invocation (auto-detecting `PATH` or local `.venv/bin/peakrdl`).
   - **Paired Settled Status Registers (default `Y`)**: `CLK_EN_STATUS_<SUBSYS>` (`enable_clk_en_status`) & `RST_STATUS_<SUBSYS>` (`enable_rst_status`) sample a 1-cycle settled FF Q-pin in the target clock/CBC domain and synchronize via `crg_cdc_sync` (`cdc_sync_stages=2..4`) into APB — matching `CLK_EN_<SUBSYS>` / `SW_RST_<SUBSYS>` bit-for-bit (including ECO `bit:N` locks) so polling `== 0` guarantees zero subsequent clock edges before power-down/ISO and `== 1` confirms reset deassertion.
   - **Signal-Level Bidirectional DAG & HW Integration**: Signal-level DAG stitching supports bidirectional Top $\leftrightarrow$ PHY/Sub-CRG clocks/resets (e.g. PHY-recovered clocks returning to Top CRG) and `clk_obs_out` cascading, plus optional `export_hw_status` (PMU/GIC hardware status pins) and cross-CRG DFT port consistency DRC.
-- **Track A + Track B SDC & Backend Signoff (PrimeTime & Tempus)**:
-  - **Track A — Pure Static Standard SDC 2.1**: Self-contained, zero-helper-file functional & DVFS Mode SDCs (`*_func.sdc`, `*_mode_<m>.sdc`) at both block and `<scope>_overview/sdc/` scopes, with zero fabricated clocks or constant-pin conflicts when upstream `TOP_IN` clocks are gated `OFF`. Test clock ownership stays 100% with commercial DFT tools (no `*_scan_*.sdc`).
+- **Track A and Track B timing constraints**
+  - **Track A — Pure Static Standard SDC 2.1**: Self-contained, zero-helper-file functional & DVFS Mode SDCs (`*_func.sdc`, `*_mode_<m>.sdc`) at both block and `<scope>_overview/sdc/` scopes, with zero fabricated clocks or constant-pin conflicts when upstream `TOP_IN` clocks are gated `OFF`. Test clock ownership stays 100% with the DFT flow (no `*_scan_*.sdc`).
   - **Track B — Hierarchical Top-Integration Tcl (`*_top_integ.tcl`)**: Reusable `apply_<scope>_crg_sdc` + `apply_crg_deferred_async_groups` procedures for functional & `-mode <MODE>` multi-instance / top-level assembly without clobbering upstream clocks.
-  - **Backend, Commercial DFT (6-Mode incl. MBIST), UPF & CDC/RDC Signoff**: Tool-aware `*_dont_touch.tcl` (CTS-safe ungroup protection including `u_dft_scan_mux_*`, `u_dft_pll_bypass_*`, `u_pll_gate_*`, `u_sync_grp_*`, and `crg_occ_stub` boundaries), clockless 3-piece commercial DFT handoff (`*_dft_nonscan.tcl` for Tessent/Modus/TestMAX, `*_dft_crg_case.tcl` supporting `stuckat_shift`/`stuckat_capture`/`atspeed_shift`/`atspeed_capture`/`mbist`, and `*_dft_handoff.yaml`), `*_upf_handoff.yaml`, `*_vc_spyglass.tcl`, and `*_jaspergold_cdc.tcl`.
+  - **Implementation and test** — `*_dont_touch.tcl` protects clock and reset boundaries. The DFT package includes scan exclusions, case analysis for shift, capture and MBIST, and an OCC insertion manifest. Separate files describe power domains and CDC/RDC checks.
   - **Zero-Intrusive Auto SVA (`dv/<mod>_sva.sv` & `<mod>_sva.f`)**: 10 categories of concurrent assertions & coverage (`GF_MUX` `$onehot0`, MUX OOB clamp, dynamic divider CDC stability/clamp, CBC clock-gate/reset protocol, `RST_CAUSE` stickiness, `RST_MASK` masking, APB OOB/X-guard, PLL lock-gate zero-leakage, `CLK_EN_STATUS_*` physical stop safety, `RST_STATUS_*` settled consistency) guarded by `` `ifndef SYNTHESIS `` / `` `ifndef VERILATOR ``, with opt-in `bind` gated by `` `ifdef CRG_SVA_AUTO_BIND `` (disabled by default; excluded from synthesis `crg_filelist.f`).
 - **Interactive Schematics, Per-Mode DVFS SVGs & CSR Overlay**:
-  - Non-Graphviz SVG/HTML (`*_clock_tree.html`, `*_reset_tree.html`) + Draw.io (`.drawio`) with `#layer-edges-active` anti-occlusion wire elevation, **interactive `Operating Mode (DVFS)` live switcher** (`MAX` + every Mode with live frequency/`OFF`/MUX-pruning updates and per-node DVFS table), **one-click `CSR Overlay` register tag toggle** + structured Inspector (`CSR Control Regs`, `CSR Status Regs (RO)`, `SW Control Sequence`), and **standalone per-mode static SVGs** (`<mod>_clock_tree_mode_<m>.svg`, `<scope>_clock_tree_mode_<m>.svg`).
+  - Non-Graphviz SVG/HTML (`*_clock_tree.html`, `*_reset_tree.html`) + editable `.drawio` files with `#layer-edges-active` anti-occlusion wire elevation, **interactive `Operating Mode (DVFS)` live switcher** (`MAX` + every Mode with live frequency/`OFF`/MUX-pruning updates and per-node DVFS table), **one-click `CSR Overlay` register tag toggle** + structured Inspector (`CSR Control Regs`, `CSR Status Regs (RO)`, `SW Control Sequence`), and **standalone per-mode static SVGs** (`<mod>_clock_tree_mode_<m>.svg`, `<scope>_clock_tree_mode_<m>.svg`).
 - **Top-Level Interface SSOT Documentation & YAML IR**:
   - Single-source-of-truth `collect_top_ports(crg)` drives both `<mod>.sv` port declarations and `<mod>_spec.md` `## Top-Level Interface Specification` (8 categorized tables + aligned `DFT 6-Mode Pin Truth Table` including `MBIST`), `<scope>_overview.md` `## 6. Top-Level SoC Boundary & Integration Interfaces` (boundary pins, shared DFT/OCC chain, per-instance APB windows, internal harness checklist), and `*_ir.yaml` (`top_ports`, `mode_map`, `boundary_ports`).
 - **Verification Suite**: Built-in DRCs, Verilator `-Wall` lint (behavioral + `CRG_TECH_ASIC_STD` + `CRG_TECH_FPGA` + `CRG_TECH_DFT_OCC` + real PeakRDL `*_csr.sv`), live `tb/tb_crg_lib.sv` & end-to-end top-CRG APB simulation, and a **12-CRG / 7-module / 323-clock / 153-reset flagship stress test** (`tests/test_large_soc_stress.py`).
@@ -48,7 +48,7 @@ Clock and reset topologies stay cleanly decoupled (supporting 1:1, 1:N, N:1, and
 # 0. Optional: install PeakRDL plugins into local .venv (Python 3.12 recommended)
 uv sync
 
-# 1. Generate the 4 example SoC CRG Excel specifications (Top + CPU + NPU + PERI)
+# 1. Generate the 4 example SoC CRG XLSX specifications (Top + CPU + NPU + PERI)
 python3 examples/create_example_soc.py
 
 # 2. Subsystem Owner: standalone subsystem generation (add --run-peakrdl to invoke PeakRDL)
@@ -83,68 +83,28 @@ python3 tools/crg_gen.py \
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-## Cadence regression example
+## Regression and integration
 
-For builds outside the generated `rtl/` directory, use `crg_filelist_abs.f` or `soc_overview/rtl/soc_full_crg_filelist_abs.f`. For example, use `read_hdl -language sv -f /path/to/soc_overview/rtl/soc_full_crg_filelist_abs.f` in Genus. Regenerate these files after moving the design or library. The relative filelists remain available for local builds.
+Use `crg_filelist.f` from the generated `rtl/` directory. From other directories, use `crg_filelist_abs.f` or `soc_overview/rtl/soc_full_crg_filelist_abs.f`. Regenerate absolute paths after moving the design or library.
 
-For Genus, source `*_dont_touch.tcl` after elaboration to preserve clock anchors and again after `syn_map` to protect mapped leaf cells. Check each skipped DFT constraint against the mapped netlist. The Track B procedure for `npu_subsys_crg` is now `apply_npu_subsys_crg_sdc`. Update calls that used the repeated suffix.
+Source `*_dont_touch.tcl` after elaboration to protect clock anchors and again after mapping to protect leaf cells. Check skipped constraints against the mapped netlist. The Track B procedure for `npu_subsys_crg` is `apply_npu_subsys_crg_sdc`.
 
-For FPV, define `FORMAL` or `JASPER` when analyzing SVA to omit the simulation-only APB X/Z check. The RTL library, generated RTL, CSR and SVA use 1 ns / 1 ps. Use `xrun -timescale 1ns/1ps` for any additional source files without a timescale.
+For formal verification, define `FORMAL` to omit the simulation-only APB X/Z check. Use 1 ns / 1 ps for the library, generated RTL, CSR, SVA and testbench.
 
-
-Generate the CPU example with bare top-level ports. Run the EDA commands from the generated `rtl/` directory so the filelist and SDC paths resolve. PeakRDL creates the CSR package and RTL referenced by the filelist.
-
-```bash
-uv sync
-.venv/bin/python tools/crg_gen.py examples/subsys_cpu_crg.xlsx \
-  --hier "" --run-peakrdl -o output/cadence_cpu
-cd output/cadence_cpu/rtl
-xrun -sv -f crg_filelist.f ../../../tb/tb_crg_mbist.sv -top tb_crg_mbist
-```
-
-The CPU smoke test clears the debug clock enable via APB and checks the clock and reset overrides. The MBIST code is `dft_scan_mode=1`, `dft_atpg_mode=0`, `dft_atspeed_mode=1`, `dft_occ_bypass=1`. Keep these controls static during test. The normal handoff also drives `dft_cg_en=1` and `dft_rst_bypass=1`. The smoke test holds both low to exercise the internal override. Per-channel DFT opt-outs, PLL lock protection and divider cadence still apply.
-
-For a Genus CUI elaboration and SDC smoke test, use the same directory. Provide the target library through the site's normal Genus setup for mapped synthesis.
+Run the CPU MBIST test and the four-block clock propagation test from the repository root.
 
 ```bash
-cat > read_crg.tcl <<'TCL'
-set f [open crg_filelist.f r]
-set files {}
-while {[gets $f line] >= 0} {
-    if {[regexp {^\+incdir\+(.+)$} $line -> dir]} {set_db init_hdl_search_path [list $dir]}
-    if {[string match *.sv $line]} {lappend files $line}
-}
-close $f
-read_hdl -sv $files
-elaborate cpu_subsys_crg
-read_sdc ../sdc/cpu_subsys_crg_func.sdc
-source ../constraints/cpu_subsys_crg_dont_touch.tcl
-exit
-TCL
-genus -files read_crg.tcl
+.venv/bin/python -m unittest discover -s tests -p test_crg_flow.py -k mbist_with_generated_peakrdl
+.venv/bin/python -m unittest discover -s tests -p test_crg_flow.py -k four_crg_test_clock_propagation
 ```
 
-For JasperGold CDC (target releases 22.03–25.09), initialize CDC before elaboration. The generated script reads the functional SDC, configures detection and runs structural extraction. Inspect the log for errors and deprecated commands, including WCD001.
+The CPU smoke test clears the debug clock enable via APB and checks the clock and reset overrides. The MBIST code is `dft_scan_mode=1`, `dft_atpg_mode=0`, `dft_atspeed_mode=1`, `dft_occ_bypass=1`. Keep these controls static during test. The normal handoff also drives `dft_cg_en=1` and `dft_rst_bypass=1`. The smoke test holds both low to exercise the internal override. Per-channel DFT opt-outs, PLL lock protection and divider timing still apply.
 
-```bash
-cat > run_cdc.tcl <<'TCL'
-clear -all
-check_cdc -init
-analyze -sv12 -f crg_filelist.f
-elaborate -top cpu_subsys_crg
-source ../constraints/cpu_subsys_crg_jaspergold_cdc.tcl
-exit
-TCL
-jg -cdc -batch run_cdc.tcl
-```
-
-For a stitched run, analyze the integration wrapper together with `<scope>_crg_filelist.f` and elaborate the wrapper. JasperGold paths use dots. SDC and Genus use slashes between instances. Queries inside generate scopes support both dot and slash notation. The script accepts per-instance `CRG_HIER(id)` overrides. Mixed designs use the minimum configured CDC and reset depths across instances. Set `CRG_JG_BLACKBOX_SYNC` to 1 only for a black-box `crg_cdc_sync`. Review optional DFT constants against the functional SDC before enabling them.
-
-**Waiver review is the design owner's responsibility.** The main CDC script never loads waivers. The example CDC filters cover entire violation tags across the design. Review each finding and narrow the filters before sourcing `../constraints/cpu_subsys_crg_jg_cdc_waiver.tcl`. In a separate `jg -superlint` session, analyze and elaborate the same RTL, then source `../constraints/cpu_subsys_crg_jg_superlint_waiver.tcl` only after reviewing the `RST_IS_DCMB` finding in `crg_dft_rst_mux`.
+For a stitched run, elaborate the integration wrapper with the full-chip filelist. Check instance paths, clock domains, resets, synchronizer depths and divider handshakes. Review each finding before applying a waiver. The main CDC flow leaves waiver templates unloaded.
 
 ## Documentation
 
-- [EDA reference review and signoff limits (中文)](docs/EDA_REFERENCE_REVIEW.md)
+- [Verification results and signoff checklist (中文)](docs/EDA_REFERENCE_REVIEW.md)
 
 - User Guide: [docs/USER_GUIDE.md](docs/USER_GUIDE.md) | [docs/USER_GUIDE_EN.md](docs/USER_GUIDE_EN.md)
 - Developer Guide: [docs/DEVELOPER_GUIDE.md](docs/DEVELOPER_GUIDE.md) | [docs/DEVELOPER_GUIDE_EN.md](docs/DEVELOPER_GUIDE_EN.md)

@@ -2551,7 +2551,7 @@ def _clk_node_info(
         mcp = n.div_min if n.sw_ctrl else n.div_default
         clk_gen_pill = ""
         clk_gen_names = ""
-        sdc_role = f"ARM CLKEN Enable Pulse (NO new clock; sync to {n.parents[0]}, MCP={mcp})"
+        sdc_role = f"CLKEN Enable Pulse (NO new clock; sync to {n.parents[0]}, MCP={mcp})"
     else:
         clk_gen_pill = ""
         clk_gen_names = ""

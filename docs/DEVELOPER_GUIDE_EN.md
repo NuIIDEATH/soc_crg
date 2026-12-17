@@ -18,16 +18,16 @@
 │       ├── __init__.py            # Package version (__version__ = "2.2.1")
 │       ├── xlsx_io.py             # Zero-dependency OpenXML (.xlsx) reader & styled writer (formulas, DV, CF, merges)
 │       ├── yaml_io.py             # Zero-dependency YAML 1.2 serializer & parser
-│       ├── excel_template.py      # 3-Sheet Excel builder + hidden formula engine (_MC / _MD)
-│       ├── schema.py              # Strongly-typed IR, Excel/YAML parsers, channel lowering, recursive [SUB_CRGS] & [INSTANCES]
+│       ├── *_template.py          # 3-Sheet XLSX builder + hidden formula engine (_MC / _MD)
+│       ├── schema.py              # Strongly-typed IR, XLSX/YAML parsers, channel lowering, recursive [SUB_CRGS] & [INSTANCES]
 │       ├── graph.py               # Single-CRG DAG topo-sort, freq propagation, CBC/SyncDiv binding, Mode solver, CSR alloc & DRC
 │       ├── soc_stitch.py          # Multi-CRG stitching, signal-level bidirectional DAG topo-sort, clk_obs_out cascade, LCA paths, Sub Modes re-solve & global DFT/APB DRC
 │       ├── gen_rdl.py             # SystemRDL 2.0 (.rdl) & PeakRDL build script generator
 │       ├── gen_rtl.py             # SystemVerilog-2012 RTL generator (clk_tree / rst_tree / top / filelist + collect_top_ports SSOT)
 │       ├── gen_sdc.py             # Track A static func/DVFS SDC 2.1 + Track B top-level integration Tcl + clockless 6-Mode (incl. MBIST) DFT case helper
-│       ├── gen_constraints.py     # Synthesis/PnR/CTS (dont_touch), VC SpyGlass, JasperGold, 3-vendor DFT Non-Scan, DFT/UPF Handoff YAML
+│       ├── gen_constraints.py     # Synthesis/PnR/CTS (dont_touch), CDC/RDC, DFT scan exclusions, DFT/UPF Handoff YAML
 │       ├── gen_sva.py             # Zero-intrusive explicit-port SVA & coverage generator (dv/<mod>_sva.sv & <mod>_sva.f, +define+CRG_SVA_AUTO_BIND)
-│       ├── gen_diagram.py         # Zero-CDN interactive HTML+SVG, pure SVG & native Draw.io (.drawio) schematic generators
+│       ├── gen_diagram.py         # Zero-CDN interactive HTML+SVG, pure SVG & editable XML (.drawio) schematic generators
 │       └── gen_docs.py            # Markdown architecture specs, Firmware Bring-Up guides & post-analysis YAML IR
 ├── docs/
 │   └── CRG_LLM_YAML_CONTRACT.md   # LLM YAML SSOT contract (whitelists & valid enums)
@@ -39,7 +39,7 @@
 ### 1.2 Compiler-Style Dataflow Pipeline
 
 ```text
-Excel (.xlsx) / YAML (.yaml)
+XLSX (.xlsx) / YAML (.yaml)
    │
    ▼  [schema.py] load_crg_spec() / expand_sub_crgs() / expand_crg_instances()
 CrgSpec (channels lowered into atomic MUX -> DIV/SYNC_DIV/CLKEN -> ICG -> OCC nodes)
@@ -84,7 +84,7 @@ Before modifying any generator or `crg_lib` primitive, verify these **4 strict c
 | `u_clk_tree/u_sync_grp_<g>/gen_sync_50duty/gen_ch[i]/u_div_mux/sel` | `gen_sdc.py`, `dont_touch.tcl` | Static `case_analysis` targets for `SYNC_50DUTY` divider group channels. |
 | `u_clk_tree/u_pll_gate_*/u_sync_{pll_lock,pll_en}/*` | `dont_touch.tcl` | CTS ignore-pin targets for pre-gate PLL lock synchronizers. |
 | `u_clk_tree/u_dft_scan_mux_*`, `u_clk_tree/u_dft_pll_bypass_*` | `gen_sdc.py`, `dont_touch.tcl` | At-Speed `-source` anchor pins for non-OCC branches and synthesis ungroup protection. |
-| `load_pending` / `upd_pending` / `do_atomic_upd` | `gen_constraints.py` | VC SpyGlass `configure_cdc_data_sync -des_qual` destination-domain qualifier nets. |
+| `load_pending` / `upd_pending` / `do_atomic_upd` | `gen_constraints.py` | CDC destination-domain qualifier nets. |
 
 ### 3.2 PeakRDL `hwif` & Cold/Warm Reset Contract (`gen_rdl.py` $\leftrightarrow$ `gen_rtl.py`)
 * `gen_rtl.py` conditionally emits `.hwif_in` / `.hwif_out` on `u_csr` via `has_hwif_in` / `has_hwif_out`; this must strictly match the fields emitted in `gen_rdl.py`.
@@ -94,7 +94,7 @@ Before modifying any generator or `crg_lib` primitive, verify these **4 strict c
 ### 3.3 At-Speed MUX Selection Consistency (`graph.py` $\leftrightarrow$ `gen_rtl.py` $\leftrightarrow$ `gen_sdc.py`)
 * `_atspeed_sel_for_mux()` (prefers `PLL`/`LOCAL_PLL`, then highest `freq_mhz_max`) is used in `graph.py` (7b-2 DRC), `gen_rtl.py` (`DFT_ATSPEED_SEL` & `_src_has_downstream_occ`), and `gen_sdc.py` (At-Speed Capture). All three MUST remain identical.
 
-### 3.4 Parameterized Excel Formula Engine (`excel_template.py`)
+### 3.4 Parameterized XLSX Formula Engine
 * Hidden sheets `_MC` (`A..AD`) and `_MD` (`A..BD`) are fully parameterized by `_MAX_MUX_PARENTS = 8`. To scale to 16-way MUXes in the future, update `_MAX_MUX_PARENTS` and `_MODE_DD_SEC_PAIRS` rather than hardcoding column letters.
 
 ---
@@ -106,9 +106,9 @@ By default (no macros defined), `crg_lib` uses synthesizable behavioral SystemVe
 1. **Map `CRG_TECH_ASIC_STD` Leaf Cells**: Replace the neutral placeholder cells (`TECH_CLK_ICG`, `TECH_CLK_BUF`, `TECH_CLK_MUX2`, `TECH_CDC_SYNC2_ARST`, `TECH_CDC_SYNC2_ASET`, `TECH_RST_SYNC_FF`, etc.) in `crg_lib/*.sv` with your target foundry's balanced clock cells and low-MTBF non-scan synchronizers.
 2. **Never Rename Leaf Instances**: Preserve `u_icg_cell`, `u_sync_cell`, `u_rst_sync_ff`, etc., so `*_dont_touch.tcl` and `*_func.sdc` match automatically.
 3. **Async-Set Synchronizer Integrity**: In `crg_cdc_sync.sv`, `RESET_VAL[i] == 1` MUST use a dedicated async-set synchronizer (`SDN`) with zero combinational inverters before the first flop (prevents `Ac_glitch03`).
-4. **Commercial DFT OCC Integration**:
-   * **Recommended**: Keep `dft_occ_mode = PLACEHOLDER` (`crg_occ_stub`), letting Tessent/Modus/TestMAX replace it in-place.
-   * **Macro Mode**: If using `dft_occ_mode = INTERNAL` with `+define+CRG_TECH_DFT_OCC`, map `dft_occ_macro` in `crg_occ.sv` to your vendor OCC cell.
+4. **DFT OCC Integration**:
+   * **Recommended**: Keep `dft_occ_mode = PLACEHOLDER` (`crg_occ_stub`), letting the DFT flow replace it in-place.
+   * **Macro Mode**: If using `dft_occ_mode = INTERNAL` with `+define+CRG_TECH_DFT_OCC`, map `dft_occ_macro` in `crg_occ.sv` to your target OCC cell.
 
 ---
 
@@ -116,7 +116,7 @@ By default (no macros defined), `crg_lib` uses synthesizable behavioral SystemVe
 
 ### 5.1 Adding a New `[CONFIG]` Parameter
 1. **`schema.py`**: Add the field with a default to `GlobalConfig`; parse/validate it in `_build_global_config()`; serialize it in `spec_to_yaml_dict()` and `export_spec_to_xlsx()`.
-2. **`excel_template.py`**: If it is an enum, add a `DataValidationRule` dropdown in `write_crg_excel()`.
+2. **Workbook template** — For enum fields, add a `DataValidationRule` dropdown to the `[CONFIG]` section.
 3. **`gen_docs.py`**: Export it in `analyzed_crg_to_ir_dict()`.
 
 ### 5.2 Adding a New DRC Check
@@ -124,9 +124,9 @@ By default (no macros defined), `crg_lib` uses synthesizable behavioral SystemVe
 * **Cross-CRG DRC**: Add to `stitch_soc_crgs()` in `soc_stitch.py`.
 
 ### 5.3 Modifying STA / CDC / DFT Constraints
-* **Track A Pure Static Func/DVFS SDC**: Edit `_emit_func_or_mode_body()` in `gen_sdc.py`. **Never** introduce `proc`, `eval`, `sizeof_collection`, or `get_attribute` in Track A, and never emit `*_scan_*.sdc` (test clocks belong to commercial DFT tools).
+* **Track A Pure Static Func/DVFS SDC**: Edit `_emit_func_or_mode_body()` in `gen_sdc.py`. **Never** introduce `proc`, `eval`, `sizeof_collection`, or `get_attribute` in Track A, and never emit `*_scan_*.sdc` (test clocks belong to the DFT flow).
 * **Track B Integration Tcl**: Mirror changes in `_emit_integ_func_or_mode_tcl()` in `gen_sdc.py`.
-* **Commercial 6-Mode DFT (incl. MBIST)**: Keep `gen_sdc.py` (`generate_dft_crg_case_tcl`), `gen_constraints.py` (`generate_dft_handoff_yaml`), and `gen_docs.py` (`DFT 6-Mode Pin Truth Table`) aligned.
+* **6-Mode DFT (incl. MBIST)**: Keep `gen_sdc.py` (`generate_dft_crg_case_tcl`), `gen_constraints.py` (`generate_dft_handoff_yaml`), and `gen_docs.py` (`DFT 6-Mode Pin Truth Table`) aligned.
 * **Backend/CDC/DFT Scripts**: Edit `gen_constraints.py`, always prefixing paths with `$_hp` (`[_crg_hp <crg_id>]`) so standalone and stitched flows stay identical.
 
 ---
@@ -139,13 +139,13 @@ Every change to the toolchain or `crg_lib` must pass:
    ```bash
    .venv/bin/python -m unittest discover -s tests -v
    ```
-   Must cover: Excel $\leftrightarrow$ YAML round-trip, 8-way `GF_MUX` formula cache, 3-level `[SUB_CRGS]` + signal-level bidirectional DAG + `Sub Modes` re-solve + Partial Stitch, minimal CRG without `hwif_in`, unlocked PLL (`Lock Gate=N`), mixed `OSC` + OCC At-Speed topologies, and live 10:1 fast-APB vs. slow-clock `CLK_EN_STATUS_*` / `RST_STATUS_*` Verilator + PeakRDL simulation.
+   Must cover: XLSX $\leftrightarrow$ YAML round-trip, 8-way `GF_MUX` formula cache, 3-level `[SUB_CRGS]` + signal-level bidirectional DAG + `Sub Modes` re-solve + Partial Stitch, minimal CRG without `hwif_in`, unlocked PLL (`Lock Gate=N`), mixed `OSC` + OCC At-Speed topologies, and live 10:1 fast-APB vs. slow-clock `CLK_EN_STATUS_*` / `RST_STATUS_*` Verilator + PeakRDL simulation.
 2. **PeakRDL + Verilator `-Wall` Co-Compilation**:
    Run `bash csr/gen_csr.sh` to emit `*_csr_pkg.sv` / `*_csr.sv`, then verify **0 Errors / 0 Warnings**:
    ```bash
    verilator --lint-only -Wall -f rtl/crg_filelist.f
    ```
-3. **Commercial EDA Signoff Checkpoints** (before major releases):
-   * **Genus / DC**: Verify post-synthesis `generate` hierarchy paths (`gen_gf_n/gen_ch[i]`, `gen_sync_50duty/gen_ch[i]`) match SDC pin paths.
-   * **Tempus / PrimeTime**: Load Track A (`read_sdc *_func.sdc`) and Track B (`source *_top_integ.tcl`); confirm zero unconstrained endpoints and zero clock collisions.
-   * **JasperGold / VC SpyGlass**: Confirm expected waivers for `crg_clk_mux_n` multi-bit reconvergence (`other_en_sync`, `sel_1hot_sync_ch0 & dead_clr_sync_ch0`) and `crg_rst_cause` dual POR synchronizers.
+3. **EDA Signoff Checkpoints** (before major releases):
+   * **Synthesis**: Verify post-synthesis `generate` hierarchy paths (`gen_gf_n/gen_ch[i]`, `gen_sync_50duty/gen_ch[i]`) match SDC pin paths.
+   * **Timing analysis**: Load Track A (`read_sdc *_func.sdc`) and Track B (`source *_top_integ.tcl`); confirm zero unconstrained endpoints and zero clock collisions.
+   * **CDC / RDC**: Confirm expected waivers for `crg_clk_mux_n` multi-bit reconvergence (`other_en_sync`, `sel_1hot_sync_ch0 & dead_clr_sync_ch0`) and `crg_rst_cause` dual POR synchronizers.

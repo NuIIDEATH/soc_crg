@@ -7,16 +7,16 @@
 
 ## 1. 工具链概述与产出物清单
 
-本工具链以 **3-Sheet Excel（`.xlsx`）** 或 **Git 友好型 YAML（`.yaml`/`.yml`）** 作为唯一真实数据源（SSOT），一键生成并严格对齐以下全流程交付物：
+本工具链以 **三表工作簿（`.xlsx`）** 或 **Git 友好型 YAML（`.yaml`/`.yml`）** 作为唯一真实数据源（SSOT），一键生成并严格对齐以下全流程交付物：
 
 | 目录 | 核心产出文件 | 目标团队与用途 |
 | :--- | :--- | :--- |
 | `csr/` | `<mod>_csr.rdl`、`gen_csr.sh`、`soc_crg_top.rdl` | **RTL / DV / FW**：SystemRDL 2.0 寄存器描述（支持原子 `_SET`/`_CLR` 与冷/暖复位分离），经 PeakRDL 生成 APB3 RTL、UVM RAL、C Header、HTML、IP-XACT |
 | `rtl/` | `<mod>.sv`、`<mod>_clk_tree.sv`、`<mod>_rst_tree.sv`、`crg_filelist.f`, `crg_filelist_abs.f` | **RTL / DV / 综合**：SystemVerilog-2012 可综合 RTL（含 1-bit Toggle CDC 握手、4 态 CBC、相对齐分频组、DFT 旁路） |
-| `sdc/` | `<mod>_vc_cdc.sdc`, `<mod>_func.sdc`、`<mod>_mode_<m>.sdc`、`<mod>_top_integ.tcl` | **STA / 综合 / PnR**：100% 功能与多 Mode DVFS 签核（Track A 纯静态标准 SDC 2.1 + Track B 顶层动态集成脚本；测试时钟归属商用 DFT 工具） |
-| `constraints/` | `<mod>_dont_touch.tcl`、`<mod>_vc_spyglass.tcl`、`<mod>_jaspergold_cdc.tcl`、`<mod>_jg_cdc_waiver.tcl`、`<mod>_jg_superlint_waiver.tcl`、`<mod>_dft_nonscan.tcl`、`<mod>_dft_crg_case.tcl`、`<mod>_dft_handoff.yaml`、`<mod>_upf_handoff.yaml` | **PnR/CTS / CDC/RDC / DFT / 低功耗**：三厂商（Synopsys / Cadence / Siemens Tessent）自适应约束、无时钟 6-Mode（含 MBIST）商业 DFT 交接三件套与 UPF 电源域交接清单 |
+| `sdc/` | `<mod>_vc_cdc.sdc`, `<mod>_func.sdc`、`<mod>_mode_<m>.sdc`、`<mod>_top_integ.tcl` | **STA / 综合 / PnR**：100% 功能与多 Mode DVFS 签核（Track A 纯静态标准 SDC 2.1 + Track B 顶层动态集成脚本；测试时钟归属DFT 流程） |
+| `constraints/` | `<mod>_dont_touch.tcl`、`<mod>_dft_nonscan.tcl`、`<mod>_dft_crg_case.tcl`、`<mod>_dft_handoff.yaml`、`<mod>_upf_handoff.yaml`、跨域检查脚本和豁免模板 | 保护层次与时钟锚点，配置 CDC/RDC 检查，提供 DFT 模式和电源域交接清单 |
 | `dv/` | `<mod>_sva.sv`、`<mod>_sva.f` | **DV / Formal**：零侵入 `bind` 10 类并发断言与功能覆盖率（默认不自动绑定，需加 `+define+CRG_SVA_AUTO_BIND` 启用；独立于综合 `crg_filelist.f`） |
-| `diagram/` | `<mod>_{clock,reset}_tree.{html,svg,drawio}` | **架构 / 评审**：零 CDN 离线交互式原理图（支持搜索、溯源、时钟域高亮）、纯 SVG 与可编辑 Draw.io |
+| `diagram/` | `<mod>_{clock,reset}_tree.{html,svg,drawio}` | **架构 / 评审**：零 CDN 离线交互式原理图（支持搜索、溯源、时钟域高亮）、纯 SVG 与可编辑的图形文件 |
 | `docs/` | `<mod>_spec.md`、`<mod>_ir.yaml`、`soc_full_overview.md` | **全团队 / FW**：Markdown 架构规格书、固件 Bring-Up 编程序列、机器可读后分析 IR |
 
 ---
@@ -33,12 +33,12 @@ python3 tools/crg_gen.py <spec1.xlsx|yaml> [spec2.xlsx|yaml ...] [OPTIONS]
 
 | 选项 | 默认值 | 含义与具体影响 | 推荐场景 |
 | :--- | :--- | :--- | :--- |
-| `excels`（位置参数） | 必填 | 一个或多个 `.xlsx` / `.yaml` / `.yml` 规格文件。单文件进入**单块模式**；多文件或含 `[SUB_CRGS]` / `[INSTANCES]` 展开出多个实例时自动进入**多 CRG 拼接模式**（生成 `soc_overview/` 或 `<scope>_overview/`）。 | 单子系统开发传 1 个文件；全芯片装配传顶层文件（配合 `[SUB_CRGS]`）或平铺传多个文件 |
+| 输入文件（位置参数） | 必填 | 一个或多个 `.xlsx` / `.yaml` / `.yml` 规格文件。单文件进入**单块模式**；多文件或含 `[SUB_CRGS]` / `[INSTANCES]` 展开出多个实例时自动进入**多 CRG 拼接模式**（生成 `soc_overview/` 或 `<scope>_overview/`）。 | 单子系统开发传 1 个文件；全芯片装配传顶层文件（配合 `[SUB_CRGS]`）或平铺传多个文件 |
 | `-o`, `--out-dir` | `output` | 输出根目录。单块模式下直接在该目录下生成 `csr/ rtl/ sdc/ ...`；多块模式下为每个**唯一 RTL 模块**生成 `<out-dir>/<module_name>/`，并生成 `<out-dir>/<scope>_overview/`。 | 建议按项目/版本隔离输出目录，如 `-o build/crg_v2` |
 | `--no-recurse` | 关闭 | **禁用 `[SUB_CRGS]` 递归展开**。开启后仅解析命令行显式传入的规格文件，不自动加载其 `[SUB_CRGS]` 中挂载的子表。 | 仅需独立检查或生成父级单个 CRG 模块（不想触发子系统拼接）时使用 |
 | `--crg-lib-rel` | 自动计算相对 `rtl/` 的路径 | 写入 `crg_filelist.f` 中的 `crg_lib` 相对路径。多块模式下工具会自动为子目录与 `overview/rtl/` 补加一级 `../`。 | 根据你的仓库目录深度调整，确保仿真/综合直接 `-f crg_filelist.f` 即可编译 |
-| `--export-yaml <DIR>` | 不导出 | 将解析后的顶层规格导出为 Git 友好的 `.yaml` SSOT 文件到指定目录。 | 架构师用 Excel 编辑后，导出 YAML 提交 Git 做 Code Review 与 Diff |
-| `--export-xlsx <DIR>` | 不导出 | 将解析后的规格反向导出为带下拉菜单、条件灰显和隐藏公式引擎的 3-Sheet `.xlsx` 工作簿。 | 从 YAML SSOT 重新生成精美 Excel 发给跨团队评审或填写 |
+| `--export-yaml <DIR>` | 不导出 | 将解析后的顶层规格导出为 Git 友好的 `.yaml` SSOT 文件到指定目录。 | 架构师用工作簿编辑后，导出 YAML 提交 Git 做 Code Review 与 Diff |
+| `--export-xlsx <DIR>` | 不导出 | 将解析后的规格反向导出为带下拉菜单、条件灰显和隐藏公式引擎的 3-Sheet `.xlsx` 工作簿。 | 从 YAML SSOT 重新生成工作簿，供其他团队评审或填写 |
 | `--run-peakrdl` | 关闭 | 生成 `.rdl` 后自动调用环境中的 `peakrdl`（自动搜寻 `PATH`、当前 Python 环境及仓库 `.venv/bin`），直接产出 `*_csr.sv`、UVM RAL、C Header 和 HTML 文档。 | 本地或 CI 已安装 `peakrdl` 时强烈推荐开启，一步出齐完整可编译 RTL |
 | `--mux-policy <POL>` | 空（按表内配置） | 全局覆盖 MUX 的 STA 约束策略：<br>• `LOCK_MAX` / `LOCK_FIRST` / `EXPAND`：仅覆盖 `MUX Policy` 留空的 MUX 行（等价于覆盖 `CONFIG.default_mux_policy`）。<br>• `FORCE_LOCK_MAX` / `FORCE_LOCK_FIRST` / `FORCE_EXPAND`：**强制覆盖所有 MUX 行**（忽略表内单行设置）。 | 综合/PnR 阶段若希望收敛时钟数量，可用 `--mux-policy LOCK_MAX`；全场景签核用默认 `EXPAND` |
 | `--check-only` | 关闭 | 仅执行解析、拓扑分析和全量 DRC 检查，**不写出任何文件**。DRC 失败返回非零退出码。 | Git Pre-commit Hook 或 CI 门禁快速校验规格表合法性 |
@@ -51,9 +51,9 @@ python3 tools/crg_gen.py <spec1.xlsx|yaml> [spec2.xlsx|yaml ...] [OPTIONS]
 
 ---
 
-## 3. 规格表填写详解（3-Sheet Excel & YAML SSOT）
+## 3. 规格表填写详解（三表工作簿 & YAML SSOT）
 
-Excel 包含 3 个可见工作表（`1_Overview`、`2_Clock_Tree`、`3_Reset_Tree`）和 2 个纯公式隐藏引擎（`_MC`、`_MD`，**切勿手动编辑**）。YAML 字段名与下表一一对应。
+工作簿包含 3 个可见工作表（`1_Overview`、`2_Clock_Tree`、`3_Reset_Tree`）和 2 个纯公式隐藏引擎（`_MC`、`_MD`，**切勿手动编辑**）。YAML 字段名与下表一一对应。
 
 ### 3.1 `1_Overview` — `[CONFIG]` 全局配置
 
@@ -71,7 +71,7 @@ Excel 包含 3 个可见工作表（`1_Overview`、`2_Clock_Tree`、`3_Reset_Tre
 | `apb_clk_name` / `apb_rst_name` | `clk_apb` / `rst_apb_n` | 驱动 `u_csr`、`u_rst_cause` 及 APB 侧 CDC 胶合逻辑的时钟与复位。 | **严禁**设为默认关闭（`SW_OFF`）的 ICG 或 `SW_HOLD` 复位（工具会直接报启动死锁 DRC Error） |
 | `por_rst_name` | `por_rst_n` | 芯片冷上电复位（Cold POR）。驱动 `crg_cbc` FSM、所有分频器/MUX 同步器及冷域 CSR（`RST_MASK`、`RST_CAUSE`、`AON`/`PMU`/`DBG`）。 | 必须为顶层最底层的硬复位源 |
 | `default_rst_sync_stages` | `2` | 默认复位同步器级数（必须 $\ge 2$）。 | 高频域可设为 `3`，常规保持 `2` |
-| `cdc_sync_stages` | `2` | 全局控制/状态 `crg_cdc_sync` 同步级数（`2..4`），同步下发至 RTL 与 VC SpyGlass / JasperGold 脚本。 | 先进工艺高频域建议设 `3`，常规保持 `2` |
+| `cdc_sync_stages` | `2` | 全局控制/状态 `crg_cdc_sync` 同步级数（`2..4`），同步下发至 RTL 与 CDC/RDC 脚本。 | 先进工艺高频域建议设 `3`，常规保持 `2` |
 | `occ_capture_pulses` | `2` | 仅在 `dft_occ_mode = INTERNAL` 时生效，控制内部 `crg_occ` 的 At-Speed 捕获脉冲数（1..16）。 | 常规 2-cycle Launch-on-Capture 保持 `2` |
 | `cbc_pre_cycles` / `hold` / `post` | `2` / `4` / `2` | `crg_cbc` 状态机在关钟保护、复位保持、释放后保护阶段的 `clk_parent` 周期数。 | 常规保持 `2/4/2`；有长复位脉宽要求的模拟 PHY 请在固件中通过延时控制 |
 | `enable_clk_obs` / `clk_obs_div_bits` | `N` / `3` | `Y` 时自动例化 `crg_clk_obs` 芯片回片时钟观测模块（输出纯 FF Q 端，支持子 CRG `clk_obs_out` 向父级级联，功能 SDC 自动关断并设 false path），`clk_obs_div_bits` 控制预分频位宽（1..6）。 | 建议 `TOP` CRG 开启 `Y` 便于 Silicon Bring-up，叶级小 CRG 可设 `N` |
@@ -80,7 +80,7 @@ Excel 包含 3 个可见工作表（`1_Overview`、`2_Clock_Tree`、`3_Reset_Tre
 | `export_hw_status` | `N` | `Y` 时在 CRG 顶层导出面向 PMU/GIC 的硬件状态端口（`hw_pll_lock_*`、`hw_cbc_busy_*`、`hw_rst_cause_*`）。 | 需要 PMU/GIC 硬件直连观测 PLL 锁相或复位原因时开启 `Y` |
 | `default_mux_policy` | `EXPAND` | 对 `2_Clock_Tree` 中 `MUX Policy` 留空的 MUX 生效的默认 STA 策略：`EXPAND`（展开全部支路）、`LOCK_MAX`（锁定最快支路）、`LOCK_FIRST`（锁定第 1 支路）。 | 推荐默认 `EXPAND`（全覆盖），收敛阶段可用 CLI `--mux-policy LOCK_MAX` 临时切换 |
 | `auto_clk_anchor` | `Y` | `Y` 时在所有 `DIV`、`INV`、出口 `MUX` 及非 `LOCK` 的 `MUX` 输出端自动插入 `size_only` 的 `crg_clk_buf` 锚点，使 `create_generated_clock` 绑定在稳定物理叶单元引脚上，免受综合打平影响。 | **强烈推荐保持 `Y`** |
-| `dft_occ_mode` | `PLACEHOLDER` | 控制 `2_Clock_Tree` 中 `DFT OCC = Y` 节点的 RTL 实现方式：<br>• `PLACEHOLDER`（**推荐默认**）：例化 `crg_occ_stub` 占位壳（受 `ungroup_ok=false` 保护），由 Tessent / Modus / TestMAX 原位替换。<br>• `INTERNAL`：例化工具库自带的 `crg_occ` 并自动串接 `dft_occ_si`/`dft_occ_so` 链。<br>• `EXTERNAL`：仅插 `crg_clk_buf`，在 `dft_handoff.yaml` 标记需外部插 OCC。 | 商业 DFT 流程（Tessent/Modus/TestMAX）一律用 **`PLACEHOLDER`**；纯前端自研仿真可用 `INTERNAL` |
+| `dft_occ_mode` | `PLACEHOLDER` | 控制 `2_Clock_Tree` 中 `DFT OCC = Y` 节点的 RTL 实现方式：<br>• `PLACEHOLDER`（**推荐默认**）：例化 `crg_occ_stub` 占位壳（受 `ungroup_ok=false` 保护），在 DFT 插入阶段原位替换。<br>• `INTERNAL`：例化工具库自带的 `crg_occ` 并自动串接 `dft_occ_si`/`dft_occ_so` 链。<br>• `EXTERNAL`：仅插 `crg_clk_buf`，在 `dft_handoff.yaml` 标记需外部插 OCC。 | 计划在后端替换 OCC 时使用 **`PLACEHOLDER`**；纯前端自研仿真可用 `INTERNAL` |
 | `dft_*`（10 个端口名） | `dft_scan_mode` 等 | 自定义 10 个工业级 DFT 控制端口名（`scan_mode`、`atpg_mode`、`atspeed_mode`、`scan_en`、`cg_en`、`rst_bypass`、`rst_n`、`scan_clk`、`occ_bypass`、`pll_bypass`）。 | 仅当项目顶层有强制 DFT 命名规范时修改 |
 
 ---
@@ -143,7 +143,7 @@ Excel 包含 3 个可见工作表（`1_Overview`、`2_Clock_Tree`、`3_Reset_Tre
 | `Source Clocks` | 单源或逗号分隔多源（最多 8 路） | 上游时钟源或已定义通道名。多源时自动启用 MUX。 |
 | `MUX Type` | `NONE` \| `GF_MUX` \| `MUX` | • `GF_MUX`（**强烈推荐**）：无毛刺 2-FF 互斥切换 + 死钟自动回退到 `sel=0`。<br>• `MUX`：纯组合静态多路器（仅用于非动态切换场景）。<br>• **注意**：`GF_MUX` 的第 1 路（`sel=0`）必须是上电常开安全时钟（如 `osc_24m`），严禁挂默认关断的 ICG。 |
 | `MUX Policy` | 留空 \| `EXPAND` \| `LOCK_MAX` \| `LOCK_FIRST` \| `LOCK:<p>` \| `<p1>,<p2>` | 单行覆盖 STA 对该 MUX 的处理策略：留空继承 `CONFIG.default_mux_policy`；填单个父时钟名则锁定该支路；填逗号分隔子集则仅展开指定支路并剪枝其余支路。 |
-| `Div Type` | `NONE` \| `INT` \| `ICG` \| `SYNC_ICG` \| `SYNC_50DUTY` \| `CLKEN` \| `CLKEN_ALIGN` \| `INV` | • `INT`：50% 占空比奇偶整数分频器（静态用 `crg_clk_div_fixed`，动态用 `crg_clk_div_int`，0° 上升沿对齐）。<br>• `ICG`：单通道脉冲门控分频（自动封装为单成员 `SYNC_ICG`）。<br>• `SYNC_ICG` / `SYNC_50DUTY`：多通道**相对齐同步分频组**（`crg_sync_div_grp`，LCM 边界原子更新，自动生成 CTS Skew Group）。<br>• `CLKEN` / `CLKEN_ALIGN`：ARM AMBA 风格同步时钟使能脉冲（前导沿/对齐沿），**不产生新时钟树**，SDC 自动输出消费者 FF 的 MCP 模板注释。<br>• `INV`：180° 时钟反相器（`crg_clk_inv`）。 |
+| `Div Type` | `NONE` \| `INT` \| `ICG` \| `SYNC_ICG` \| `SYNC_50DUTY` \| `CLKEN` \| `CLKEN_ALIGN` \| `INV` | • `INT`：50% 占空比奇偶整数分频器（静态用 `crg_clk_div_fixed`，动态用 `crg_clk_div_int`，0° 上升沿对齐）。<br>• `ICG`：单通道脉冲门控分频（自动封装为单成员 `SYNC_ICG`）。<br>• `SYNC_ICG` / `SYNC_50DUTY`：多通道**相对齐同步分频组**（`crg_sync_div_grp`，LCM 边界原子更新，自动生成 CTS Skew Group）。<br>• `CLKEN` / `CLKEN_ALIGN`：同步时钟使能脉冲（前导沿/对齐沿），**不产生新时钟树**，SDC 自动输出消费者 FF 的 MCP 模板注释。<br>• `INV`：180° 时钟反相器（`crg_clk_inv`）。 |
 | `Div Ratio` | 固定：`3` 或 `/3`<br>动态：`2-8 3` 或 `2-8` | 固定整数生成无 CSR 的定比硬件；范围 `min-max [default]` 生成带 `CLK_DIV_*` / `DIV_STATUS_*` 寄存器与 1-bit Toggle CDC 握手的动态分频器（硬件自带 `[min, max]` 钳位）。 |
 | `Sync Group` | 标识符 | 仅 `SYNC_ICG` / `SYNC_50DUTY` 必填。同组所有成员必须共享同一上游时钟源与同一 `Div Type`。 |
 | `ICG Mode` | `NONE` \| `FIXED_ON` \| `SW_ON` \| `SW_OFF` \| `SW_ON_HW` \| `SW_OFF_HW` | • `NONE`：不插门控。<br>• `FIXED_ON`：常开 ICG（无 CSR）。<br>• `SW_ON` / `SW_OFF`：带 `CLK_EN_*` 原子 SET/CLR 与 `CLK_EN_STATUS_*` 只读稳态状态寄存器，复位默认开/关。<br>• `*_HW`：额外引出 `hw_clk_req_<channel>` 顶层端口，与软件使能相或实现硬件自动门控。<br>• 可选 YAML 字段 `hw_clk_ack: true`：额外导出 `hw_clk_ack_<channel>` 硬件时钟使能应答端口。 |
@@ -214,14 +214,14 @@ python3 tools/crg_gen.py specs/pcie_sub_crg.xlsx -o build/pcie_partial
 工具链同时提供两套完全对齐的 STA 约束，按场景二选一即可：
 
 1. **Track A（纯静态标准 SDC 2.1，推荐用于独立 Block 与全芯片常规 MMMC 签核）**
-   * 文件：`*_func.sdc`、`*_mode_<m>.sdc`（不产出 Scan SDC，避免与商用 DFT 工具测试时钟冲突）。
-   * 特点：零 `proc`、零 `eval`、零工具私有命令，PrimeTime / Tempus / DC / Genus / Innovus / JasperGold 均可直接 `read_sdc`。
+   * 文件：`*_func.sdc`、`*_mode_<m>.sdc`（不产出 Scan SDC，避免与DFT 流程测试时钟冲突）。
+   * 采用静态 SDC 2.1 语法，可直接用 `read_sdc` 加载。
    * 每个 MMMC View 直接加载对应的 `*_mode_<m>.sdc`（无需先读 `func.sdc`），且所有档位时钟名保持一致。
 
 2. **Track B（顶层集成辅助 Tcl，推荐用于集成进第三方/异构 SoC 顶层）**
    * 文件：`*_top_integ.tcl`。
    * 特点：自动探测上游 `TOP_IN` 引脚上是否已到达 0 / 1 / N 颗外部时钟，有则直接基于外部时钟派生，无则自动补建；支持 `-prefix` 防重名与 `-defer_async_groups` 避免过早切异步组。
-   * **Tempus / PrimeTime 推荐调用方式**：
+   * **顶层时序分析调用示例**
      ```tcl
      # 1. 先加载顶层外部/第三方时钟约束
      read_sdc top_external_clks.sdc
@@ -234,13 +234,13 @@ python3 tools/crg_gen.py specs/pcie_sub_crg.xlsx -o build/pcie_partial
      apply_crg_deferred_async_groups
      ```
 
-### 场景 E：商业 DFT 交接（Tessent / Cadence Modus / Synopsys TestMAX）
+### 场景 E：DFT 交接
 
 1. **配置约定**：规格表中 `CONFIG.dft_occ_mode` 保持默认 **`PLACEHOLDER`**。
 2. **三件套交接包**（位于 `constraints/` 目录）：
    * `*_dft_handoff.yaml`：机器可读清单，完整列出所有 OCC 插入点（`inst_path`、`fast_clk_pin`、`clk_out_pin`、`max_freq_mhz`）、9 个 DFT 控制端口在 6 态（含 `MBIST`）下的真值表、复位旁路映射与非扫链清单。
-   * `*_dft_nonscan.tcl`：三厂商自适应脚本（自动识别 Tessent `add_nonscan_instances`、Cadence Stylus `.dft_dont_scan true`、Synopsys `set_scan_element false`），**排除所有时钟/复位/同步器/CBC/ResetCause 及顶层 APB CDC 胶合 FF，同时保留 `u_csr` 配置寄存器可扫**。
-   * `*_dft_crg_case.tcl`：纯 CRG 内部 `set_case_analysis` 与 CDC/MCP 例外脚本，**绝不定义任何时钟或时钟组**（将时钟定义权 100% 留给商业 DFT 工具）。支持 6 态（含 `-mode mbist`）与 `-no_scan_en` 选项：
+   * `*_dft_nonscan.tcl` 根据可用命令设置扫描排除项，覆盖时钟、复位、同步器、CBC、复位原因和顶层 APB 跨域逻辑。保留 `u_csr` 配置寄存器的可扫描性。
+   * `*_dft_crg_case.tcl`：纯 CRG 内部 `set_case_analysis` 与 CDC/MCP 例外脚本，**绝不定义任何时钟或时钟组**（将时钟定义权 100% 留给DFT 流程）。支持 6 态（含 `-mode mbist`）与 `-no_scan_en` 选项：
      ```tcl
      source soc_full_dft_crg_case.tcl
      # Stuck-At 移位 / 捕获
@@ -256,15 +256,15 @@ python3 tools/crg_gen.py specs/pcie_sub_crg.xlsx -o build/pcie_partial
 ### 场景 F：综合 / PnR / CTS 与工艺库移植
 
 1. **工艺库映射**：流片综合前，编辑 `crg_lib/crg_lib_defines.svh`（或在综合命令加 `+define+CRG_TECH_ASIC_STD`），将 12 个工艺原语（`TECH_CLK_ICG`、`TECH_CLK_BUF`、`TECH_CLK_MUX2`、`TECH_CDC_SYNC2_ARST`/`TECH_CDC_SYNC2_ASET`、`TECH_RST_SYNC_FF` 等）替换为目标 Foundry 标准单元。
-2. **加载约束**：在 Genus / DC / Innovus / ICC2 / FC 中加载 `constraints/*_dont_touch.tcl`（必要时先覆盖 `set CRG_HIER(<crg_id>) "u_top/..."`）：
+2. **加载约束**：在综合和布局布线阶段加载 `constraints/*_dont_touch.tcl`（必要时先覆盖 `set CRG_HIER(<crg_id>) "u_top/..."`）：
    * 对时钟/复位叶单元设 `size_only`（允许 CTS/PnR 调驱动与修 DRV）；
    * 对 `u_sync_cell` / `u_rst_sync_ff` / `u_occ_macro` 设 `dont_touch`；
-   * 对 `u_clk_tree`、`u_rst_tree`、锚点与 `crg_occ_stub` 仅设 `ungroup_ok false` / `boundary_opto false`（**不设 `dont_touch`**，确保 CTS 正常插 Buffer）；
+   * 禁止自动展开时钟树、复位树和 OCC 占位层次，关闭模块边界优化。单独保护直通时钟锚点，允许 CTS 在时钟树中插入缓冲器；
    * 自动为 `SYNC_DIV` 组创建 CTS Skew Group，为预门控同步器与 `clk_obs` 创建 CTS Ignore Pin。
 
-### 场景 G：CDC / RDC 签核（VC SpyGlass & JasperGold）
+### 场景 G：CDC / RDC 签核
 
-* 在 `rtl/` 目录下运行。JasperGold CDC 先执行 `check_cdc -init`、`analyze`、`elaborate`，再加载 `../constraints/<scope>_jaspergold_cdc.tcl`。脚本使用点分层次路径，导入功能 SDC，配置同步器、根复位与准静态信号检测，在时钟域配对后为动态分频添加 `sync_enabler`。VC SpyGlass 在读入设计前启用相应应用，展开后从 `constraints/` 加载 `*_vc_spyglass.tcl`，脚本读取专用 `*_vc_cdc.sdc`。详见[工具核对报告](EDA_REFERENCE_REVIEW.md)。CDC 和 SuperLint 豁免模板需由设计负责人审阅并缩小适用范围后手动加载。详见 [Cadence 示例](../README.md#cadence-regression-example)。
+* 设计展开前初始化跨域检查。展开后按脚本头部的路径说明加载约束，核对时钟域配对、根复位极性、同步级数、准静态信号和动态分频握手。先保存未豁免的报告，再按实例逐项审阅豁免模板。详见[验证结果和签核检查表](EDA_REFERENCE_REVIEW.md)。
 * **实机常见预期 Waiver（按设计意图确认即可）**：
   1. `crg_clk_mux_n` 内 `other_en_sync` 与 `sel_1hot_sync_ch0 & dead_clr_sync_ch0` 的多比特同步后重汇聚（硬件由互斥锁与负电平锁存 ICG 保证无毛刺）；
   2. `crg_rst_cause` 独立 `u_sync_por_rst` 与顶层 `u_sync_por_apb` 之间的冷 POR 释放 1 拍偏斜（`sw_clr_*` 复位为 `0` 且软件远晚于复位释放后才访问）。
