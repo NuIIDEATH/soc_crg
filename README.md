@@ -12,7 +12,7 @@ Clock and reset topologies stay cleanly decoupled (supporting 1:1, 1:N, N:1, and
    - **`[CLK_SOURCES]`**: `OSC`, `PLL`, `LOCAL_PLL`, `TOP_IN`, `PAD`, `SCAN` with max frequency, duty cycle, async group, `from_crg`, optional `source_pin`, and `has_lock` lock-gating control.
    - **`[RST_SOURCES]`**: `POR`, `EXT`, `WDT`, `DBG`, `SW_GLB`, `TOP_IN` with active polarity, maskability (`RST_MASK`), and cold-POR reset-cause recording (`RST_CAUSE`).
    - **`[MODES]`**: Operating Mode / voltage corners (`Mode Name | Voltage (mV) | Sub Modes | Description`), supporting cross-CRG `Sub Modes` mapping by `crg_id`, `mount_id`, `module_name`, or unique `subsys_name` (blank matches same name or inherits pass-through mode across 3+ hierarchy levels).
-   - **`[SUB_CRGS]` & `[INSTANCES]`**: Recursive multi-level child CRG mounting (`mount_id`, `spec_file`, `hier_path`, `apb_offset`, `port_map`) and 1-RTL-to-N-instance reuse.
+   - **`[SUB_CRGS]`** supports one row per child instance. Repeat the same spec file with distinct mount IDs, hierarchy paths and APB offsets. See the [dual CPU example](examples/README.md).
    - **`[CLOCK_GROUPS]`**: Optional explicit `ASYNC` / `LOGICAL_EXCL` / `PHYSICAL_EXCL` SDC overrides.
 2. **`2_Clock_Tree`**:
    - One row per logical clock channel (`parent -> MUX/GF_MUX -> DIV/SYNC_DIV/CLKEN/INV -> ICG -> OCC`), with **OCC placed last** so At-Speed capture bursts are never swallowed by downstream dividers or gates.
@@ -48,8 +48,13 @@ Clock and reset topologies stay cleanly decoupled (supporting 1:1, 1:N, N:1, and
 # 0. Optional: install PeakRDL plugins into local .venv (Python 3.12 recommended)
 uv sync
 
-# 1. Generate the 4 example SoC CRG XLSX specifications (Top + CPU + NPU + PERI)
+# 1. Optional: regenerate both flat and hierarchical examples (overwrites example specs)
 python3 examples/create_example_soc.py
+
+# Load one hierarchical entry to deploy two CPU clusters, NPU and peripherals under TOP.
+python3 tools/crg_gen.py examples/hierarchical/top_crg.xlsx -o output/demo-xlsx
+# YAML alternative
+python3 tools/crg_gen.py examples/hierarchical/top_crg.yaml -o output/demo-yaml
 
 # 2. Subsystem Owner: standalone subsystem generation (add --run-peakrdl to invoke PeakRDL)
 python3 tools/crg_gen.py examples/subsys_npu_crg.xlsx -o output/standalone_npu --run-peakrdl
@@ -87,6 +92,8 @@ python3 tools/crg_gen.py \
 # 4. Run full automated verification (OpenXML, SV, RDL, PeakRDL, SDC, Tcl, DRC, Verilator -Wall & simulations)
 .venv/bin/python -m unittest discover -s tests -v
 ```
+
+See the [example instance map](examples/README.md) for hierarchy paths and APB addresses.
 
 ## Generated specifications
 

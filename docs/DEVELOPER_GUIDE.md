@@ -19,7 +19,7 @@
 │       ├── xlsx_io.py             # 零依赖 OpenXML (.xlsx) 读写引擎（支持公式、下拉、条件格式、合并单元格）
 │       ├── yaml_io.py             # 零依赖 YAML 1.2 序列化与解析器
 │       ├── excel_template.py          # 3-Sheet XLSX 生成器 + 隐藏公式引擎（_MC / _MD）
-│       ├── schema.py              # 强类型 IR 定义、XLSX/YAML 解析器、通道降级（Lowering）、递归 [SUB_CRGS] 与 [INSTANCES] 展开
+│       ├── schema.py              # 强类型 IR 定义、XLSX/YAML 解析器、通道降级（Lowering）、递归 [SUB_CRGS] 展开
 │       ├── graph.py               # 单 CRG DAG 拓扑排序、频率传播、4-Mode CBC/SYNC_DIV 绑定、Operating Modes 求解、CSR 分配与 DRC
 │       ├── soc_stitch.py          # 多 CRG 拼接、信号级双向 DAG 拓扑排序、clk_obs_out 级联、LCA 路径、Sub Modes 跨层重解与跨块 DFT/APB DRC
 │       ├── gen_rdl.py             # SystemRDL 2.0 (.rdl) 与 PeakRDL 构建脚本生成器
@@ -44,7 +44,7 @@
 ```text
 XLSX (.xlsx) / YAML (.yaml)
    │
-   ▼  [schema.py] load_crg_spec() / expand_sub_crgs() / expand_crg_instances()
+   ▼  [schema.py] load_crg_spec() / expand_sub_crgs()
 CrgSpec（通道已降级为原子 MUX -> DIV/SYNC_DIV/CLKEN -> ICG -> OCC 节点）
    │
    ▼  [graph.py] analyze_crg()
@@ -64,7 +64,7 @@ StitchedSoc（多 CRG 拓扑序、CrossLink、Partial Stitch 外部边界引脚�
 
 | 数据类 | 所在文件 | 关键字段与设计约定 |
 | :--- | :--- | :--- |
-| `GlobalConfig` | `schema.py` | `module_name`（RTL 模块名）与 `instance_name`（多实例唯一 ID）分离；统一通过 `crg_id` 属性获取唯一标识，`hier_instance` 由 `block_hier`/`crg_hier` 合成。 |
+| `GlobalConfig` | `schema.py` | `module_name`（RTL 模块名）与 `mount_path`（挂载路径）分离；统一通过 `crg_id` 属性获取唯一标识，`hier_instance` 由 `block_hier`/`crg_hier` 合成。 |
 | `ClkNode` | `schema.py` | `2_Clock_Tree` 的 1 行通道会被 `_lower_clock_row()` 拆解为 1~4 个原子 `ClkNode`，共享同一个 `channel_name`（用于 CSR 命名与 Mode 映射）。 |
 | `AnalyzedCrg` | `graph.py` | 所有后端生成器的只读输入。包含 `clk_topo_order`、`clk_anchor_inst`、`locked_plls`、`cbc_bindings`、`sync_div_groups`、`resolved_modes`、`registers`。 |
 | `StitchedSoc` | `soc_stitch.py` | 维护 `is_partial`（是否无 TOP 角色）、`scope_name`（`soc_full` 或入口 CRG ID）、`rel_hier_by_crg`（剥离 LCA 后的相对层次路径）及 `mode_map`。 |

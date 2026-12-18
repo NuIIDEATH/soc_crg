@@ -310,7 +310,7 @@ def main(argv: list[str] | None = None) -> int:
                 analyzed.append(crg)
                 cfg = crg.spec.config
                 lplls = sum(1 for s in crg.spec.clk_sources if s.src_type == "LOCAL_PLL")
-                id_tag = f"{cfg.crg_id} [RTL:{cfg.module_name}]" if cfg.instance_name else cfg.module_name
+                id_tag = f"{cfg.crg_id} [RTL:{cfg.module_name}]" if cfg.mount_path else cfg.module_name
                 _log(
                     f"[OK] Parsed '{xp}' -> {id_tag} ({cfg.crg_role}/{cfg.subsys_name}): "
                     f"{len(spec.clk_nodes)} clks, {len(spec.rst_nodes)} rsts, "
@@ -361,9 +361,8 @@ def main(argv: list[str] | None = None) -> int:
                     mod_dir = args.out_dir / rtl_mod
                     # Each unique CRG RTL module directory is generated ONCE using canonical pre-expansion spec
                     block_crg = crg
-                    if crg.spec.config.instance_name and rtl_mod in raw_specs_by_mod:
+                    if crg.spec.config.mount_path and rtl_mod in raw_specs_by_mod:
                         canonical = copy.deepcopy(raw_specs_by_mod[rtl_mod])
-                        canonical.config.instance_name = ""
                         block_crg = analyze_crg(canonical)
                     total_written.extend(
                         _generate_single_crg(block_crg, mod_dir, block_crg.spec.config.hier_instance if args.legacy_sdc else "", sub_lib_rel, args.run_peakrdl, sdc_options)

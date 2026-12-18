@@ -101,6 +101,27 @@ def cli_main(args):
     return generate(["--legacy-sdc", *args])
 
 
+def _dual_mount_parent(child: Path, name: str, base: int, stride: int = 0x10000) -> Path:
+    parent = child.with_name(f"{name}_parent.yaml")
+    parent.write_text(dump_yaml({
+        "config": {"module_name": f"{name}_parent", "crg_role": "SUBSYS",
+                   "subsys_name": "HOST", "apb_clk_name": "host_clk",
+                   "apb_rst_name": "por_rst_n", "por_rst_name": "por_rst_n"},
+        "sub_crgs": [
+            {"mount_id": f"{name}{i}", "spec_file": child.name,
+             "hier_path": f"u_{name}{i}", "apb_offset": hex(base + i * stride)}
+            for i in range(2)
+        ],
+        "modes": load_yaml(child.read_text(encoding="utf-8")).get("modes", []),
+        "clk_sources": [{"name": "host_clk", "src_type": "OSC", "freq_mhz_max": 20, "async_group": "dom_host"}],
+        "rst_sources": [{"name": "por_rst_n", "src_type": "POR", "active_low": True}],
+        "clock_tree": [{"subsystem": "HOST", "clk_name": "clk_host_out", "clk_src": "host_clk",
+                        "mux_type": "NONE", "div_type": "NONE", "icg_mode": "SW_ON", "export_port": True}],
+        "reset_tree": [],
+    }), encoding="utf-8")
+    return parent
+
+
 class TestSocCrgFullSuite(unittest.TestCase):
     def _verify_xlsx_openxml(self, xlsx_path: Path) -> None:
         """Strict ECMA-376 OpenXML compliance check (child order, styles, SST counts, non-overlapping merges/DVs)."""
@@ -344,6 +365,85 @@ class TestSocCrgFullSuite(unittest.TestCase):
             re.search(r'get_pins\s+"[^"]*(?<!\\)\[\d+\]', code_text),
             f"{sdc_path.name}: unescaped Verilog bus index inside get_pins!",
         )
+
+    def test_published_workbook_integrity(self):
+        from crg_tool.xlsx_io import RichSheet, write_rich_xlsx
+
+        for path in sorted((_REPO_ROOT / "examples").rglob("*.xlsx")):
+            with self.subTest(example=path.name):
+                self._verify_xlsx_openxml(path)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "review.xlsx"
+            dest.write_bytes(b"previous version")
+            with self.assertRaisesRegex(ValueError, "sharedStrings.xml"):
+                write_rich_xlsx(dest, [RichSheet("invalid", [(0, ["bad\x01text"])])])
+            self.assertEqual(dest.read_bytes(), b"previous version")
+
+            from unittest.mock import patch
+            with patch.object(zipfile.ZipFile, "read", return_value=b"corrupt") as read:
+                with self.assertRaisesRegex(ValueError, "Content mismatch"):
+                    write_rich_xlsx(dest, [RichSheet("valid", [(0, ["text"])])])
+                self.assertEqual(read.call_count, 2)
+            self.assertEqual(dest.read_bytes(), b"previous version")
+
+    def test_reject_parallel_deployment_inputs(self):
+        from crg_tool.xlsx_io import RichSheet, write_rich_xlsx
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "invalid.yaml"
+            spec = load_yaml((_REPO_ROOT / "examples/hierarchical/subsys_cpu_crg.yaml").read_text())
+            for target, key, value in [(spec, "instances", []), (spec["config"], "instance_name", "cpu0")]:
+                target[key] = value
+                path.write_text(dump_yaml(spec), encoding="utf-8")
+                with self.assertRaisesRegex(SpecValidationError, key):
+                    load_crg_spec(path)
+                del target[key]
+            book = path.with_suffix(".xlsx")
+            write_rich_xlsx(book, [
+                RichSheet("1_Overview", [(0, ["[CONFIG]"]), (0, ["Parameter", "Value"]),
+                                         (0, ["module_name", "cpu"]), (0, ["[INSTANCES]"])]),
+                RichSheet("2_Clock_Tree", [(0, ["Subsystem"])]),
+                RichSheet("3_Reset_Tree", [(0, ["Subsystem"])]),
+            ])
+            with self.assertRaisesRegex(SpecValidationError, "INSTANCES"):
+                load_crg_spec(book)
+
+    def test_hierarchical_example(self):
+        from examples.create_example_soc import build_hierarchical_example
+        from crg_tool.xlsx_io import read_xlsx
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build_all_examples(root)
+            build_hierarchical_example(root)
+            expected = None
+            for folder in (root, _REPO_ROOT / "examples"):
+                for path in [*folder.glob("*.xlsx"), *(folder / "hierarchical").glob("*.xlsx")]:
+                    rows = read_xlsx(path)["1_Overview"]
+                    sections = {v[0].split()[0]: i for i, v in rows if v and v[0].startswith("[")}
+                    self.assertEqual(sections, {
+                        "[CONFIG]": 1, "[SUB_CRGS]": 36, "[CLK_SOURCES]": 47,
+                        "[RST_SOURCES]": 66, "[MODES]": 77, "[CLOCK_GROUPS]": 88,
+                    }, str(path))
+                for ext in ("yaml", "xlsx"):
+                    entry = folder / "hierarchical" / f"top_crg.{ext}"
+                    mounts = load_crg_spec(entry).sub_crgs
+                    self.assertEqual([m.mount_id for m in mounts], ["cpu_cluster0", "cpu_cluster1", "npu", "peri"])
+                    self.assertEqual([m.spec_file for m in mounts[:2]], [f"subsys_cpu_crg.{ext}"] * 2)
+                    self.assertFalse(load_crg_spec(entry.parent / mounts[0].spec_file).sub_crgs)
+                    out = root / f"out_{folder.name}_{ext}"
+                    self.assertEqual(generate([str(entry), "-o", str(out)]), 0)
+                    ir = load_yaml((out / "soc_overview/docs/soc_full_ir.yaml").read_text())
+                    instances = {item["instance_name"]: item for item in ir["instances"]}
+                    self.assertEqual(set(instances), {"top_crg", "cpu_cluster0", "cpu_cluster1", "npu", "peri"})
+                    self.assertEqual(ir["summary"]["unique_rtl_modules"], 4)
+                    for idx in range(2):
+                        cpu = instances[f"cpu_cluster{idx}"]
+                        self.assertEqual(cpu["rtl_module"], "cpu_subsys_crg")
+                        self.assertEqual(cpu["hier_instance"], f"u_cpu_sub/u_cluster{idx}/u_cpu_crg")
+                        self.assertEqual(int(cpu["apb_base_addr"], 0), 0x40010000 + idx * 0x1000)
+                    if expected is None:
+                        expected = instances
+                    self.assertEqual(instances, expected)
 
     def test_default_spec_exports(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2221,6 +2321,10 @@ class TestSocCrgFullSuite(unittest.TestCase):
             p_sub_m = t / "sub_m.xlsx"
             write_crg_excel(
                 p_top_m,
+                sub_crg_rows=[
+                    ["cls0_crg", "inst_sub.xlsx", "u_cls0", "0x0002_0000", ""],
+                    ["cls1_crg", "inst_sub.xlsx", "u_cls1", "0x0003_0000", ""],
+                ],
                 config_rows=[["module_name", "top_m", ""], ["crg_role", "TOP", ""], ["apb_clk_name", "osc_24m", ""], ["apb_rst_name", "por_rst_n", ""], ["por_rst_name", "por_rst_n", ""]],
                 clk_source_rows=[["osc_24m", "OSC", 24, 50, "dom_osc", "", "", "N", ""], ["pll_sys", "PLL", 400, 50, "dom_pll", "", "osc_24m", "Y", ""]],
                 rst_source_rows=[["por_rst_n", "POR", "Y", "", ""]],
@@ -2271,7 +2375,7 @@ class TestSocCrgFullSuite(unittest.TestCase):
             write_crg_excel(
                 p_inst_sub,
                 config_rows=[
-                    ["module_name", "inst_sub", ""],
+                    ["module_name", "inst_sub", ""], ["crg_hier", "u_crg", ""],
                     ["crg_role", "SUBSYS", ""],
                     ["subsys_name", "CLS", ""],
                     ["apb_clk_name", "osc_24m", ""],
@@ -2284,17 +2388,13 @@ class TestSocCrgFullSuite(unittest.TestCase):
                     ["pll_cls", "LOCAL_PLL", 800, 50, "dom_pll", "", "osc_24m", "Y", ""],
                 ],
                 rst_source_rows=[["por_rst_n", "POR", "Y", "", ""]],
-                instance_rows=[
-                    ["cls0_crg", "CLS0", "u_cls0/u_crg", "0x0002_0000", ""],
-                    ["cls1_crg", "CLS1", "u_cls1/u_crg", "0x0003_0000", ""],
-                ],
                 clk_rows=[
                     ["CLS", "clk_core_mux", "osc_24m,pll_cls", "GF_MUX", "EXPAND", "NONE", "NA", "", "NONE", "N", "Y", "", "", ""],
                 ],
                 rst_rows=[["CLS", "rst_cls_n", "por_rst_n", "osc_24m", 2, "SYNC", "", "NONE", "Y", ""]],
             )
             out_inst = t / "out_inst"
-            self.assertEqual(cli_main([str(p_top_m), str(p_inst_sub), "-o", str(out_inst)]), 0)
+            self.assertEqual(cli_main([str(p_top_m), "-o", str(out_inst)]), 0)
             full_sdc_txt = (out_inst / "soc_overview" / "sdc" / "soc_full_func.sdc").read_text(encoding="utf-8")
             full_ir_txt = (out_inst / "soc_overview" / "docs" / "soc_full_ir.yaml").read_text(encoding="utf-8")
             full_svg_txt = (out_inst / "soc_overview" / "diagram" / "soc_full_clock_tree.svg").read_text(encoding="utf-8")
@@ -2960,6 +3060,7 @@ reset_tree:
             core_y.write_text(
                 """config:
   module_name: core_crg
+  crg_hier: u_crg
   crg_role: SUBSYS
   subsys_name: CORE
   apb_base_addr: "0x0000_0000"
@@ -3000,13 +3101,6 @@ reset_tree:
     rst_mode: SYNC
     sw_rst: SW_REL
     export_port: true
-instances:
-  - instance_name: core0
-    hier_instance: u_core0/u_crg
-    apb_base_addr: "0x0001_0000"
-  - instance_name: core1
-    hier_instance: u_core1/u_crg
-    apb_base_addr: "0x0002_0000"
 """,
                 encoding="utf-8",
             )
@@ -3073,10 +3167,14 @@ clock_tree:
     occ: true
     export_port: true
 sub_crgs:
-  - mount_id: cores
+  - mount_id: cores_core0
     spec_file: core_crg.yaml
-    hier_path: u_cores
-    apb_offset: "0x0010_0000"
+    hier_path: u_cores/u_core0
+    apb_offset: "0x0011_0000"
+  - mount_id: cores_core1
+    spec_file: core_crg.yaml
+    hier_path: u_cores/u_core1
+    apb_offset: "0x0012_0000"
 reset_tree:
   - subsystem: CPU
     rst_name: rst_cpu_n
@@ -3093,9 +3191,9 @@ reset_tree:
             self.assertEqual(cli_main([str(cpu_y), "-o", str(out_dir)]), 0)
 
             ov = out_dir / "cpu_crg_overview"
-            # P1-2: [SUB_CRGS] nested [INSTANCES] does not double-add child_raw apb_base_addr (0x10_0000 + 0x1_0000 = 0x11_0000)
+            # Each mount of the same child has its own APB offset.
             _, expanded, _ = expand_sub_crgs(cpu_y)
-            apb_by_inst = {s.config.instance_name: s.config.apb_base_addr for s in expanded}
+            apb_by_inst = {s.config.crg_id: s.config.apb_base_addr for s in expanded}
             self.assertEqual(apb_by_inst["cores_core0"], "0x00110000")
             self.assertEqual(apb_by_inst["cores_core1"], "0x00120000")
 
@@ -3149,6 +3247,7 @@ reset_tree:
             pcie_y.write_text(
                 """config:
   module_name: pcie_crg
+  crg_hier: u_crg
   crg_role: SUBSYS
   subsys_name: PCIE
   apb_base_addr: "0x0000_0000"
@@ -3204,20 +3303,13 @@ reset_tree:
     rst_mode: SYNC
     sw_rst: SW_REL
     export_port: true
-instances:
-  - instance_name: pcie0
-    hier_instance: u_pcie0/u_crg
-    apb_base_addr: "0x0010_0000"
-  - instance_name: pcie1
-    hier_instance: u_pcie1/u_crg
-    apb_base_addr: "0x0020_0000"
 """,
                 encoding="utf-8",
             )
             out_dir = t / "out_v23"
-            self.assertEqual(cli_main([str(pcie_y), "-o", str(out_dir)]), 0)
-            ov = out_dir / "pcie0_overview"
-            integ = (ov / "sdc" / "pcie0_top_integ.tcl").read_text(encoding="utf-8")
+            self.assertEqual(cli_main([str(_dual_mount_parent(pcie_y, "pcie", 0x100000, 0x100000)), "-o", str(out_dir)]), 0)
+            ov = out_dir / "pcie_parent_overview"
+            integ = (ov / "sdc" / "pcie_parent_top_integ.tcl").read_text(encoding="utf-8")
 
             # Every expanded MUX branch must retain pre-existing clocks.
             self.assertIn("-master_clock $_mc -divide_by 1 -add", integ)
@@ -3228,8 +3320,8 @@ instances:
             self.assertNotIn("_div/u_icg/en", integ)
 
             # P1-2: Multi-instance LOCAL_PLL async domains have {cid}__ prefix per instance
-            self.assertIn("grp_pcie0_pcie0__dom_pcie_async", integ)
-            self.assertIn("grp_pcie0_pcie1__dom_pcie_async", integ)
+            self.assertIn("grp_pcie_parent_pcie0__dom_pcie_async", integ)
+            self.assertIn("grp_pcie_parent_pcie1__dom_pcie_async", integ)
             self.assertNotIn("-scan", integ)
 
             self.assertEqual(integ.count("{"), integ.count("}"))
@@ -3906,9 +3998,10 @@ reset_tree:
             sub_duty_y.write_text(
                 """config:
   module_name: sub_duty_crg
+  crg_hier: u_crg
   crg_role: SUBSYS
   subsys_name: DUTY
-  apb_base_addr: "0x0001_0000"
+  apb_base_addr: "0x0000_0000"
   apb_clk_name: clk_ext40
   apb_rst_name: por_rst_n
   por_rst_name: por_rst_n
@@ -3947,23 +4040,16 @@ reset_tree:
     rst_mode: SYNC
     sw_rst: SW_REL
     export_port: true
-instances:
-  - instance_name: duty0
-    hier_instance: u_duty0/u_crg
-    apb_base_addr: "0x0001_0000"
-  - instance_name: duty1
-    hier_instance: u_duty1/u_crg
-    apb_base_addr: "0x0002_0000"
 """,
                 encoding="utf-8",
             )
             out_duty = t / "out_duty"
-            self.assertEqual(cli_main([str(sub_duty_y), "-o", str(out_duty)]), 0)
-            ov_duty = out_duty / "duty0_overview"
-            duty_func = (ov_duty / "sdc" / "duty0_func.sdc").read_text(encoding="utf-8")
+            self.assertEqual(cli_main([str(_dual_mount_parent(sub_duty_y, "duty", 0x10000)), "-o", str(out_duty)]), 0)
+            ov_duty = out_duty / "duty_parent_overview"
+            duty_func = (ov_duty / "sdc" / "duty_parent_func.sdc").read_text(encoding="utf-8")
             self.assertIn("-period 10.0000 -waveform {0.0000 4.0000}", duty_func)
-            self.assertFalse((ov_duty / "sdc" / "duty0_scan_atspeed.sdc").exists())
-            duty_md = (ov_duty / "docs" / "duty0_overview.md").read_text(encoding="utf-8")
+            self.assertFalse((ov_duty / "sdc" / "duty_parent_scan_atspeed.sdc").exists())
+            duty_md = (ov_duty / "docs" / "duty_parent_overview.md").read_text(encoding="utf-8")
             self.assertLess(
                 duty_md.index("## 3. Full-Chip Operating Modes"),
                 duty_md.index("### Cross-Hierarchy Mode Mapping (`Sub Modes`)"),
@@ -5886,21 +5972,13 @@ reset_tree: []
             mi_osc_y.write_text(
                 """config:
   module_name: mi_osc_crg
+  crg_hier: u_crg
   crg_role: SUBSYS
   subsys_name: MI
   apb_base_addr: "0x0000_0000"
   apb_clk_name: osc_local
   apb_rst_name: por_rst_n
   por_rst_name: por_rst_n
-instances:
-  - instance_name: mi0
-    subsys_name: MI0
-    hier_instance: u_mi0/u_crg
-    apb_base_addr: "0x4001_0000"
-  - instance_name: mi1
-    subsys_name: MI1
-    hier_instance: u_mi1/u_crg
-    apb_base_addr: "0x4002_0000"
 clk_sources:
   - name: osc_local
     src_type: OSC
@@ -5923,8 +6001,8 @@ reset_tree: []
                 encoding="utf-8",
             )
             out_mi = t / "out_mi"
-            self.assertEqual(cli_main([str(mi_osc_y), "-o", str(out_mi)]), 0)
-            mi_func = (out_mi / "mi0_overview" / "sdc" / "mi0_func.sdc").read_text(encoding="utf-8")
+            self.assertEqual(cli_main([str(_dual_mount_parent(mi_osc_y, "mi", 0x40010000)), "-o", str(out_mi)]), 0)
+            mi_func = (out_mi / "mi_parent_overview" / "sdc" / "mi_parent_func.sdc").read_text(encoding="utf-8")
             self.assertIn('[get_pins "u_mi0/u_crg/osc_local"]', mi_func)
             self.assertIn('[get_pins "u_mi1/u_crg/osc_local"]', mi_func)
 
@@ -5966,7 +6044,6 @@ reset_tree: []
             d2_y.write_text(
                 """config:
   module_name: dup_mod
-  instance_name: dup_inst2
   crg_role: SUBSYS
   subsys_name: B
   apb_base_addr: "0x4001_0000"

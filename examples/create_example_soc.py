@@ -14,6 +14,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_REPO_ROOT / "tools"))
 
 from crg_tool.excel_template import write_crg_excel
+from crg_tool.schema import SubCrgMount, export_spec_to_xlsx, load_crg_spec, spec_to_yaml
 
 
 def build_top_crg_xlsx(out_path: Path) -> None:
@@ -273,9 +274,39 @@ def build_all_examples(examples_dir: Path) -> list[Path]:
     build_cpu_subsys_xlsx(paths[1])
     build_npu_subsys_xlsx(paths[2])
     build_peri_subsys_xlsx(paths[3])
+    # Use the same config keys and ordering as exported child workbooks.
+    for path in paths:
+        export_spec_to_xlsx(load_crg_spec(path), path)
     print(f"[OK] Created 4 clean English 3-sheet CRG Excels in '{examples_dir}'.")
     return paths
 
 
+def build_hierarchical_example(examples_dir: Path) -> None:
+    """Reuse the four flat specs and deploy two CPU clusters from one child spec."""
+    folder = examples_dir / "hierarchical"
+    folder.mkdir(parents=True, exist_ok=True)
+    stems = ("top_crg", "subsys_cpu_crg", "subsys_npu_crg", "subsys_peri_crg")
+    specs = {stem: load_crg_spec(examples_dir / f"{stem}.xlsx") for stem in stems}
+    for stem in stems[1:]:
+        specs[stem].config.block_hier = ""
+        specs[stem].config.apb_base_addr = "0x0000_0000"
+    for ext in ("yaml", "xlsx"):
+        specs["top_crg"].sub_crgs = [
+            SubCrgMount("cpu_cluster0", f"subsys_cpu_crg.{ext}", "u_cpu_sub/u_cluster0", "0x4001_0000"),
+            SubCrgMount("cpu_cluster1", f"subsys_cpu_crg.{ext}", "u_cpu_sub/u_cluster1", "0x4001_1000"),
+            SubCrgMount("npu", f"subsys_npu_crg.{ext}", "u_npu_sub", "0x4002_0000"),
+            SubCrgMount("peri", f"subsys_peri_crg.{ext}", "u_peri_sub", "0x4003_0000"),
+        ]
+        for stem, spec in specs.items():
+            path = folder / f"{stem}.{ext}"
+            if ext == "yaml":
+                path.write_text(spec_to_yaml(spec), encoding="utf-8")
+            else:
+                export_spec_to_xlsx(spec, path)
+    print(f"[OK] Created hierarchical YAML and XLSX examples in '{folder}'.")
+
+
 if __name__ == "__main__":
-    build_all_examples(_REPO_ROOT / "examples")
+    examples = _REPO_ROOT / "examples"
+    build_all_examples(examples)
+    build_hierarchical_example(examples)

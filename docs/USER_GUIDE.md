@@ -34,7 +34,7 @@ python3 tools/crg_gen.py <spec1.xlsx|yaml> [spec2.xlsx|yaml ...] [OPTIONS]
 
 | 选项 | 默认值 | 含义与具体影响 | 推荐场景 |
 | :--- | :--- | :--- | :--- |
-| 输入文件（位置参数） | 必填 | 一个或多个 `.xlsx` / `.yaml` / `.yml` 规格文件。单文件进入**单块模式**；多文件或含 `[SUB_CRGS]` / `[INSTANCES]` 展开出多个实例时自动进入**多 CRG 拼接模式**（生成 `soc_overview/` 或 `<scope>_overview/`）。 | 单子系统开发传 1 个文件；全芯片装配传顶层文件（配合 `[SUB_CRGS]`）或平铺传多个文件 |
+| 输入文件（位置参数） | 必填 | 一个或多个 `.xlsx` / `.yaml` / `.yml` 规格文件。单文件进入**单块模式**；多文件或含 `[SUB_CRGS]` 展开出多个实例时自动进入**多 CRG 拼接模式**（生成 `soc_overview/` 或 `<scope>_overview/`）。 | 单子系统开发传 1 个文件；全芯片装配传顶层文件（配合 `[SUB_CRGS]`）或平铺传多个文件 |
 | `-o`, `--out-dir` | `output` | 输出根目录。单块模式下直接在该目录下生成 `csr/ rtl/ sdc/ ...`；多块模式下为每个**唯一 RTL 模块**生成 `<out-dir>/<module_name>/`，并生成 `<out-dir>/<scope>_overview/`。 | 建议按项目/版本隔离输出目录，如 `-o build/crg_v2` |
 | `--no-recurse` | 关闭 | **禁用 `[SUB_CRGS]` 递归展开**。开启后仅解析命令行显式传入的规格文件，不自动加载其 `[SUB_CRGS]` 中挂载的子表。 | 仅需独立检查或生成父级单个 CRG 模块（不想触发子系统拼接）时使用 |
 | `--crg-lib-rel` | 自动计算相对 `rtl/` 的路径 | 可指定相对或绝对库路径。绝对路径原样写入文件清单。多块模式下仅对相对路径自动为子目录与 `overview/rtl/` 补加一级 `../`。 | 根据你的仓库目录深度调整，确保仿真/综合直接 `-f crg_filelist.f` 即可编译 |
@@ -75,7 +75,6 @@ python3 tools/crg_gen.py <spec1.xlsx|yaml> [spec2.xlsx|yaml ...] [OPTIONS]
 | :--- | :--- | :--- | :--- |
 | `schema_version` | `2.0` | 规格版本号，必须为 `2.x`。 | 保持 `2.0` |
 | `module_name` | `soc_crg` | 生成的 SystemVerilog 模块名（`<mod>.sv`）与 RDL `addrmap` 名（`<mod>_csr`）。 | 使用全局唯一的小写下划线命名，如 `top_crg`、`cpu_crg` |
-| `instance_name` | 空 | 可选。当同一 RTL 模块在 SoC 中多实例复用时，用于区分实例 ID（`crg_id`）。 | 单实例留空；多实例推荐在 `[INSTANCES]` 或 `[SUB_CRGS]` 中统一管理 |
 | `crg_role` | `TOP` | `TOP`（芯片级顶层 CRG）或 `SUBSYS`（子系统 CRG）。影响全芯片拼接时的拓扑排序优先级、是否判定为 Partial Stitch 及文档展示。 | 全芯片仅 1 个 `TOP`，其余子系统均填 `SUBSYS` |
 | `subsys_name` | `TOP` | 所属子系统逻辑名（大写），作为默认 `Subsystem` 归属。 | 如 `TOP`、`CPU`、`NPU`、`PERI` |
 | `block_hier` | 空 | CRG 所在容器相对于当前物理 Block 顶层的路径（如 `u_cpu_sub`）。为空表示 CRG 就在 Block 顶层。 | 若独立跑子系统顶层 STA，填子系统内到 CRG 父级的路径 |
@@ -135,7 +134,7 @@ python3 tools/crg_gen.py <spec1.xlsx|yaml> [spec2.xlsx|yaml ...] [OPTIONS]
 
 ---
 
-### 3.4 `1_Overview` — `[SUB_CRGS]` 与 `[INSTANCES]`
+### 3.4 `1_Overview` — `[SUB_CRGS]`
 
 * **`[SUB_CRGS]`（递归多级子系统挂载，支持 3 级及以上层次）**：
   * `Mount ID`：挂载实例名（如 `cpu`、`pcie0`），多级嵌套自动拼接为 `pcie0_lane0`。
@@ -143,8 +142,8 @@ python3 tools/crg_gen.py <spec1.xlsx|yaml> [spec2.xlsx|yaml ...] [OPTIONS]
   * `Hier Path`：子系统容器在当前层的相对例化路径（如 `u_cpu_sub`）。
   * `APB Offset`：子系统基址偏移，**与子表 `apb_base_addr` 相加**得到最终芯片级基址。
   * `Port Map`：可选，重映射子表的 `TOP_IN` 端口（如 `clk_ref=top_crg:clk_pcie0_ref; rst_sys_n=top_crg:rst_pcie0_n`）。
-* **`[INSTANCES]`（同构模块多实例复用）**：
-  * 同一份 CRG RTL（如 `cluster_crg.sv`）仅生成 1 份 RTL 与 RDL 类型，但在 `[INSTANCES]` 中列出 `cluster0`、`cluster1` 等多个实例各自的 `Hier Instance`、`APB Base Addr` 与 `Port Map`，全芯片 SDC、RDL、架构图会自动展开为多个独立实例。
+* **多实例复用**时在父表中每个实例填一行，重复引用同一个 `Spec File`，分别指定挂载名、路径和地址偏移。
+  * 例如 `examples/hierarchical/top_crg.xlsx` 第 38、39 行都引用 `subsys_cpu_crg.xlsx`。两个实例共用一份 RTL 和 RDL 类型。
 
 ---
 
@@ -204,7 +203,7 @@ python3 tools/crg_gen.py specs/cpu_crg.xlsx -o build/cpu_subsystem --hier u_cpu_
 python3 tools/crg_gen.py specs/cpu_crg.xlsx --check-only --export-yaml specs_yaml/
 ```
 
-### 场景 B：Top Owner 全芯片多级装配（`[SUB_CRGS]` + `[INSTANCES]`）
+### 场景 B：Top Owner 全芯片多级装配（`[SUB_CRGS]`）
 
 在 `top_crg.xlsx` 的 `1_Overview[SUB_CRGS]` 中挂载所有子系统规格表，并设置各子系统的 `Hier Path`、`APB Offset` 和 `Port Map`：
 

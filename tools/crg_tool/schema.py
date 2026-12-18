@@ -69,7 +69,6 @@ class SpecValidationError(ValueError):
 class GlobalConfig:
     schema_version: str = SCHEMA_VERSION
     module_name: str = "soc_crg"
-    instance_name: str = ""                 # Optional unique SoC instance ID when reusing 1 RTL module N times
     crg_role: str = "TOP"
     subsys_name: str = "TOP"
     block_hier: str = ""
@@ -117,7 +116,7 @@ class GlobalConfig:
     @property
     def crg_id(self) -> str:
         """Unique SoC-level CRG instance identifier (equals module_name for single-instance CRGs)."""
-        return self.instance_name or self.module_name
+        return self.mount_path.replace("/", "_") or self.module_name
 
     @property
     def hier_instance(self) -> str:
@@ -263,18 +262,6 @@ class SubCrgMount:
 
 
 @dataclass
-class InstanceDeploy:
-    """Multi-instance deployment entry allowing 1 generated RTL module to serve N SoC instances."""
-
-    instance_name: str
-    subsys_name: str
-    hier_instance: str
-    apb_base_addr: str
-    port_map: dict[str, str] = field(default_factory=dict)  # local TOP_IN port -> "upstream_crg:upstream_sig" or "upstream_sig"
-    excel_row: int = 0
-
-
-@dataclass
 class CrgSpec:
     source_file: str = ""
     config: GlobalConfig = field(default_factory=GlobalConfig)
@@ -285,7 +272,6 @@ class CrgSpec:
     clock_groups: list[ClockGroupRule] = field(default_factory=list)
     modes: list[OperatingMode] = field(default_factory=list)
     channel_mode_specs: dict[str, dict[str, str]] = field(default_factory=dict)  # channel_name -> {MODE_NAME: raw_cell}
-    instances: list[InstanceDeploy] = field(default_factory=list)
     sub_crgs: list[SubCrgMount] = field(default_factory=list)
     channel_map: dict[str, dict[str, str]] = field(default_factory=dict)
     raw_clk_rows: list[dict[str, str]] = field(default_factory=list)
@@ -322,10 +308,6 @@ _HEADER_ALIASES: dict[str, str] = {
     "relation": "relation",
     "clock sets": "clocks",
     "comment": "comment",
-    # 1_Overview [INSTANCES]
-    "instance name": "instance_name",
-    "hier instance": "hier_instance",
-    "apb base addr": "apb_base_addr",
     "port map": "port_map",
     # 2_Clock_Tree
     "subsystem": "subsystem",
@@ -696,7 +678,6 @@ def _build_global_config(cfg_kv: dict[str, str], errors: list[str]) -> GlobalCon
             f"CONFIG.schema_version: unsupported '{schema_ver}' (expected '2.x', current '{SCHEMA_VERSION}')"
         )
     mod_name = cfg_kv.get("module_name", "soc_crg") or "soc_crg"
-    inst_name = (cfg_kv.get("instance_name", "") or "").strip()
     role = (cfg_kv.get("crg_role", "TOP") or "TOP").upper()
     if role not in VALID_CRG_ROLES:
         errors.append(f"CONFIG.crg_role: invalid '{role}', expected {sorted(VALID_CRG_ROLES)}")
@@ -710,10 +691,8 @@ def _build_global_config(cfg_kv: dict[str, str], errors: list[str]) -> GlobalCon
         else:
             raw_ch = raw_hi
     if not raw_ch:
-        raw_ch = f"u_{inst_name or mod_name}"
+        raw_ch = f"u_{mod_name}"
     _check_ident(mod_name, "CONFIG.module_name", errors)
-    if inst_name:
-        _check_ident(inst_name, "CONFIG.instance_name", errors)
     _check_ident(subsys_name, "CONFIG.subsys_name", errors)
 
     apb_base_str = cfg_kv.get("apb_base_addr", "0x0000_0000") or "0x0000_0000"
@@ -800,7 +779,6 @@ def _build_global_config(cfg_kv: dict[str, str], errors: list[str]) -> GlobalCon
     return GlobalConfig(
         schema_version=schema_ver,
         module_name=mod_name,
-        instance_name=inst_name,
         crg_role=role,
         subsys_name=subsys_name,
         block_hier=raw_bh,
@@ -1248,10 +1226,14 @@ def _load_crg_spec_xlsx(path_obj: Path) -> CrgSpec:
 
     spec = CrgSpec(source_file=str(path_obj))
     sections = _parse_sectioned_overview(raw["1_Overview"], errors)
+    for section in sorted(sections.keys() - {"CONFIG", "SUB_CRGS", "CLK_SOURCES", "RST_SOURCES", "MODES", "CLOCK_GROUPS"}):
+        errors.append(f"Unknown 1_Overview section [{section}]. Use [SUB_CRGS] for child instances.")
     if "CONFIG" not in sections:
         raise SpecValidationError([f"{path_obj.name}: Sheet '1_Overview' missing [CONFIG] section"])
 
     cfg_kv = {r.get("key", "").strip().lower(): r.get("value", "").strip() for _, r in sections["CONFIG"] if r.get("key")}
+    if "instance_name" in cfg_kv:
+        errors.append("Unknown CONFIG.instance_name. Set Mount ID in the parent [SUB_CRGS] table.")
     spec.config = _build_global_config(cfg_kv, errors)
     mod = spec.config.module_name
 
@@ -1307,31 +1289,6 @@ def _load_crg_spec_xlsx(path_obj: Path) -> CrgSpec:
             RstSource(
                 name=name, src_type=src_type, active_low=active_low,
                 from_crg=fc, src_signal=ssig, description=r.get("description", ""), excel_row=row_num,
-            )
-        )
-
-    # [INSTANCES] (optional multi-instance deployment table)
-    for row_num, r in sections.get("INSTANCES", []):
-        ctx = f"{mod}:INSTANCES row {row_num}"
-        iname = r.get("instance_name", "").strip()
-        _check_ident(iname, f"{ctx}.instance_name", errors)
-        isub = (
-            r.get("subsys_name", "") or r.get("subsystem", "") or spec.config.subsys_name
-        ).upper()
-        _check_ident(isub, f"{ctx}.subsys_name", errors)
-        ihier = r.get("hier_instance", "").strip() or f"u_{iname}"
-        ibase = r.get("apb_base_addr", "").strip() or spec.config.apb_base_addr
-        try:
-            bi = int(ibase.replace("_", ""), 0)
-            if bi < 0 or (bi % (1 << spec.config.apb_addr_width)) != 0:
-                errors.append(f"{ctx}.apb_base_addr: '{ibase}' must be non-negative and naturally aligned")
-        except ValueError:
-            errors.append(f"{ctx}.apb_base_addr: invalid address '{ibase}'")
-        pmap = _parse_port_map_str(r.get("port_map", ""), ctx, errors)
-        spec.instances.append(
-            InstanceDeploy(
-                instance_name=iname, subsys_name=isub, hier_instance=ihier,
-                apb_base_addr=ibase, port_map=pmap, excel_row=row_num,
             )
         )
 
@@ -1404,9 +1361,6 @@ def _load_crg_spec_xlsx(path_obj: Path) -> CrgSpec:
             ClockGroupRule(group_name=gname, relation=rel, groups=groups, comment=r.get("comment", ""), excel_row=row_num)
         )
 
-    if spec.instances and spec.sub_crgs:
-        errors.append(f"{mod}: cannot combine [INSTANCES] and [SUB_CRGS] in the same CRG specification")
-
     if errors:
         raise SpecValidationError(errors)
     return spec
@@ -1424,10 +1378,10 @@ def _str_val(v: Any) -> str:
 
 _YAML_TOP_KEYS: frozenset[str] = frozenset({
     "schema_version", "config", "clk_sources", "rst_sources", "modes",
-    "clock_tree", "reset_tree", "clock_groups", "sub_crgs", "instances",
+    "clock_tree", "reset_tree", "clock_groups", "sub_crgs",
 })
 _YAML_CONFIG_KEYS: frozenset[str] = frozenset({
-    "schema_version", "module_name", "instance_name", "crg_role", "subsys_name",
+    "schema_version", "module_name", "crg_role", "subsys_name",
     "block_hier", "crg_hier", "hier_instance", "apb_base_addr", "apb_addr_width",
     "apb_data_width", "apb_clk_name", "apb_rst_name", "por_rst_name",
     "dft_scan_mode", "dft_atpg_mode", "dft_atspeed_mode", "dft_scan_en",
@@ -1469,10 +1423,6 @@ _YAML_CLK_GROUP_KEYS: frozenset[str] = frozenset({
 _YAML_SUB_CRG_KEYS: frozenset[str] = frozenset({
     "mount_id", "spec_file", "hier_path", "apb_offset", "port_map",
 })
-_YAML_INSTANCE_KEYS: frozenset[str] = frozenset({
-    "instance_name", "subsys_name", "hier_instance", "apb_base_addr", "port_map",
-})
-
 
 def _check_unknown_keys(
     entry: dict[Any, Any],
@@ -1584,44 +1534,6 @@ def load_crg_spec_yaml(yaml_path: str | Path) -> CrgSpec:
             RstSource(
                 name=name, src_type=src_type, active_low=active_low,
                 from_crg=fc, src_signal=ssig, description=_str_val(entry.get("description")), excel_row=idx,
-            )
-        )
-
-    # instances (optional multi-instance CRG reuse)
-    for idx, entry in enumerate(doc.get("instances") or [], start=1):
-        ctx = f"{mod}:yaml:instances[{idx}]"
-        if not isinstance(entry, dict):
-            errors.append(f"{ctx}: expected mapping")
-            continue
-        _check_unknown_keys(entry, _YAML_INSTANCE_KEYS, ctx, errors)
-        iname = _str_val(entry.get("instance_name"))
-        _check_ident(iname, f"{ctx}.instance_name", errors)
-        isub = (_str_val(entry.get("subsys_name")) or spec.config.subsys_name).upper()
-        _check_ident(isub, f"{ctx}.subsys_name", errors)
-        ihier = _str_val(entry.get("hier_instance")) or f"u_{iname}"
-        ibase = _str_val(entry.get("apb_base_addr")) or spec.config.apb_base_addr
-        try:
-            bi = int(ibase.replace("_", ""), 0)
-            if bi < 0 or (bi % (1 << spec.config.apb_addr_width)) != 0:
-                errors.append(f"{ctx}.apb_base_addr: '{ibase}' must be non-negative and naturally aligned")
-        except ValueError:
-            errors.append(f"{ctx}.apb_base_addr: invalid address '{ibase}'")
-        raw_pm = entry.get("port_map")
-        pmap: dict[str, str] = {}
-        if isinstance(raw_pm, dict):
-            for pk, pv in raw_pm.items():
-                pks = str(pk).strip()
-                _check_ident(pks, f"{ctx}.port_map.{pks}", errors)
-                pvs = _str_val(pv)
-                if not pvs:
-                    errors.append(f"{ctx}.port_map.{pks}: mapping target cannot be empty")
-                pmap[pks] = pvs
-        elif isinstance(raw_pm, str):
-            pmap = _parse_port_map_str(raw_pm, ctx, errors)
-        spec.instances.append(
-            InstanceDeploy(
-                instance_name=iname, subsys_name=isub, hier_instance=ihier,
-                apb_base_addr=ibase, port_map=pmap, excel_row=idx,
             )
         )
 
@@ -1752,9 +1664,6 @@ def load_crg_spec_yaml(yaml_path: str | Path) -> CrgSpec:
             )
         )
 
-    if spec.instances and spec.sub_crgs:
-        errors.append(f"{mod}: cannot combine instances and sub_crgs in the same CRG specification")
-
     if errors:
         raise SpecValidationError(errors)
     return spec
@@ -1818,7 +1727,7 @@ def expand_sub_crgs(
     _apply_mux_policy_override(root_spec, mux_policy)
     raw_by_mod: dict[str, CrgSpec] = {root_spec.config.module_name: root_spec}
     if not recurse or not root_spec.sub_crgs:
-        return root_spec, expand_crg_instances(root_spec), raw_by_mod
+        return root_spec, [copy.deepcopy(root_spec)], raw_by_mod
 
     expanded: list[CrgSpec] = [copy.deepcopy(root_spec)]
     errors: list[str] = []
@@ -1826,7 +1735,6 @@ def expand_sub_crgs(
     def _walk(
         parent_spec: CrgSpec,
         parent_dir: Path,
-        parent_scope: str,
         parent_mount_path: str,
         parent_mount_prefix: str,
         parent_apb_off: str,
@@ -1854,7 +1762,6 @@ def expand_sub_crgs(
                 key = str(sub_p.resolve())
             raw_by_mod.setdefault(key, child_raw)
 
-            child_scope = f"{parent_scope}_{m.mount_id}" if parent_scope else m.mount_id
             child_mount_path = f"{parent_mount_path}/{m.mount_id}" if parent_mount_path else m.mount_id
             child_mp = "/".join(p for p in [parent_mount_prefix, m.hier_path.strip("/")] if p)
             child_apb_off = _add_hex_offsets(parent_apb_off, m.apb_offset)
@@ -1865,99 +1772,30 @@ def expand_sub_crgs(
             child_spec.config.mount_id = m.mount_id
             child_spec.config.mount_path = child_mount_path
             child_spec.config.mount_prefix = child_mp
-            child_spec.config.instance_name = child_scope
             orig_bh = child_raw.config.block_hier.strip("/")
             child_spec.config.block_hier = "/".join(p for p in [child_mp, orig_bh] if p)
             if not child_raw.config.crg_hier:
                 child_spec.config.crg_hier = f"u_{child_raw.config.module_name}"
-            _apply_port_map_to_spec(child_spec, m.port_map, child_scope, errors)
+            _apply_port_map_to_spec(child_spec, m.port_map, child_spec.config.crg_id, errors)
 
             next_mp = child_spec.config.block_hier
-            if child_raw.instances:
-                child_spec.config.apb_base_addr = child_apb_off
-                expanded.extend(expand_crg_instances(child_spec))
-            else:
-                child_spec.config.apb_base_addr = _add_hex_offsets(child_apb_off, child_raw.config.apb_base_addr)
-                expanded.append(child_spec)
+            child_spec.config.apb_base_addr = _add_hex_offsets(child_apb_off, child_raw.config.apb_base_addr)
+            expanded.append(child_spec)
 
             if child_raw.sub_crgs:
                 _walk(
                     child_raw,
                     sub_p.parent,
-                    child_scope,
                     child_mount_path,
                     next_mp,
                     child_apb_off,
                     visiting | {sub_p},
                 )
 
-    _walk(root_spec, rp.parent, "", "", root_spec.config.mount_prefix, "0x0000_0000", {rp})
+    _walk(root_spec, rp.parent, "", root_spec.config.mount_prefix, "0x0000_0000", {rp})
     if errors:
         raise SpecValidationError(errors)
     return root_spec, expanded, raw_by_mod
-
-
-def expand_crg_instances(spec: CrgSpec) -> list[CrgSpec]:
-    """Expand a reusable CRG spec with `instances` into N per-instance CrgSpec views
-    sharing the exact same `module_name` (1 RTL module) with distinct `instance_name`,
-    `subsys_name`, `hier_instance`, `apb_base_addr`, and per-instance `port_map` aliasing.
-    """
-    if not spec.instances:
-        return [spec]
-
-    expanded: list[CrgSpec] = []
-    errors: list[str] = []
-    seen_inst: set[str] = set()
-    outer_mp = (spec.config.block_hier if spec.config.mount_path else spec.config.mount_prefix).strip("/")
-    outer_path = spec.config.mount_path.strip("/")
-    outer_inst = spec.config.instance_name.strip()
-    outer_apb = spec.config.apb_base_addr
-    for dep in spec.instances:
-        if dep.instance_name in seen_inst:
-            errors.append(f"{spec.config.module_name}: duplicate instance_name '{dep.instance_name}' in instances")
-            continue
-        seen_inst.add(dep.instance_name)
-        inst_spec = copy.deepcopy(spec)
-        inst_spec.instances = []
-        inst_spec.config.instance_name = f"{outer_inst}_{dep.instance_name}" if outer_inst else dep.instance_name
-        inst_spec.config.subsys_name = dep.subsys_name
-        dep_hier = dep.hier_instance.strip("/")
-        inst_spec.config.hier_instance = f"{outer_mp}/{dep_hier}" if (outer_mp and dep_hier) else (dep_hier or outer_mp)
-        inst_spec.config.mount_prefix = outer_mp
-        inst_spec.config.mount_id = dep.instance_name
-        inst_spec.config.mount_scope = outer_path
-        inst_spec.config.mount_path = f"{outer_path}/{dep.instance_name}" if outer_path else dep.instance_name
-        inst_spec.config.apb_base_addr = _add_hex_offsets(outer_apb, dep.apb_base_addr) if outer_inst else dep.apb_base_addr
-
-        # Apply per-instance port_map overrides onto matching TOP_IN clock/reset sources
-        if dep.port_map:
-            clk_map = {s.name: s for s in inst_spec.clk_sources if s.src_type == "TOP_IN"}
-            rst_map = {s.name: s for s in inst_spec.rst_sources if s.src_type == "TOP_IN"}
-            for local_port, target_ref in dep.port_map.items():
-                if local_port in clk_map:
-                    fc, ssig = _parse_from_crg_ref(target_ref, "", f"{dep.instance_name}.port_map.{local_port}", errors)
-                    if ":" in target_ref:
-                        clk_map[local_port].from_crg = fc
-                        clk_map[local_port].src_signal = ssig
-                    else:
-                        clk_map[local_port].src_signal = target_ref.strip()
-                elif local_port in rst_map:
-                    fc, ssig = _parse_from_crg_ref(target_ref, "", f"{dep.instance_name}.port_map.{local_port}", errors)
-                    if ":" in target_ref:
-                        rst_map[local_port].from_crg = fc
-                        rst_map[local_port].src_signal = ssig
-                    else:
-                        rst_map[local_port].src_signal = target_ref.strip()
-                else:
-                    errors.append(
-                        f"{spec.config.module_name}/{dep.instance_name}: port_map key '{local_port}' "
-                        "does not match any TOP_IN clock or reset source"
-                    )
-        expanded.append(inst_spec)
-
-    if errors:
-        raise SpecValidationError(errors)
-    return expanded
 
 
 def spec_to_yaml_dict(spec: CrgSpec) -> dict[str, Any]:
@@ -1988,8 +1826,6 @@ def spec_to_yaml_dict(spec: CrgSpec) -> dict[str, Any]:
         "auto_clk_anchor": cfg.auto_clk_anchor,
         "dft_occ_mode": cfg.dft_occ_mode,
     }
-    if cfg.instance_name:
-        cfg_d["instance_name"] = cfg.instance_name
     if cfg.cdc_constraint_mode != 'layered':
         cfg_d["cdc_constraint_mode"] = cfg.cdc_constraint_mode
     if cfg.cdc_default_max_delay != 20.0:
@@ -2075,19 +1911,6 @@ def spec_to_yaml_dict(spec: CrgSpec) -> dict[str, Any]:
         "schema_version": cfg.schema_version,
         "config": cfg_d,
     }
-    if spec.instances:
-        inst_list: list[dict[str, Any]] = []
-        for dep in spec.instances:
-            idict: dict[str, Any] = {
-                "instance_name": dep.instance_name,
-                "subsys_name": dep.subsys_name,
-                "hier_instance": dep.hier_instance,
-                "apb_base_addr": dep.apb_base_addr,
-            }
-            if dep.port_map:
-                idict["port_map"] = dict(dep.port_map)
-            inst_list.append(idict)
-        doc["instances"] = inst_list
     if spec.sub_crgs:
         sub_list: list[dict[str, Any]] = []
         for m in spec.sub_crgs:
@@ -2176,8 +1999,6 @@ def export_spec_to_xlsx(spec: CrgSpec, out_xlsx: str | Path) -> Path:
         ["auto_clk_anchor", "Y" if cfg.auto_clk_anchor else "N", "Auto-insert size_only crg_clk_buf anchors"],
         ["dft_occ_mode", cfg.dft_occ_mode, "DFT OCC mode: PLACEHOLDER | INTERNAL | EXTERNAL"],
     ]
-    if cfg.instance_name:
-        config_rows.insert(2, ["instance_name", cfg.instance_name, "Unique SoC instance ID for multi-instance reuse"])
     _def_cfg = GlobalConfig()
     if any(n.hw_clk_ack for n in spec.clk_nodes):
         print(f"[WARN] {cfg.crg_id}: export_spec_to_xlsx omits YAML-only field 'hw_clk_ack' (keep YAML as SSOT).", file=sys.stderr)
@@ -2258,11 +2079,6 @@ def export_spec_to_xlsx(spec: CrgSpec, out_xlsx: str | Path) -> Path:
         clks_s = "; ".join(",".join(part) for part in g.groups)
         grp_rows.append([g.group_name, g.relation, clks_s, g.comment])
 
-    inst_rows: list[list[Any]] = []
-    for dep in spec.instances:
-        pm_s = "; ".join(f"{k}={v}" for k, v in dep.port_map.items())
-        inst_rows.append([dep.instance_name, dep.subsys_name, dep.hier_instance, dep.apb_base_addr, pm_s])
-
     out_p = Path(out_xlsx)
     write_crg_excel(
         out_p,
@@ -2273,7 +2089,6 @@ def export_spec_to_xlsx(spec: CrgSpec, out_xlsx: str | Path) -> Path:
         rst_rows=rst_rows,
         mode_rows=mode_rows or None,
         clock_group_rows=grp_rows or None,
-        instance_rows=inst_rows or None,
         sub_crg_rows=sub_rows or None,
     )
     return out_p

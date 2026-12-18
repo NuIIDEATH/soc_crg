@@ -1,0 +1,193 @@
+# SoC CRG Specification (YAML SSOT v2.0)
+# Module: npu_subsys_crg (SUBSYS/NPU)
+# Editable in Git; bidirectional with 3-sheet Excel via `crg_gen.py --export-xlsx`.
+schema_version: "2.0"
+config:
+  module_name: npu_subsys_crg
+  crg_role: SUBSYS
+  subsys_name: NPU
+  block_hier: ""
+  crg_hier: u_npu_crg
+  apb_base_addr: "0x0000_0000"
+  apb_addr_width: 12
+  apb_data_width: 32
+  apb_clk_name: clk_npu_apb
+  apb_rst_name: rst_npu_apb_n
+  por_rst_name: por_rst_n
+  default_rst_sync_stages: 2
+  occ_capture_pulses: 2
+  cbc_pre_cycles: 2
+  cbc_hold_cycles: 6
+  cbc_post_cycles: 2
+  enable_clk_obs: true
+  enable_clk_en_status: true
+  enable_rst_status: true
+  clk_obs_div_bits: 3
+  default_mux_policy: LOCK_MAX
+  auto_clk_anchor: true
+  dft_occ_mode: PLACEHOLDER
+modes:
+  - name: LP
+    voltage_mv: 650
+    description: Low-power idle corner
+  - name: MID
+    voltage_mv: 720
+    description: "Mid-performance corner (sys PLL fallback)"
+  - name: NOM
+    voltage_mv: 800
+    description: "Nominal AI corner (local NPU PLL tuned to 800 MHz)"
+  - name: TURBO
+    voltage_mv: 900
+    description: "Peak AI turbo corner (local NPU PLL at 1.0 GHz)"
+clk_sources:
+  - name: osc_24m_buf
+    src_type: TOP_IN
+    freq_mhz_max: 24
+    duty_cycle: 50
+    async_group: dom_osc24m
+    from_crg: top_crg
+    description: 24 MHz reference from top_crg
+  - name: clk_sys_div2
+    src_type: TOP_IN
+    freq_mhz_max: 600
+    duty_cycle: 50
+    async_group: dom_pll_sys
+    from_crg: top_crg
+    description: 600 MHz DMA/APB root from top_crg
+  - name: pll_npu
+    src_type: LOCAL_PLL
+    freq_mhz_max: 1000
+    duty_cycle: 50
+    async_group: dom_pll_npu
+    ref_clk: osc_24m_buf
+    has_lock: true
+    description: 1.0 GHz local NPU PLL
+  - name: dft_scan_clk
+    src_type: SCAN
+    freq_mhz_max: 50
+    duty_cycle: 50
+    async_group: dom_scan
+    description: 50 MHz ATE scan shift clock
+rst_sources:
+  - name: por_rst_n
+    src_type: TOP_IN
+    active_low: true
+    from_crg: top_crg
+    description: Power-on reset from top_crg
+  - name: rst_sys_warm_n
+    src_type: TOP_IN
+    active_low: true
+    from_crg: top_crg
+    description: Global warm reset from top_crg
+clock_tree:
+  - subsystem: NPU
+    clk_name: clk_npu_apb
+    clk_src: clk_sys_div2
+    mux_type: NONE
+    div_type: INT
+    div_ratio: "6"
+    icg_mode: NONE
+    occ: "N"
+    export_port: "Y"
+    description: 100 MHz NPU APB CSR clock
+  - subsystem: NPU
+    clk_name: clk_npu_bus
+    clk_src: "osc_24m_buf,pll_npu,clk_sys_div2"
+    mux_type: GF_MUX
+    sta_mux_policy: "pll_npu,clk_sys_div2"
+    div_type: INT
+    div_ratio: 1-8 1
+    icg_mode: NONE
+    occ: "Y"
+    export_port: "N"
+    description: 1 GHz max NPU DVFS backbone
+    modes:
+      LP: "24 MHz (osc_24m_buf/1)"
+      MID: "300 MHz (clk_sys_div2/2)"
+      NOM: "800 MHz (pll_npu/1)"
+      TURBO: "1000 MHz (pll_npu/1)"
+  - subsystem: NPU
+    clk_name: clk_npu_core0
+    clk_src: clk_npu_bus
+    mux_type: NONE
+    div_type: NONE
+    icg_mode: SW_OFF
+    occ: "N"
+    export_port: "Y"
+    description: NPU Core 0 MAC array clock
+  - subsystem: NPU
+    clk_name: clk_npu_core1
+    clk_src: clk_npu_bus
+    mux_type: NONE
+    div_type: NONE
+    icg_mode: SW_OFF
+    occ: "N"
+    export_port: "Y"
+    description: NPU Core 1 MAC array clock
+    modes:
+      LP: "OFF"
+  - subsystem: NPU
+    clk_name: clk_npu_sram
+    clk_src: clk_npu_bus
+    mux_type: NONE
+    div_type: NONE
+    icg_mode: SW_OFF
+    occ: "N"
+    export_port: "Y"
+    description: NPU unified SRAM clock
+  - subsystem: NPU
+    clk_name: clk_npu_dma
+    clk_src: clk_sys_div2
+    mux_type: NONE
+    div_type: NONE
+    icg_mode: SW_OFF_HW
+    occ: "Y"
+    export_port: "Y"
+    description: 600 MHz NPU AXI DMA clock
+  - subsystem: NPU
+    clk_name: clk_npu_cfg
+    clk_src: clk_npu_apb
+    mux_type: NONE
+    div_type: NONE
+    icg_mode: SW_ON
+    occ: "N"
+    export_port: "Y"
+    description: 100 MHz NPU config clock
+reset_tree:
+  - subsystem: NPU
+    rst_name: rst_npu_apb_n
+    rst_src: rst_sys_warm_n
+    sync_clk: clk_npu_apb
+    sync_stages: "2"
+    rst_mode: SYNC
+    sw_rst: NONE
+    export_port: "Y"
+    description: NPU APB CSR reset
+  - subsystem: NPU
+    rst_name: rst_npu_cores_n
+    rst_src: rst_sys_warm_n
+    sync_clk: clk_npu_bus
+    sync_stages: "2"
+    rst_mode: CBC_SYNC_CLKON
+    cbc_clks: "clk_npu_core0,clk_npu_core1"
+    sw_rst: SW_HOLD
+    export_port: "Y"
+    description: NPU dual-core shared sync reset
+  - subsystem: NPU
+    rst_name: rst_npu_sram_n
+    rst_src: rst_sys_warm_n
+    sync_clk: clk_npu_sram
+    sync_stages: "2"
+    rst_mode: CBC_SYNC_CLKON
+    sw_rst: SW_HOLD
+    export_port: "Y"
+    description: NPU unified SRAM sync reset
+  - subsystem: NPU
+    rst_name: rst_npu_dma_n
+    rst_src: rst_sys_warm_n
+    sync_clk: clk_npu_dma
+    sync_stages: "2"
+    rst_mode: CBC_ASYNC
+    sw_rst: SW_HOLD
+    export_port: "Y"
+    description: NPU AXI DMA reset

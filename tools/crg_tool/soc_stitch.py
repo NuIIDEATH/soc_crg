@@ -226,7 +226,7 @@ def stitch_soc_crgs(crgs: list[AnalyzedCrg], *, entry_crg_id: str = "") -> Stitc
         for src in c.spec.clk_sources:
             if src.src_type not in {"OSC", "PAD", "PLL", "LOCAL_PLL"}:
                 continue
-            if not src.source_pin and (cfg.instance_name or src.src_type in {"PLL", "LOCAL_PLL"}):
+            if not src.source_pin and (cfg.mount_path or src.src_type in {"PLL", "LOCAL_PLL"}):
                 continue
             port = src.source_pin or src.name
             if "/" in port or port.upper() == "CRG_PIN":
@@ -306,7 +306,7 @@ def stitch_soc_crgs(crgs: list[AnalyzedCrg], *, entry_crg_id: str = "") -> Stitc
             if _rtl_sig(prev_c) != _rtl_sig(c):
                 errors.append(
                     f"Duplicate RTL module_name '{rtl_mod}' across incompatible CRG specs "
-                    f"('{prev_c.spec.config.crg_id}' vs '{m}'): use distinct module_name or reuse via [INSTANCES]"
+                    f"('{prev_c.spec.config.crg_id}' vs '{m}'): use distinct module_name or mount one spec repeatedly via [SUB_CRGS]"
                 )
         else:
             seen_by_rtl_mod[rtl_mod] = c

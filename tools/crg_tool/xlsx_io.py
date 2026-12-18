@@ -13,8 +13,10 @@ import posixpath
 import re
 import math
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape
@@ -604,14 +606,41 @@ def write_rich_xlsx(path: str | Path, sheets: list[RichSheet]) -> None:
         f'{"".join(ct_overrides)}</Types>'
     )
 
-    with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("[Content_Types].xml", content_types_xml)
-        zf.writestr("_rels/.rels", root_rels_xml)
-        zf.writestr("docProps/core.xml", core_xml)
-        zf.writestr("docProps/app.xml", app_xml)
-        zf.writestr("xl/workbook.xml", workbook_xml)
-        zf.writestr("xl/_rels/workbook.xml.rels", wb_rels_xml)
-        zf.writestr("xl/styles.xml", styles_xml)
-        zf.writestr("xl/sharedStrings.xml", sst_xml)
-        for i, (_, ws_xml, _) in enumerate(sheet_xmls):
-            zf.writestr(f"xl/worksheets/sheet{i+1}.xml", ws_xml)
+    parts = {
+        "[Content_Types].xml": content_types_xml,
+        "_rels/.rels": root_rels_xml,
+        "docProps/core.xml": core_xml,
+        "docProps/app.xml": app_xml,
+        "xl/workbook.xml": workbook_xml,
+        "xl/_rels/workbook.xml.rels": wb_rels_xml,
+        "xl/styles.xml": styles_xml,
+        "xl/sharedStrings.xml": sst_xml,
+    }
+    for i, (_, xml, _) in enumerate(sheet_xmls, start=1):
+        parts[f"xl/worksheets/sheet{i}.xml"] = xml
+
+    # Hidden formula sheets are skipped by the spec reader. Validate them too.
+    for name, xml in parts.items():
+        try:
+            ET.fromstring(xml)
+        except ET.ParseError as exc:
+            raise ValueError(f"Invalid XML in {out_path.name}, {name}: {exc}") from exc
+
+    # Retry a failed compression round trip once, never a malformed source XML.
+    with TemporaryDirectory(dir=out_path.parent) as staging:
+        candidate = Path(staging) / out_path.name
+        for attempt in range(2):
+            try:
+                with zipfile.ZipFile(candidate, "w", zipfile.ZIP_DEFLATED) as archive:
+                    for name, xml in parts.items():
+                        archive.writestr(name, xml)
+                with zipfile.ZipFile(candidate) as archive:
+                    for name, xml in parts.items():
+                        if archive.read(name) != xml.encode("utf-8"):
+                            raise zipfile.BadZipFile(f"Content mismatch in {name}")
+            except (zipfile.BadZipFile, zlib.error) as exc:
+                if attempt:
+                    raise ValueError(f"Failed to verify {out_path.name}: {exc}") from exc
+            else:
+                candidate.replace(out_path)
+                return

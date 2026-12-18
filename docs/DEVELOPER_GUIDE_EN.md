@@ -19,7 +19,7 @@
 │       ├── xlsx_io.py             # Zero-dependency OpenXML (.xlsx) reader & styled writer (formulas, DV, CF, merges)
 │       ├── yaml_io.py             # Zero-dependency YAML 1.2 serializer & parser
 │       ├── excel_template.py          # 3-Sheet XLSX builder + hidden formula engine (_MC / _MD)
-│       ├── schema.py              # Strongly-typed IR, XLSX/YAML parsers, channel lowering, recursive [SUB_CRGS] & [INSTANCES]
+│       ├── schema.py              # Strongly-typed IR, XLSX/YAML parsers, channel lowering, recursive [SUB_CRGS]
 │       ├── graph.py               # Single-CRG DAG topo-sort, freq propagation, CBC/SyncDiv binding, Mode solver, CSR alloc & DRC
 │       ├── soc_stitch.py          # Multi-CRG stitching, signal-level bidirectional DAG topo-sort, clk_obs_out cascade, LCA paths, Sub Modes re-solve & global DFT/APB DRC
 │       ├── gen_rdl.py             # SystemRDL 2.0 (.rdl) & PeakRDL build script generator
@@ -42,7 +42,7 @@
 ```text
 XLSX (.xlsx) / YAML (.yaml)
    │
-   ▼  [schema.py] load_crg_spec() / expand_sub_crgs() / expand_crg_instances()
+   ▼  [schema.py] load_crg_spec() / expand_sub_crgs()
 CrgSpec (channels lowered into atomic MUX -> DIV/SYNC_DIV/CLKEN -> ICG -> OCC nodes)
    │
    ▼  [graph.py] analyze_crg()
@@ -62,7 +62,7 @@ StitchedSoc (inter-CRG topo order, CrossLinks, Partial Stitch external pins, LCA
 
 | Dataclass | Module | Key Fields & Design Conventions |
 | :--- | :--- | :--- |
-| `GlobalConfig` | `schema.py` | Separates `module_name` (RTL module) from `instance_name` (multi-instance ID). Always use `.crg_id` as the unique key; `.hier_instance` synthesizes `block_hier`/`crg_hier`. |
+| `GlobalConfig` | `schema.py` | Separates `module_name` (RTL module) from `mount_path` (deployment path). Always use `.crg_id` as the unique key; `.hier_instance` synthesizes `block_hier`/`crg_hier`. |
 | `ClkNode` | `schema.py` | `_lower_clock_row()` splits each `2_Clock_Tree` row into 1–4 atomic `ClkNode`s sharing the same `channel_name` (used for CSR naming and Mode mapping). |
 | `AnalyzedCrg` | `graph.py` | Read-only input to all backend generators. Holds `clk_topo_order`, `clk_anchor_inst`, `locked_plls`, `cbc_bindings`, `sync_div_groups`, `resolved_modes`, and `registers`. |
 | `StitchedSoc` | `soc_stitch.py` | Tracks `is_partial` (no `TOP` role), `scope_name` (`soc_full` or entry CRG ID), `rel_hier_by_crg` (LCA-stripped paths), and `mode_map`. |

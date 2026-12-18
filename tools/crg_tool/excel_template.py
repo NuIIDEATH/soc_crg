@@ -772,13 +772,11 @@ def write_crg_excel(
     rst_rows: list[list[Any]],
     mode_rows: list[list[Any]] | None = None,
     clock_group_rows: list[list[Any]] | None = None,
-    instance_rows: list[list[Any]] | None = None,
     sub_crg_rows: list[list[Any]] | None = None,
 ) -> None:
     """Write a clean English 3-Sheet CRG Excel workbook (`1_Overview`, `2_Clock_Tree`, `3_Reset_Tree`) + hidden `_MC`/`_MD`."""
     mode_rows = mode_rows or []
     clock_group_rows = clock_group_rows or []
-    instance_rows = instance_rows or []
     sub_crg_rows = sub_crg_rows or []
 
     norm_clk_sources: list[list[Any]] = []
@@ -831,6 +829,15 @@ def write_crg_excel(
         elif key_l == "dft_occ_mode":
             ov_col_ov[(rnum, 1)] = 8
             ov_vals.append(DataValidationRule(sqref=f"B{rnum}:B{rnum}", options=["PLACEHOLDER", "INTERNAL", "EXTERNAL"]))
+    # Reserve the same editing space on parent and leaf sheets. Larger tables grow.
+    for _ in range(len(config_rows), 32):
+        _add_ov(0, [""])
+    _add_ov(0, [""])
+    r_sec = _add_ov(4, ["[SUB_CRGS] One row per instance. Repeat Spec File with a unique Mount ID for each copy."] + [""] * 9, 25)
+    ov_merges.append(f"A{r_sec}:J{r_sec}")
+    _add_ov(1, ["Mount ID", "Spec File", "Hier Path", "APB Offset", "Port Map"], 26)
+    for idx in range(max(8, len(sub_crg_rows))):
+        _add_ov(3 if idx % 2 else 0, sub_crg_rows[idx] if idx < len(sub_crg_rows) else [""] * 5)
     _add_ov(0, [""])
 
     # [CLK_SOURCES] — 10 clean columns (conditional-disable via custom DV + 2-tier CF, zero cell formulas)
@@ -854,7 +861,7 @@ def write_crg_excel(
         DataValidationRule(sqref=f"I{r_cs_hdr}:I{r_cs_hdr}", prompt_title="Source Pin", prompt="Optional create_clock anchor:\nBlank: default Port or CRG pin\ni_clk: top port | u_pll/OUT: pin\nCRG_PIN: force CRG boundary pin"),
     ])
     cs_start = len(ov_rows) + 1
-    total_cs_rows = len(norm_clk_sources) + 4
+    total_cs_rows = max(16, len(norm_clk_sources) + 4)
     for idx in range(total_cs_rows):
         is_ex = idx < len(norm_clk_sources)
         sr = list(norm_clk_sources[idx]) if is_ex else [""] * 10
@@ -898,7 +905,7 @@ def write_crg_excel(
         DataValidationRule(sqref=f"D{r_rs_hdr}:D{r_rs_hdr}", prompt_title="Provider CRG", prompt="Upstream CRG module/instance.\nDisabled (gray) unless TOP_IN."),
     ])
     rs_start = len(ov_rows) + 1
-    total_rs_rows = len(rst_source_rows) + 2
+    total_rs_rows = max(8, len(rst_source_rows) + 2)
     for idx in range(total_rs_rows):
         is_ex = idx < len(rst_source_rows)
         rr = (list(rst_source_rows[idx]) + [""] * 5)[:5] if is_ex else [""] * 5
@@ -975,22 +982,6 @@ def write_crg_excel(
             prompt="ASYNC: asynchronous domains\nLOGICAL_EXCL: logical excl\nPHYSICAL_EXCL: physical excl",
         )
     )
-
-    if sub_crg_rows:
-        _add_ov(0, [""])
-        r_sec = _add_ov(4, ["[SUB_CRGS] Recursive Sub-CRG & Harden Mounts"] + [""] * 9, 25)
-        ov_merges.append(f"A{r_sec}:J{r_sec}")
-        _add_ov(1, ["Mount ID", "Spec File", "Hier Path", "APB Offset", "Port Map"], 26)
-        for idx, sr in enumerate(sub_crg_rows):
-            _add_ov(3 if idx % 2 else 0, sr)
-
-    if instance_rows:
-        _add_ov(0, [""])
-        r_sec = _add_ov(4, ["[INSTANCES] Multi-Instance Deployment Table"] + [""] * 9, 25)
-        ov_merges.append(f"A{r_sec}:J{r_sec}")
-        _add_ov(1, ["Instance Name", "Subsystem", "Hier Instance", "APB Base Addr", "Port Map"], 26)
-        for idx, ir in enumerate(instance_rows):
-            _add_ov(3 if idx % 2 else 0, ir)
 
     sh_overview = RichSheet(
         name="1_Overview",

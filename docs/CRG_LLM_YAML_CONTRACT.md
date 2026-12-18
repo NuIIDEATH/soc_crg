@@ -14,8 +14,7 @@ Allowed top-level mapping keys:
 - `clock_tree` (list of mappings, required)
 - `reset_tree` (list of mappings, required)
 - `clock_groups` (list of mappings, optional — STA clock group constraints)
-- `sub_crgs` (list of mappings, optional — recursive child CRG mounts; mutually exclusive with `instances`)
-- `instances` (list of mappings, optional — N-instance RTL reuse; mutually exclusive with `sub_crgs`)
+- `sub_crgs` (list of mappings, optional — one entry per child instance, repeat spec_file with distinct mount_id, hier_path and apb_offset)
 
 ---
 
@@ -26,7 +25,6 @@ Allowed top-level mapping keys:
 | :--- | :--- | :--- | :--- |
 | `schema_version` | `"2.0"` | `"2.0"` | Must start with `2.` |
 | `module_name` | identifier | `"soc_crg"` | Generated RTL module name |
-| `instance_name` | identifier | `""` | Unique SoC instance ID (optional) |
 | `crg_role` | `TOP` \| `SUBSYS` | `"TOP"` | Hierarchy role |
 | `subsys_name` | identifier | `"TOP"` | Subsystem owner (upper-cased) |
 | `block_hier` | path | `""` | Container hierarchy inside physical block |
@@ -87,10 +85,9 @@ Set `clock_tree[].async_group` only on a clock-generating stage, such as a divid
 - `rst_mode`: `SYNC` | `ASYNC_PASS` | `CBC_ASYNC` | `CBC_SYNC_CLKON`
 - `sw_rst`: `NONE` | `SW_REL` | `SW_HOLD`
 
-### `clock_groups[]` / `sub_crgs[]` / `instances[]`
+### `clock_groups[]` / `sub_crgs[]`
 - `clock_groups[]`: `group_name`, `relation` (`ASYNC` | `LOGICAL_EXCL` | `PHYSICAL_EXCL`), `groups` (list of lists) or `clocks` (`;`-separated), `comment`
 - `sub_crgs[]`: `mount_id`, `spec_file`, `hier_path`, `apb_offset`, `port_map`
-- `instances[]`: `instance_name`, `subsys_name`, `hier_instance`, `apb_base_addr`, `port_map`
 
 ---
 

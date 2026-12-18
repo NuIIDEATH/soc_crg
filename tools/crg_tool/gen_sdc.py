@@ -145,7 +145,7 @@ def _compute_sdc_lineages(
     """Compute resolved SDC clock lineages (1:1 with generated SDC clock names)."""
     cfg = crg.spec.config
     mod = cfg.crg_id
-    is_multi_inst = bool(cfg.instance_name)
+    is_multi_inst = bool(cfg.mount_path)
     ext_map = external_top_in_lineages or {}
     used = used_clk_names if used_clk_names is not None else set()
     lineages: dict[str, list[_SdcLineage]] = {}
@@ -1297,7 +1297,7 @@ class _BlockEmitState:
 def _root_var_suffix(crg: AnalyzedCrg, src_name: str, always_hier: bool) -> str:
     """Unique override variable suffix for root source `src_name` (multi-instance safe)."""
     cfg = crg.spec.config
-    if always_hier and cfg.instance_name:
+    if always_hier and cfg.mount_path:
         return f"{cfg.crg_id}_{src_name}"
     return src_name
 
@@ -1458,7 +1458,7 @@ def _emit_func_or_mode_body(
     """
     cfg = crg.spec.config
     mod = cfg.crg_id
-    is_multi_inst = bool(cfg.instance_name) and always_hier
+    is_multi_inst = bool(cfg.mount_path) and always_hier
     used = used_clk_names if used_clk_names is not None else set()
     st = state if state is not None else _BlockEmitState()
     ext_map = external_top_in_lineages or {}
@@ -2493,7 +2493,7 @@ def _emit_integ_func_or_mode_tcl(
         cfg = c.spec.config
         rel_h = rel_hier_by_crg.get(cid, "")
         rel_bh = rel_bh_by_crg.get(cid, "")
-        is_multi = bool(cfg.instance_name) and len(crgs) > 1
+        is_multi = bool(cfg.mount_path) and len(crgs) > 1
         rm = mode_lookup.get(cid) if mode_lookup is not None else None
         pll_ovr = rm.pll_overrides if rm is not None else {}
         mode_mux_locks = rm.mux_locks if rm is not None else {}

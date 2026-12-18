@@ -1,0 +1,298 @@
+# SoC CRG Specification (YAML SSOT v2.0)
+# Module: cpu_subsys_crg (SUBSYS/CPU)
+# Editable in Git; bidirectional with 3-sheet Excel via `crg_gen.py --export-xlsx`.
+schema_version: "2.0"
+config:
+  module_name: cpu_subsys_crg
+  crg_role: SUBSYS
+  subsys_name: CPU
+  block_hier: ""
+  crg_hier: u_cpu_crg
+  apb_base_addr: "0x0000_0000"
+  apb_addr_width: 12
+  apb_data_width: 32
+  apb_clk_name: clk_cpu_apb
+  apb_rst_name: rst_cpu_apb_n
+  por_rst_name: por_rst_n
+  default_rst_sync_stages: 2
+  occ_capture_pulses: 2
+  cbc_pre_cycles: 4
+  cbc_hold_cycles: 8
+  cbc_post_cycles: 4
+  enable_clk_obs: false
+  enable_clk_en_status: true
+  enable_rst_status: true
+  clk_obs_div_bits: 3
+  default_mux_policy: LOCK_MAX
+  auto_clk_anchor: true
+  dft_occ_mode: PLACEHOLDER
+modes:
+  - name: LP
+    voltage_mv: 650
+    description: Low-power retention / idle corner
+  - name: MID
+    voltage_mv: 750
+    description: "Mid-performance fallback corner (sys PLL)"
+  - name: NOM
+    voltage_mv: 820
+    description: "Nominal corner (local CPU PLL tuned to 1.6 GHz)"
+  - name: TURBO
+    voltage_mv: 920
+    description: "Peak turbo corner (local CPU PLL at 2.0 GHz)"
+clk_sources:
+  - name: osc_24m_buf
+    src_type: TOP_IN
+    freq_mhz_max: 24
+    duty_cycle: 50
+    async_group: dom_osc24m
+    from_crg: top_crg
+    description: 24 MHz reference from top_crg
+  - name: clk_sys_root
+    src_type: TOP_IN
+    freq_mhz_max: 1200
+    duty_cycle: 50
+    async_group: dom_pll_sys
+    from_crg: top_crg
+    description: 1.2 GHz fallback clock from top_crg
+  - name: clk_sys_div4
+    src_type: TOP_IN
+    freq_mhz_max: 300
+    duty_cycle: 50
+    async_group: dom_pll_sys
+    from_crg: top_crg
+    description: 300 MHz debug/APB root from top_crg
+  - name: pll_cpu
+    src_type: LOCAL_PLL
+    freq_mhz_max: 2000
+    duty_cycle: 50
+    async_group: dom_pll_cpu
+    ref_clk: osc_24m_buf
+    has_lock: true
+    description: 2.0 GHz local CPU PLL
+  - name: dft_scan_clk
+    src_type: SCAN
+    freq_mhz_max: 50
+    duty_cycle: 50
+    async_group: dom_scan
+    description: 50 MHz ATE scan shift clock
+rst_sources:
+  - name: por_rst_n
+    src_type: TOP_IN
+    active_low: true
+    from_crg: top_crg
+    description: Power-on reset from top_crg
+  - name: rst_sys_warm_n
+    src_type: TOP_IN
+    active_low: true
+    from_crg: top_crg
+    description: Global warm reset from top_crg
+clock_tree:
+  - subsystem: CPU
+    clk_name: clk_cpu_apb
+    clk_src: clk_sys_div4
+    mux_type: NONE
+    div_type: INT
+    div_ratio: "3"
+    icg_mode: NONE
+    occ: "N"
+    export_port: "Y"
+    description: 100 MHz CPU APB CSR clock
+  - subsystem: CPU
+    clk_name: clk_cpu_bus
+    clk_src: "osc_24m_buf,pll_cpu,clk_sys_root"
+    mux_type: GF_MUX
+    sta_mux_policy: "pll_cpu,clk_sys_root"
+    div_type: INT
+    div_ratio: 1-8 1
+    icg_mode: NONE
+    occ: "N"
+    export_port: "N"
+    reg_offset: "0x0040"
+    description: "CPU cluster DVFS root clock (pinned 0x0040)"
+    modes:
+      LP: "24 MHz (osc_24m_buf/1)"
+      MID: "600 MHz (clk_sys_root/2)"
+      NOM: "1600 MHz (pll_cpu/1)"
+      TURBO: "2000 MHz (pll_cpu/1)"
+  - subsystem: CPU
+    clk_name: clk_cpu_core_occ
+    clk_src: clk_cpu_bus
+    mux_type: NONE
+    div_type: NONE
+    icg_mode: NONE
+    occ: "Y"
+    export_port: "N"
+    description: Shared OCC root for CPU cores 0..3
+  - subsystem: CPU
+    clk_name: clk_cpu_core0
+    clk_src: clk_cpu_core_occ
+    mux_type: NONE
+    div_type: NONE
+    icg_mode: SW_ON
+    occ: "N"
+    export_port: "Y"
+    description: CPU Core 0 clock
+  - subsystem: CPU
+    clk_name: clk_cpu_core1
+    clk_src: clk_cpu_core_occ
+    mux_type: NONE
+    div_type: NONE
+    icg_mode: SW_ON
+    occ: "N"
+    export_port: "Y"
+    description: CPU Core 1 clock
+  - subsystem: CPU
+    clk_name: clk_cpu_core2
+    clk_src: clk_cpu_core_occ
+    mux_type: NONE
+    div_type: NONE
+    icg_mode: SW_OFF
+    occ: "N"
+    export_port: "Y"
+    description: "CPU Core 2 clock (boot gated)"
+    modes:
+      LP: "OFF"
+  - subsystem: CPU
+    clk_name: clk_cpu_core3
+    clk_src: clk_cpu_core_occ
+    mux_type: NONE
+    div_type: NONE
+    icg_mode: SW_OFF
+    occ: "N"
+    export_port: "Y"
+    description: "CPU Core 3 clock (boot gated)"
+    modes:
+      LP: "OFF"
+  - subsystem: CPU
+    clk_name: clk_cpu_l2
+    clk_src: clk_cpu_bus
+    mux_type: NONE
+    div_type: SYNC_50DUTY
+    div_ratio: 2-4 2
+    sync_group: cpu_fab
+    icg_mode: SW_ON
+    occ: "Y"
+    export_port: "Y"
+    description: 1 GHz max CPU L2 cache clock
+    modes:
+      LP: "12 MHz (clk_cpu_bus/2)"
+      MID: "300 MHz (clk_cpu_bus/2)"
+      NOM: "800 MHz (clk_cpu_bus/2)"
+      TURBO: "1000 MHz (clk_cpu_bus/2)"
+  - subsystem: CPU
+    clk_name: clk_cpu_ace
+    clk_src: clk_cpu_bus
+    mux_type: NONE
+    div_type: SYNC_50DUTY
+    div_ratio: 4-8 4
+    sync_group: cpu_fab
+    icg_mode: SW_ON_HW
+    occ: "Y"
+    export_port: "Y"
+    description: 500 MHz max ACE coherency bus clock
+    modes:
+      LP: "6 MHz (clk_cpu_bus/4)"
+      MID: "150 MHz (clk_cpu_bus/4)"
+      NOM: "400 MHz (clk_cpu_bus/4)"
+      TURBO: "500 MHz (clk_cpu_bus/4)"
+  - subsystem: CPU
+    clk_name: clk_cpu_dbg
+    clk_src: clk_sys_div4
+    mux_type: NONE
+    div_type: NONE
+    icg_mode: SW_ON
+    occ: "N"
+    export_port: "Y"
+    description: 300 MHz CoreSight debug clock
+  - subsystem: CPU
+    clk_name: aclken_cpu_dbg
+    clk_src: clk_sys_div4
+    mux_type: NONE
+    div_type: CLKEN
+    div_ratio: "3"
+    icg_mode: SW_ON
+    occ: "N"
+    export_port: "Y"
+    description: "CoreSight 100 MHz sync clock-enable (/3)"
+reset_tree:
+  - subsystem: CPU
+    rst_name: rst_cpu_apb_n
+    rst_src: rst_sys_warm_n
+    sync_clk: clk_cpu_apb
+    sync_stages: "2"
+    rst_mode: SYNC
+    sw_rst: NONE
+    export_port: "Y"
+    description: CPU APB CSR reset
+  - subsystem: CPU
+    rst_name: rst_cpu_cluster_n
+    rst_src: rst_sys_warm_n
+    sync_clk: clk_cpu_bus
+    sync_stages: "3"
+    rst_mode: SYNC
+    sw_rst: SW_REL
+    export_port: "Y"
+    description: CPU cluster warm reset
+  - subsystem: CPU
+    rst_name: rst_cpu_por_n
+    rst_src: por_rst_n
+    sync_clk: clk_cpu_bus
+    sync_stages: "3"
+    rst_mode: SYNC
+    sw_rst: NONE
+    export_port: "Y"
+    description: CPU cluster cold POR reset
+  - subsystem: CPU
+    rst_name: rst_cpu_core0_n
+    rst_src: rst_cpu_cluster_n
+    sync_clk: clk_cpu_core0
+    sync_stages: "2"
+    rst_mode: CBC_ASYNC
+    sw_rst: SW_REL
+    export_port: "Y"
+    description: CPU Core 0 reset
+  - subsystem: CPU
+    rst_name: rst_cpu_core1_n
+    rst_src: rst_cpu_cluster_n
+    sync_clk: clk_cpu_core1
+    sync_stages: "2"
+    rst_mode: CBC_ASYNC
+    sw_rst: SW_REL
+    export_port: "Y"
+    description: CPU Core 1 reset
+  - subsystem: CPU
+    rst_name: rst_cpu_core2_n
+    rst_src: rst_cpu_cluster_n
+    sync_clk: clk_cpu_core2
+    sync_stages: "2"
+    rst_mode: CBC_ASYNC
+    sw_rst: SW_HOLD
+    export_port: "Y"
+    description: "CPU Core 2 reset (boot held)"
+  - subsystem: CPU
+    rst_name: rst_cpu_core3_n
+    rst_src: rst_cpu_cluster_n
+    sync_clk: clk_cpu_core3
+    sync_stages: "2"
+    rst_mode: CBC_ASYNC
+    sw_rst: SW_HOLD
+    export_port: "Y"
+    description: "CPU Core 3 reset (boot held)"
+  - subsystem: CPU
+    rst_name: rst_cpu_l2_n
+    rst_src: rst_cpu_cluster_n
+    sync_clk: clk_cpu_l2
+    sync_stages: "2"
+    rst_mode: SYNC
+    sw_rst: SW_REL
+    export_port: "Y"
+    description: CPU L2 cache reset
+  - subsystem: CPU
+    rst_name: rst_cpu_dbg_n
+    rst_src: por_rst_n
+    sync_clk: clk_cpu_dbg
+    sync_stages: "2"
+    rst_mode: SYNC
+    sw_rst: SW_REL
+    export_port: "Y"
+    description: CoreSight debug cold reset

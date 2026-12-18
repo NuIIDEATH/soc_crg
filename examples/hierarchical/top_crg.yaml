@@ -1,0 +1,385 @@
+# SoC CRG Specification (YAML SSOT v2.0)
+# Module: top_crg (TOP/TOP)
+# Editable in Git; bidirectional with 3-sheet Excel via `crg_gen.py --export-xlsx`.
+schema_version: "2.0"
+config:
+  module_name: top_crg
+  crg_role: TOP
+  subsys_name: TOP
+  block_hier: ""
+  crg_hier: u_top_crg
+  apb_base_addr: "0x4000_0000"
+  apb_addr_width: 12
+  apb_data_width: 32
+  apb_clk_name: clk_apb_sys
+  apb_rst_name: rst_apb_sys_n
+  por_rst_name: por_rst_n
+  default_rst_sync_stages: 2
+  occ_capture_pulses: 2
+  cbc_pre_cycles: 2
+  cbc_hold_cycles: 4
+  cbc_post_cycles: 2
+  enable_clk_obs: true
+  enable_clk_en_status: true
+  enable_rst_status: true
+  clk_obs_div_bits: 3
+  default_mux_policy: LOCK_MAX
+  auto_clk_anchor: true
+  dft_occ_mode: PLACEHOLDER
+sub_crgs:
+  - mount_id: cpu_cluster0
+    spec_file: subsys_cpu_crg.yaml
+    hier_path: u_cpu_sub/u_cluster0
+    apb_offset: "0x4001_0000"
+  - mount_id: cpu_cluster1
+    spec_file: subsys_cpu_crg.yaml
+    hier_path: u_cpu_sub/u_cluster1
+    apb_offset: "0x4001_1000"
+  - mount_id: npu
+    spec_file: subsys_npu_crg.yaml
+    hier_path: u_npu_sub
+    apb_offset: "0x4002_0000"
+  - mount_id: peri
+    spec_file: subsys_peri_crg.yaml
+    hier_path: u_peri_sub
+    apb_offset: "0x4003_0000"
+clk_sources:
+  - name: osc_32k
+    src_type: OSC
+    freq_mhz_max: 0.032768
+    duty_cycle: 50
+    async_group: dom_rtc
+    description: 32.768 kHz RTC crystal
+  - name: osc_24m
+    src_type: OSC
+    freq_mhz_max: 24
+    duty_cycle: 50
+    async_group: dom_osc24m
+    description: 24 MHz reference crystal
+  - name: pll_sys
+    src_type: PLL
+    freq_mhz_max: 1200
+    duty_cycle: 50
+    async_group: dom_pll_sys
+    ref_clk: osc_24m
+    has_lock: true
+    description: 1.2 GHz system PLL
+  - name: pll_ddr
+    src_type: PLL
+    freq_mhz_max: 1600
+    duty_cycle: 50
+    async_group: dom_pll_ddr
+    ref_clk: osc_24m
+    has_lock: true
+    description: 1.6 GHz LPDDR5 PLL
+  - name: dft_scan_clk
+    src_type: SCAN
+    freq_mhz_max: 50
+    duty_cycle: 50
+    async_group: dom_scan
+    description: 50 MHz ATE scan shift clock
+rst_sources:
+  - name: por_rst_n
+    src_type: POR
+    active_low: true
+    description: "Power-on reset (active-low)"
+  - name: ext_pad_rst_n
+    src_type: EXT
+    active_low: true
+    description: "External reset pin (active-low)"
+  - name: wdt_rst_req
+    src_type: WDT
+    active_low: false
+    description: "Watchdog reset request (active-high)"
+  - name: dbg_sys_rst_req
+    src_type: DBG
+    active_low: false
+    description: "JTAG debug reset request (active-high)"
+  - name: sw_glb_rst_n
+    src_type: SW_GLB
+    active_low: true
+    description: "PMU global warm reset (active-low)"
+clock_tree:
+  - subsystem: AON
+    clk_name: osc_24m_buf
+    clk_src: osc_24m
+    mux_type: NONE
+    div_type: NONE
+    icg_mode: NONE
+    occ: "N"
+    export_port: "Y"
+    description: Buffered 24 MHz reference clock
+  - subsystem: AON
+    clk_name: clk_aon_ref
+    clk_src: "osc_24m_buf,osc_32k"
+    mux_type: GF_MUX
+    sta_mux_policy: EXPAND
+    div_type: NONE
+    icg_mode: NONE
+    occ: "N"
+    export_port: "Y"
+    description: Always-on low-power reference clock
+  - subsystem: AON
+    clk_name: clk_rtc
+    clk_src: osc_32k
+    mux_type: NONE
+    div_type: NONE
+    icg_mode: NONE
+    occ: "N"
+    export_port: "Y"
+    description: RTC counter clock
+  - subsystem: AON
+    clk_name: clk_pmu
+    clk_src: clk_aon_ref
+    mux_type: NONE
+    div_type: NONE
+    icg_mode: SW_ON
+    occ: "N"
+    export_port: "Y"
+    description: PMU controller clock
+  - subsystem: AON
+    clk_name: clk_wdt
+    clk_src: clk_aon_ref
+    mux_type: NONE
+    div_type: NONE
+    icg_mode: SW_ON
+    occ: "N"
+    export_port: "Y"
+    description: Watchdog timer clock
+  - subsystem: SYS
+    clk_name: clk_sys_root
+    clk_src: "osc_24m_buf,pll_sys"
+    mux_type: GF_MUX
+    sta_mux_policy: pll_sys
+    div_type: NONE
+    icg_mode: NONE
+    occ: "N"
+    export_port: "Y"
+    description: 1.2 GHz system backbone root
+  - subsystem: SYS
+    clk_name: clk_sys_div2
+    clk_src: clk_sys_root
+    mux_type: NONE
+    div_type: INT
+    div_ratio: "2"
+    icg_mode: NONE
+    occ: "N"
+    export_port: "Y"
+    description: "600 MHz system backbone (/2)"
+  - subsystem: SYS
+    clk_name: clk_sys_div4
+    clk_src: clk_sys_root
+    mux_type: NONE
+    div_type: INT
+    div_ratio: "4"
+    icg_mode: NONE
+    occ: "N"
+    export_port: "Y"
+    description: "300 MHz system backbone (/4)"
+  - subsystem: SYS
+    clk_name: clk_apb_sys
+    clk_src: clk_sys_div4
+    mux_type: NONE
+    div_type: INT
+    div_ratio: "3"
+    icg_mode: NONE
+    occ: "N"
+    export_port: "Y"
+    description: 100 MHz top APB CSR clock
+  - subsystem: BUS
+    clk_name: clk_axi_fab
+    clk_src: clk_sys_root
+    mux_type: NONE
+    div_type: SYNC_ICG
+    div_ratio: 2-4 2
+    sync_group: sys_fab
+    icg_mode: SW_ON_HW
+    occ: "Y"
+    export_port: "Y"
+    description: 600 MHz phase-aligned AXI fabric
+  - subsystem: BUS
+    clk_name: clk_ahb_fab
+    clk_src: clk_sys_root
+    mux_type: NONE
+    div_type: SYNC_ICG
+    div_ratio: 4-8 4
+    sync_group: sys_fab
+    icg_mode: SW_ON
+    occ: "Y"
+    export_port: "Y"
+    description: 300 MHz phase-aligned AHB fabric
+  - subsystem: BUS
+    clk_name: clk_apb_fab
+    clk_src: clk_sys_root
+    mux_type: NONE
+    div_type: SYNC_ICG
+    div_ratio: 8-16 8
+    sync_group: sys_fab
+    icg_mode: FIXED_ON
+    occ: "Y"
+    export_port: "Y"
+    description: 150 MHz phase-aligned APB fabric
+  - subsystem: BUS
+    clk_name: clk_dmac
+    clk_src: clk_sys_div2
+    mux_type: NONE
+    div_type: NONE
+    icg_mode: SW_OFF_HW
+    occ: "Y"
+    export_port: "Y"
+    description: System DMA engine clock
+  - subsystem: BUS
+    clk_name: clk_sram_sys
+    clk_src: clk_sys_div2
+    mux_type: NONE
+    div_type: NONE
+    icg_mode: SW_ON_HW
+    occ: "Y"
+    export_port: "Y"
+    description: Shared on-chip SRAM clock
+  - subsystem: DDR
+    clk_name: clk_ddr_root
+    clk_src: "osc_24m_buf,pll_ddr"
+    mux_type: GF_MUX
+    sta_mux_policy: pll_ddr
+    div_type: NONE
+    icg_mode: NONE
+    occ: "N"
+    export_port: "N"
+    description: 1.6 GHz LPDDR5 root mux
+  - subsystem: DDR
+    clk_name: clk_ddr_phy
+    clk_src: clk_ddr_root
+    mux_type: NONE
+    div_type: NONE
+    icg_mode: SW_ON
+    occ: "Y"
+    export_port: "Y"
+    description: 1.6 GHz LPDDR5 PHY clock
+  - subsystem: DDR
+    clk_name: clk_ddr_ctrl
+    clk_src: clk_ddr_root
+    mux_type: NONE
+    div_type: INT
+    div_ratio: 2-4 2
+    icg_mode: SW_ON
+    occ: "Y"
+    export_port: "Y"
+    description: 800 MHz LPDDR5 controller clock
+  - subsystem: DDR
+    clk_name: clk_ddr_apb
+    clk_src: clk_apb_sys
+    mux_type: NONE
+    div_type: NONE
+    icg_mode: SW_ON
+    occ: "N"
+    export_port: "Y"
+    description: 100 MHz DDR APB config clock
+reset_tree:
+  - subsystem: AON
+    rst_name: rst_aon_cold_n
+    rst_src: por_rst_n
+    sync_clk: clk_aon_ref
+    sync_stages: "3"
+    rst_mode: SYNC
+    sw_rst: NONE
+    export_port: "Y"
+    description: "AON cold reset (POR only)"
+  - subsystem: AON
+    rst_name: rst_rtc_n
+    rst_src: por_rst_n
+    sync_clk: clk_rtc
+    sync_stages: "2"
+    rst_mode: SYNC
+    sw_rst: NONE
+    export_port: "Y"
+    description: RTC cold reset
+  - subsystem: AON
+    rst_name: rst_pmu_n
+    rst_src: "rst_aon_cold_n,ext_pad_rst_n"
+    sync_clk: clk_pmu
+    sync_stages: "2"
+    rst_mode: SYNC
+    sw_rst: NONE
+    export_port: "Y"
+    description: PMU functional reset
+  - subsystem: AON
+    rst_name: rst_wdt_n
+    rst_src: "rst_aon_cold_n,ext_pad_rst_n"
+    sync_clk: clk_wdt
+    sync_stages: "2"
+    rst_mode: CBC_ASYNC
+    sw_rst: SW_REL
+    export_port: "Y"
+    description: Watchdog timer reset
+  - subsystem: SYS
+    rst_name: rst_sys_warm_n
+    rst_src: "por_rst_n,ext_pad_rst_n,wdt_rst_req,dbg_sys_rst_req,sw_glb_rst_n"
+    sync_clk: ASYNC
+    rst_mode: ASYNC_PASS
+    sw_rst: NONE
+    export_port: "Y"
+    description: Global warm reset to subsystems
+  - subsystem: SYS
+    rst_name: rst_apb_sys_n
+    rst_src: rst_sys_warm_n
+    sync_clk: clk_apb_sys
+    sync_stages: "3"
+    rst_mode: SYNC
+    sw_rst: NONE
+    export_port: "Y"
+    description: Top APB CSR reset
+  - subsystem: BUS
+    rst_name: rst_axi_fab_n
+    rst_src: rst_sys_warm_n
+    sync_clk: clk_axi_fab
+    sync_stages: "3"
+    rst_mode: SYNC
+    sw_rst: NONE
+    export_port: "Y"
+    description: Main AXI fabric reset
+  - subsystem: BUS
+    rst_name: rst_dmac_n
+    rst_src: rst_axi_fab_n
+    sync_clk: clk_dmac
+    sync_stages: "2"
+    rst_mode: CBC_ASYNC
+    sw_rst: SW_HOLD
+    export_port: "Y"
+    description: System DMAC reset
+  - subsystem: BUS
+    rst_name: rst_sram_sys_n
+    rst_src: rst_axi_fab_n
+    sync_clk: clk_sram_sys
+    sync_stages: "2"
+    rst_mode: SYNC
+    sw_rst: SW_REL
+    export_port: "Y"
+    description: System SRAM reset
+  - subsystem: DDR
+    rst_name: rst_ddr_phy_n
+    rst_src: rst_sys_warm_n
+    sync_clk: clk_ddr_phy
+    sync_stages: "3"
+    rst_mode: CBC_ASYNC
+    sw_rst: SW_HOLD
+    export_port: "Y"
+    description: LPDDR5 PHY reset
+  - subsystem: DDR
+    rst_name: rst_ddr_ctrl_n
+    rst_src: rst_sys_warm_n
+    sync_clk: clk_ddr_ctrl
+    sync_stages: "3"
+    rst_mode: CBC_ASYNC
+    sw_rst: SW_HOLD
+    export_port: "Y"
+    description: LPDDR5 controller reset
+  - subsystem: DDR
+    rst_name: rst_ddr_apb_n
+    rst_src: rst_sys_warm_n
+    sync_clk: clk_ddr_apb
+    sync_stages: "2"
+    rst_mode: SYNC
+    sw_rst: SW_REL
+    export_port: "Y"
+    description: DDR APB config reset

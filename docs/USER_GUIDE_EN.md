@@ -34,7 +34,7 @@ python3 tools/crg_gen.py <spec1.xlsx|yaml> [spec2.xlsx|yaml ...] [OPTIONS]
 
 | Option | Default | Meaning & Concrete Impact | Recommended Usage |
 | :--- | :--- | :--- | :--- |
-| Input files (positional) | Required | One or more `.xlsx` / `.yaml` / `.yml` spec files. A single file enters **Standalone Mode**; multiple files or specs expanding `[SUB_CRGS]` / `[INSTANCES]` automatically enter **Multi-CRG Stitch Mode** (generating `soc_overview/` or `<scope>_overview/`). | Pass 1 file for block-level work; pass the top-level file (with `[SUB_CRGS]`) or multiple files for full-chip/subsystem stitching. |
+| Input files (positional) | Required | One or more `.xlsx` / `.yaml` / `.yml` spec files. A single file enters **Standalone Mode**; multiple files or specs expanding `[SUB_CRGS]` automatically enter **Multi-CRG Stitch Mode** (generating `soc_overview/` or `<scope>_overview/`). | Pass 1 file for block-level work; pass the top-level file (with `[SUB_CRGS]`) or multiple files for full-chip/subsystem stitching. |
 | `-o`, `--out-dir` | `output` | Root output directory. Standalone mode writes `csr/ rtl/ sdc/ ...` directly under it; Multi-CRG mode creates `<out-dir>/<module_name>/` per unique RTL module plus `<out-dir>/<scope>_overview/`. | Isolate builds by release or milestone (e.g., `-o build/crg_v2_1`). |
 | `--no-recurse` | Off | Disables automatic recursive expansion of `[SUB_CRGS]` mounted child specs. Only processes files explicitly passed on the CLI. | Use when checking or regenerating only a parent CRG block without triggering full-chip stitching. |
 | `--crg-lib-rel` | Auto (relative to `rtl/`) | Absolute or relative path to `crg_lib` written into `crg_filelist.f`. For relative paths only, multi-CRG mode prepends `../` for sub-directories and `overview/rtl/`. | Adjust to match your repository depth so simulators/synthesizers can compile directly with `-f crg_filelist.f`. |
@@ -86,7 +86,7 @@ Each explicit export directory overrides only that format. A snapshot reflects t
   * `Source Pin`: Standalone portable timing uses the named input port. During integration a macro pin is relative to `CRG_BLK_HIER`, which defaults to the parent of `CRG_HIER`. Read newly created roots from `::CRG_INTERNAL_ROOT_CLKS(<prefix><port>)`. Stitched target overrides (blank = default port/CRG pin; `i_clk` = top port; `u_pll/OUT` = macro pin; `CRG_PIN` = force CRG boundary pin).
 * **`[RST_SOURCES]`**: Root reset inputs (`POR`, `WDT`, `SW_GLB`, `EXT`, `DBG`, `TOP_IN`). Non-`POR`/`TOP_IN` sources are automatically recorded by `crg_rst_cause` (cold-POR sticky latch); `WDT`/`DBG` sources also get software mask bits in `RST_MASK`.
 * **`[MODES]`**: Up to 8 Operating Modes / DVFS voltage corners (e.g., `LP`, `NOM`, `TURBO`). `Sub Modes` maps parent modes to child CRG modes (e.g., `cpu=NOM, npu=TURBO`).
-* **`[SUB_CRGS]` & `[INSTANCES]`**: Recursive hierarchical sub-CRG mounting (`[SUB_CRGS]`) and 1-RTL-to-N-instance reuse (`[INSTANCES]`) with per-instance `Port Map` aliasing (`local_port=src_crg:src_sig`).
+* Enter each child instance in the parent’s `[SUB_CRGS]` table. Repeat `Spec File` with a unique `Mount ID`, `Hier Path` and `APB Offset` per instance. Use `Port Map` for local aliases.
 
 ### 3.2 Sheet 2: `2_Clock_Tree` (1 Row = 1 Clock Channel)
 

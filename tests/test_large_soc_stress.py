@@ -107,6 +107,34 @@ def _build_flagship_stress_yamls(yaml_dir: Path) -> list[Path]:
         )
 
     top_doc = {
+        "sub_crgs": [
+            {
+                "spec_file": "cpu_cluster_crg.yaml",
+                "mount_id": f"cpu_cls{k}_crg",
+                "hier_path": f"u_cpu_cls{k}",
+                "apb_offset": f"0x400{k + 1}_0000",
+                "port_map": {"clk_cls_ref": f"top_crg:clk_cls{k}_ref"},
+            }
+            for k in range(4)
+        ] + [
+            {
+                "spec_file": "npu_core_crg.yaml",
+                "mount_id": f"npu{k}_crg",
+                "hier_path": f"u_npu{k}",
+                "apb_offset": f"0x400{5 + k}_0000",
+                "port_map": {"clk_npu_ref": f"top_crg:clk_npu{k}_ref"},
+            }
+            for k in range(2)
+        ] + [
+            {
+                "spec_file": "ddr_ch_crg.yaml",
+                "mount_id": f"ddr{k}_crg",
+                "hier_path": f"u_ddr{k}",
+                "apb_offset": f"0x400{7 + k}_0000",
+                "port_map": {"clk_ddr_ref": f"top_crg:clk_ddr{k}_ref"},
+            }
+            for k in range(2)
+        ],
         "schema_version": "2.0",
         "config": {
             "module_name": "top_crg",
@@ -155,23 +183,13 @@ def _build_flagship_stress_yamls(yaml_dir: Path) -> list[Path]:
             "module_name": "cpu_cluster_crg",
             "crg_role": "SUBSYS",
             "subsys_name": "CPU",
-            "hier_instance": "u_cpu_cls0/u_crg",
-            "apb_base_addr": "0x4001_0000",
+            "crg_hier": "u_crg",
+            "apb_base_addr": "0x0000_0000",
             "apb_clk_name": "clk_cpu_apb",
             "apb_rst_name": "rst_cpu_apb_n",
             "por_rst_name": "por_rst_n",
             "default_mux_policy": "LOCK_MAX",
         },
-        "instances": [
-            {
-                "instance_name": f"cpu_cls{k}_crg",
-                "subsys_name": f"CPU{k}",
-                "hier_instance": f"u_cpu_cls{k}/u_crg",
-                "apb_base_addr": f"0x400{k + 1}_0000",
-                "port_map": {"clk_cls_ref": f"top_crg:clk_cls{k}_ref"},
-            }
-            for k in range(4)
-        ],
         "clk_sources": [
             {"name": "osc_24m_buf", "src_type": "TOP_IN", "freq_mhz_max": 24.0, "async_group": "dom_osc24m", "from_crg": "top_crg"},
             {"name": "clk_cls_ref", "src_type": "TOP_IN", "freq_mhz_max": 1600.0, "async_group": "dom_pll_sys", "from_crg": "top_crg", "src_signal": "clk_cls0_ref"},
@@ -213,7 +231,6 @@ def _build_flagship_stress_yamls(yaml_dir: Path) -> list[Path]:
     }
     p_cpu = yaml_dir / "cpu_cluster_crg.yaml"
     p_cpu.write_text(dump_yaml(cpu_doc), encoding="utf-8")
-    paths.append(p_cpu)
 
     # ------------------------------------------------------------------
     # 3. npu_core_crg.yaml -> REUSED 2x (npu0_crg, npu1_crg)
@@ -224,24 +241,14 @@ def _build_flagship_stress_yamls(yaml_dir: Path) -> list[Path]:
             "module_name": "npu_core_crg",
             "crg_role": "SUBSYS",
             "subsys_name": "NPU",
-            "hier_instance": "u_npu0/u_crg",
-            "apb_base_addr": "0x4005_0000",
+            "crg_hier": "u_crg",
+            "apb_base_addr": "0x0000_0000",
             "apb_clk_name": "clk_npu_apb",
             "apb_rst_name": "rst_npu_apb_n",
             "por_rst_name": "por_rst_n",
             "enable_clk_obs": True,
             "default_mux_policy": "LOCK_MAX",
         },
-        "instances": [
-            {
-                "instance_name": f"npu{k}_crg",
-                "subsys_name": f"NPU{k}",
-                "hier_instance": f"u_npu{k}/u_crg",
-                "apb_base_addr": f"0x400{5 + k}_0000",
-                "port_map": {"clk_npu_ref": f"top_crg:clk_npu{k}_ref"},
-            }
-            for k in range(2)
-        ],
         "clk_sources": [
             {"name": "osc_24m_buf", "src_type": "TOP_IN", "freq_mhz_max": 24.0, "async_group": "dom_osc24m", "from_crg": "top_crg"},
             {"name": "clk_npu_ref", "src_type": "TOP_IN", "freq_mhz_max": 1200.0, "async_group": "dom_pll_noc", "from_crg": "top_crg", "src_signal": "clk_npu0_ref"},
@@ -277,7 +284,6 @@ def _build_flagship_stress_yamls(yaml_dir: Path) -> list[Path]:
     }
     p_npu = yaml_dir / "npu_core_crg.yaml"
     p_npu.write_text(dump_yaml(npu_doc), encoding="utf-8")
-    paths.append(p_npu)
 
     # ------------------------------------------------------------------
     # 4. ddr_ch_crg.yaml -> REUSED 2x (ddr0_crg, ddr1_crg)
@@ -288,23 +294,13 @@ def _build_flagship_stress_yamls(yaml_dir: Path) -> list[Path]:
             "module_name": "ddr_ch_crg",
             "crg_role": "SUBSYS",
             "subsys_name": "DDR",
-            "hier_instance": "u_ddr0/u_crg",
-            "apb_base_addr": "0x4007_0000",
+            "crg_hier": "u_crg",
+            "apb_base_addr": "0x0000_0000",
             "apb_clk_name": "clk_ddr_apb",
             "apb_rst_name": "rst_ddr_apb_n",
             "por_rst_name": "por_rst_n",
             "default_mux_policy": "LOCK_MAX",
         },
-        "instances": [
-            {
-                "instance_name": f"ddr{k}_crg",
-                "subsys_name": f"DDR{k}",
-                "hier_instance": f"u_ddr{k}/u_crg",
-                "apb_base_addr": f"0x400{7 + k}_0000",
-                "port_map": {"clk_ddr_ref": f"top_crg:clk_ddr{k}_ref"},
-            }
-            for k in range(2)
-        ],
         "clk_sources": [
             {"name": "osc_24m_buf", "src_type": "TOP_IN", "freq_mhz_max": 24.0, "async_group": "dom_osc24m", "from_crg": "top_crg"},
             {"name": "clk_ddr_ref", "src_type": "TOP_IN", "freq_mhz_max": 800.0, "async_group": "dom_pll_ddr_ref", "from_crg": "top_crg", "src_signal": "clk_ddr0_ref"},
@@ -330,7 +326,6 @@ def _build_flagship_stress_yamls(yaml_dir: Path) -> list[Path]:
     }
     p_ddr = yaml_dir / "ddr_ch_crg.yaml"
     p_ddr.write_text(dump_yaml(ddr_doc), encoding="utf-8")
-    paths.append(p_ddr)
 
     # ------------------------------------------------------------------
     # 5. media_isp_crg.yaml (Level-2 subsystem feeding Level-3 isp_leaf_crg!)
@@ -573,7 +568,7 @@ class TestLargeSocStressAndYamlWorkflow(unittest.TestCase):
 
             exports = out_dir / "soc_overview/specs"
             for ext in ("yaml", "xlsx"):
-                self.assertEqual(len(list(exports.glob(f"*.{ext}"))), len(yaml_files))
+                self.assertEqual(len(list(exports.glob(f"*.{ext}"))), 7)
             self.assertFalse((out_dir / "specs").exists())
             portable = tmp_dir / "portable"
             self.assertEqual(generate([*map(str, yaml_files), "-o", str(portable)]), 0)
@@ -703,8 +698,8 @@ class TestLargeSocStressAndYamlWorkflow(unittest.TestCase):
             for k in range(2):
                 self.assertIn(f"create_clock -name npu{k}_crg_pll_npu -period 0.6250 -waveform {{0.0000 0.3125}}", full_nom)
             full_eco = (ov_dir / "sdc" / "soc_full_mode_eco.sdc").read_text(encoding="utf-8")
-            self.assertIn("CRG Instance: npu0_crg (RTL: npu_core_crg, SUBSYS/NPU0 | Mode: ECO (720 mV))", full_eco)
-            self.assertIn("CRG Instance: cpu_cls0_crg (RTL: cpu_cluster_crg, SUBSYS/CPU0 | Mode: nominal (default))", full_eco)
+            self.assertIn("CRG Instance: npu0_crg (RTL: npu_core_crg, SUBSYS/NPU | Mode: ECO (720 mV))", full_eco)
+            self.assertIn("CRG Instance: cpu_cls0_crg (RTL: cpu_cluster_crg, SUBSYS/CPU | Mode: nominal (default))", full_eco)
 
             # Strict standard SDC/Tcl lexical audit across EVERY generated SDC/Tcl file
             for p in list(out_dir.rglob("*.sdc")) + list(out_dir.rglob("*.tcl")):
