@@ -22,7 +22,8 @@ module crg_cbc #(
     parameter bit SYNC_RST_IP = 1'b0,
     parameter int NUM_CLKS        = 1,
     parameter int SYNC_STAGES     = 2,
-    parameter int RST_SYNC_STAGES = 2
+    parameter int RST_SYNC_STAGES = 2,
+    parameter bit HAS_HW_REQ = 1'b1
 ) (
     input  logic                clk_parent,      // Ungated upstream clock driving CBC FSM
     input  logic                por_rst_n,       // Cold async POR reset for CBC FSM
@@ -74,7 +75,7 @@ module crg_cbc #(
         .clk            (clk_parent),
         .rst_in_n       (por_rst_n),
         .dft_rst_n      (dft_rst_n),
-        .dft_rst_bypass (dft_rst_bypass | dft_scan_mode),
+        .dft_rst_bypass (dft_rst_bypass),
         .rst_out_n      (por_rst_eff_n)
     );
 
@@ -119,21 +120,40 @@ module crg_cbc #(
         .q_sync  (sw_clk_en_sync)
     );
 
-    crg_cdc_sync #(
-        .WIDTH       (NUM_CLKS),
-        .SYNC_STAGES (SYNC_STAGES),
-        .RESET_VAL   ({NUM_CLKS{1'b0}})
-    ) u_sync_hw_req (
-        .clk     (clk_parent),
-        .rst_n   (por_rst_eff_n),
-        .d_async (hw_clk_req),
-        .q_sync  (hw_clk_req_sync)
-    );
+    if (HAS_HW_REQ) begin : gen_hw_req
+        crg_cdc_sync #(
+            .WIDTH       (NUM_CLKS),
+            .SYNC_STAGES (SYNC_STAGES),
+            .RESET_VAL   ({NUM_CLKS{1'b0}})
+        ) u_sync_hw_req (
+            .clk     (clk_parent),
+            .rst_n   (por_rst_eff_n),
+            .d_async (hw_clk_req),
+            .q_sync  (hw_clk_req_sync)
+        );
+    end else begin : gen_no_hw_req
+        /* verilator lint_off UNUSEDSIGNAL */
+        logic unused_req;
+        /* verilator lint_on UNUSEDSIGNAL */
+        assign unused_req = |hw_clk_req;
+        assign hw_clk_req_sync = '0;
+    end
 
     assign eff_rst_req_n   = sw_rst_req_sync_n & parent_rst_sync_n;
     assign req_clk_en_sync = sw_clk_en_sync | hw_clk_req_sync;
 
     // 2. CBC sequencing FSM
+    /* verilator lint_off UNUSEDSIGNAL */
+    logic unused_scan_mode;
+    /* verilator lint_on UNUSEDSIGNAL */
+    assign unused_scan_mode = dft_scan_mode;
+    localparam int BOOT_W = (SYNC_STAGES < 2) ? 2 : SYNC_STAGES;
+    logic [BOOT_W-1:0] boot_q;
+    always_ff @(posedge clk_parent or negedge por_rst_eff_n) begin
+        if (!por_rst_eff_n) boot_q <= '0;
+        else boot_q <= (boot_q << 1) | BOOT_W'(1);
+    end
+
     always_ff @(posedge clk_parent or negedge por_rst_eff_n) begin
         if (!por_rst_eff_n) begin
             state_q        <= ST_RST_HOLD;
@@ -169,7 +189,7 @@ module crg_cbc #(
                     clk_gate_ok_q  <= 1'b0;
                     force_clk_on_q <= 1'b0;
                     rst_fsm_n_q    <= 1'b1;
-                    if (int'(cnt_q) >= (EFF_PRE_CYC - 1)) begin
+                    if (cnt_q >= CNT_W'(EFF_PRE_CYC - 1)) begin
                         cnt_q       <= '0;
                         rst_fsm_n_q <= 1'b0;
                         state_q     <= ST_RST_HOLD;
@@ -182,7 +202,8 @@ module crg_cbc #(
                     clk_gate_ok_q  <= 1'b0;
                     force_clk_on_q <= SYNC_RST_IP;
                     rst_fsm_n_q    <= 1'b0;
-                    if ((HOLD_CYC > 0) && (int'(cnt_q) < (HOLD_CYC - 1))) begin
+                    if (!(&boot_q)) cnt_q <= '0;
+                    else if ((HOLD_CYC > 0) && (cnt_q < CNT_W'(HOLD_CYC - 1))) begin
                         cnt_q <= cnt_q + CNT_W'(1);
                     end else if (eff_rst_req_n) begin
                         cnt_q <= '0;
@@ -237,7 +258,7 @@ module crg_cbc #(
                         cnt_q          <= '0;
                         force_clk_on_q <= SYNC_RST_IP;
                         state_q        <= ST_RST_HOLD;
-                    end else if (int'(cnt_q) >= (EFF_PRE_CYC - 1)) begin
+                    end else if (cnt_q >= CNT_W'(EFF_PRE_CYC - 1)) begin
                         cnt_q       <= '0;
                         rst_fsm_n_q <= 1'b1;
                         state_q     <= (POST_CYC > 0) ? ST_RST_REL : ST_RUN;
@@ -259,7 +280,7 @@ module crg_cbc #(
                         rst_fsm_n_q    <= 1'b0;
                         force_clk_on_q <= SYNC_RST_IP;
                         state_q        <= ST_RST_HOLD;
-                    end else if (int'(cnt_q) >= (POST_CYC - 1)) begin
+                    end else if (cnt_q >= CNT_W'(POST_CYC - 1)) begin
                         cnt_q         <= '0;
                         clk_gate_ok_q <= 1'b1;
                         sw_req_ack    <= sw_rst_req_sync_n;
@@ -282,7 +303,7 @@ module crg_cbc #(
     end
 
     // Synchronous enable output to paired crg_icg(s)
-    assign clk_en_out = (dft_scan_mode | dft_cg_en)
+    assign clk_en_out = dft_cg_en
                         ? {NUM_CLKS{1'b1}}
                         : ({NUM_CLKS{force_clk_on_q}} | ({NUM_CLKS{clk_gate_ok_q}} & req_clk_en_sync));
 
@@ -303,6 +324,11 @@ module crg_cbc #(
         .rst_out_n      (rst_out_n)
     );
 
-    assign cbc_busy = (state_q != ST_RUN) && (state_q != ST_RST_PARK);
+    // Register the status before crossing into APB. The acknowledgement
+    // remains the source of truth for completion of a transaction.
+    always_ff @(posedge clk_parent or negedge por_rst_eff_n) begin
+        if (!por_rst_eff_n) cbc_busy <= 1'b1;
+        else cbc_busy <= (state_q != ST_RUN) && (state_q != ST_RST_PARK);
+    end
 
 endmodule

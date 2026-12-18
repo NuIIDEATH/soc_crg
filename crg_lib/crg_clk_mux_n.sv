@@ -1,3 +1,4 @@
+// Before releasing clk_dead_clr[i], ensure clk_in[i] has returned low at least once.
 //==============================================================================
 // Module      : crg_clk_mux_n
 // Description : Unified Parameterized N-to-1 SystemVerilog Clock Multiplexer
@@ -22,8 +23,9 @@ module crg_clk_mux_n #(
     parameter int DFT_ATSPEED_SEL = 1,
     /* verilator lint_off UNUSEDPARAM */
     parameter int SYNC_STAGES     = 2,
-    parameter int RST_SYNC_STAGES = 2
+    parameter int RST_SYNC_STAGES = 2,
     /* verilator lint_on UNUSEDPARAM */
+    parameter bit DEAD_ACTIVE_LOW = 1'b0
 ) (
     input  logic [NUM_CLK-1:0] clk_in,
     input  logic               rst_n,
@@ -54,7 +56,7 @@ module crg_clk_mux_n #(
 
             logic [NUM_CLK-1:0] en_neg;
             logic [NUM_CLK-1:0] clk_gated;
-            logic [NUM_CLK-1:0] dead_clr_force_q;
+            logic [NUM_CLK-1:0] dead_clr_force_n_q;
 
             for (genvar i = 0; i < NUM_CLK; i++) begin : gen_ch
                 localparam logic [OTHER_W-1:0] OTHER_RST_VAL = (i == 0) ? '0 : OTHER_W'(1);
@@ -70,7 +72,7 @@ module crg_clk_mux_n #(
                     .clk            (clk_in[i]),
                     .rst_in_n       (rst_n),
                     .dft_rst_n      (dft_rst_n),
-                    .dft_rst_bypass (dft_rst_bypass | scan_mode),
+                    .dft_rst_bypass (dft_rst_bypass),
                     .rst_out_n      (rst_ch_n)
                 );
 
@@ -81,7 +83,7 @@ module crg_clk_mux_n #(
                     // so ch0 automatically takes over if the selected channel dies/unlocks.
                     // (Top CSR 1-hot encoder guarantees sel_1hot is always valid 1-hot.)
                     logic [NUM_CLK-1:0] sel_1hot_sync_ch0;
-                    logic [NUM_CLK-1:0] dead_clr_sync_ch0;
+                    logic [NUM_CLK-1:0] dead_clr_sync_ch0, raw_dead_clr_sync_ch0;
                     logic               fallback_to_ch0;
 
                     crg_cdc_sync #(
@@ -98,13 +100,14 @@ module crg_clk_mux_n #(
                     crg_cdc_sync #(
                         .WIDTH       (NUM_CLK),
                         .SYNC_STAGES (SYNC_STAGES),
-                        .RESET_VAL   ('0)
+                        .RESET_VAL   ({NUM_CLK{DEAD_ACTIVE_LOW}})
                     ) u_sync_dead_ch0 (
                         .clk     (clk_in[0]),
                         .rst_n   (rst_ch_n),
                         .d_async (clk_dead_clr),
-                        .q_sync  (dead_clr_sync_ch0)
+                        .q_sync  (raw_dead_clr_sync_ch0)
                     );
+                    assign dead_clr_sync_ch0 = DEAD_ACTIVE_LOW ? ~raw_dead_clr_sync_ch0 : raw_dead_clr_sync_ch0;
 
                     // Guarded dead-clock force-clear in always-alive clk_in[0] domain:
                     // waits 2 extra clk_in[0] cycles after dead_clr_sync_ch0 asserts so any
@@ -115,26 +118,26 @@ module crg_clk_mux_n #(
                     always_ff @(posedge clk_in[0] or negedge rst_ch_n) begin
                         if (!rst_ch_n) begin
                             dead_clr_d1_q    <= '0;
-                            dead_clr_force_q <= '0;
+                            dead_clr_force_n_q <= '1;
                         end else begin
                             dead_clr_d1_q    <= dead_clr_sync_ch0 & (~NUM_CLK'(1));
-                            dead_clr_force_q <= dead_clr_sync_ch0 & dead_clr_d1_q & (~NUM_CLK'(1));
+                            dead_clr_force_n_q <= ~(dead_clr_sync_ch0 & dead_clr_d1_q & (~NUM_CLK'(1)));
                         end
                     end
                     /* verilator lint_off UNUSEDSIGNAL */
                     logic unused_dead_ch0;
-                    assign unused_dead_ch0 = dead_clr_force_q[0];
+                    assign unused_dead_ch0 = dead_clr_force_n_q[0];
                     /* verilator lint_on UNUSEDSIGNAL */
 
                     assign fallback_to_ch0 = (|(sel_1hot_sync_ch0 & dead_clr_sync_ch0));
                     assign sel_match_sync  = sel_1hot_sync_ch0[0] | fallback_to_ch0;
                 end else begin : gen_chi_ctrl
-                    logic dead_clr_sync_i;
+                    logic dead_clr_sync_i, raw_dead_clr_sync_i;
                     logic rst_chi_comb_n;
 
                     crg_rst_and2 u_dead_clr_rst_and (
                         .in0       (rst_ch_n),
-                        .in1       (~dead_clr_force_q[i]),
+                        .in1       (dead_clr_force_n_q[i]),
                         .rst_out_n (rst_chi_comb_n)
                     );
 
@@ -143,7 +146,7 @@ module crg_clk_mux_n #(
                         .clk            (clk_in[i]),
                         .rst_in_n       (rst_chi_comb_n),
                         .dft_rst_n      (dft_rst_n),
-                        .dft_rst_bypass (dft_rst_bypass | scan_mode),
+                        .dft_rst_bypass (dft_rst_bypass),
                         .rst_out_n      (en_rst_n)
                     );
 
@@ -162,13 +165,14 @@ module crg_clk_mux_n #(
                     crg_cdc_sync #(
                         .WIDTH       (1),
                         .SYNC_STAGES (SYNC_STAGES),
-                        .RESET_VAL   (1'b0)
+                        .RESET_VAL   (DEAD_ACTIVE_LOW)
                     ) u_sync_dead_i (
                         .clk     (clk_in[i]),
                         .rst_n   (rst_ch_n),
                         .d_async (clk_dead_clr[i]),
-                        .q_sync  (dead_clr_sync_i)
+                        .q_sync  (raw_dead_clr_sync_i)
                     );
+                    assign dead_clr_sync_i = DEAD_ACTIVE_LOW ? ~raw_dead_clr_sync_i : raw_dead_clr_sync_i;
 
                     assign sel_match_sync = sel_bit_sync_i & (~dead_clr_sync_i);
                 end
@@ -223,7 +227,7 @@ module crg_clk_mux_n #(
                     // Masks a dead channel even if clk_in[i] stopped HIGH (1'b1) with ICG latch closed
                     crg_clk_and2 u_ch_dead_mask (
                         .clk0    (clk_gated_raw),
-                        .clk1    (~dead_clr_force_q[i]),
+                        .clk1    (dead_clr_force_n_q[i]),
                         .clk_out (clk_gated[i])
                     );
                 end

@@ -1,3 +1,4 @@
+// SYNC_50DUTY with NUM_CH >= 4 above 2 GHz needs explicit half-cycle timing review.
 //==============================================================================
 // Module      : crg_sync_div_grp
 // Description : Phase-Aligned Synchronous Divider Group (Tapeout-Grade).
@@ -29,7 +30,9 @@ module crg_sync_div_grp #(
     parameter logic [NUM_CH*DIV_W-1:0] DEFAULT_DIVS = '0,
     parameter logic [NUM_CH-1:0]       DEFAULT_ENS     = {NUM_CH{1'b1}},
     parameter int                    SYNC_STAGES     = 2,
-    parameter int                    RST_SYNC_STAGES = 2
+    parameter int                    RST_SYNC_STAGES = 2,
+    parameter bit HAS_HW_REQ = 1'b1,
+    parameter bit IS_DYNAMIC = 1'b1
 ) (
     input  logic                    clk_in,
     input  logic                    rst_n,
@@ -65,7 +68,7 @@ module crg_sync_div_grp #(
         .clk            (clk_in),
         .rst_in_n       (rst_n),
         .dft_rst_n      (dft_rst_n),
-        .dft_rst_bypass (dft_rst_bypass | scan_mode),
+        .dft_rst_bypass (dft_rst_bypass),
         .rst_out_n      (rst_sync_n)
     );
 
@@ -77,16 +80,24 @@ module crg_sync_div_grp #(
     logic [NUM_CH-1:0] hw_req_sync;
     logic [NUM_CH-1:0] ch_en_eff;
 
-    crg_cdc_sync #(
-        .WIDTH       (1),
-        .SYNC_STAGES (SYNC_STAGES),
-        .RESET_VAL   (1'b0)
-    ) u_sync_upd_tgl (
-        .clk     (clk_in),
-        .rst_n   (rst_sync_n),
-        .d_async (sync_upd_tgl),
-        .q_sync  (upd_tgl_sync)
-    );
+    if (IS_DYNAMIC) begin : gen_dynamic
+        crg_cdc_sync #(
+            .WIDTH       (1),
+            .SYNC_STAGES (SYNC_STAGES),
+            .RESET_VAL   (1'b0)
+        ) u_sync_upd_tgl (
+            .clk     (clk_in),
+            .rst_n   (rst_sync_n),
+            .d_async (sync_upd_tgl),
+            .q_sync  (upd_tgl_sync)
+        );
+    end else begin : gen_static
+        /* verilator lint_off UNUSEDSIGNAL */
+        logic unused_toggle;
+        /* verilator lint_on UNUSEDSIGNAL */
+        assign unused_toggle = sync_upd_tgl;
+        assign upd_tgl_sync = 1'b0;
+    end
 
     crg_cdc_sync #(
         .WIDTH       (NUM_CH),
@@ -99,20 +110,33 @@ module crg_sync_div_grp #(
         .q_sync  (sw_en_sync)
     );
 
-    crg_cdc_sync #(
-        .WIDTH       (NUM_CH),
-        .SYNC_STAGES (SYNC_STAGES),
-        .RESET_VAL   ({NUM_CH{1'b0}})
-    ) u_sync_hw_req (
-        .clk     (clk_in),
-        .rst_n   (rst_sync_n),
-        .d_async (hw_clk_req),
-        .q_sync  (hw_req_sync)
-    );
+    if (HAS_HW_REQ) begin : gen_hw_req
+        crg_cdc_sync #(
+            .WIDTH       (NUM_CH),
+            .SYNC_STAGES (SYNC_STAGES),
+            .RESET_VAL   ({NUM_CH{1'b0}})
+        ) u_sync_hw_req (
+            .clk     (clk_in),
+            .rst_n   (rst_sync_n),
+            .d_async (hw_clk_req),
+            .q_sync  (hw_req_sync)
+        );
+    end else begin : gen_no_hw_req
+        /* verilator lint_off UNUSEDSIGNAL */
+        logic unused_req;
+        /* verilator lint_on UNUSEDSIGNAL */
+        assign unused_req = |hw_clk_req;
+        assign hw_req_sync = '0;
+    end
 
     assign upd_pending = (upd_tgl_sync != upd_ack_q);
     assign upd_ack_tgl = upd_ack_q;
-    assign grp_busy    = upd_pending;
+    // Register the status before crossing into APB. The acknowledgement
+    // remains the source of truth for completion of a transaction.
+    always_ff @(posedge clk_in or negedge rst_sync_n) begin
+        if (!rst_sync_n) grp_busy <= 1'b0;
+        else grp_busy <= upd_pending;
+    end
     assign ch_en_eff   = sw_en_sync | hw_req_sync;
 
     // 2. Per-channel synthesis-clean phase-locked counters with [MIN, MAX] clamp

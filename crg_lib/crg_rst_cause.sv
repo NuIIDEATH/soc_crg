@@ -79,6 +79,14 @@ module crg_rst_cause #(
         .q_sync  (cause_sync_n)
     );
 
+    localparam int BLANK = ((RST_SYNC_STAGES < 2) ? 2 : RST_SYNC_STAGES)
+                         + ((SYNC_STAGES < 2) ? 2 : SYNC_STAGES);
+    logic [BLANK-1:0] ready_q;
+    always_ff @(posedge clk_apb or negedge eff_por_rst_n) begin
+        if (!eff_por_rst_n) ready_q <= '0;
+        else ready_q <= (ready_q << 1) | BLANK'(1);
+    end
+
     // 4. Cold-POR sticky flags with synchronous W1C clear (set-over-clear priority)
     always_ff @(posedge clk_apb or negedge eff_por_rst_n) begin
         if (!eff_por_rst_n) begin
@@ -89,7 +97,7 @@ module crg_rst_cause #(
                 por_flag_q <= 1'b0;
             end
             for (int i = 0; i < NUM_CAUSES; i++) begin
-                if (!cause_sync_n[i]) begin
+                if (ready_q[BLANK-1] && !cause_sync_n[i]) begin
                     cause_flags_q[i] <= 1'b1;
                 end else if (sw_clr_causes[i]) begin
                     cause_flags_q[i] <= 1'b0;

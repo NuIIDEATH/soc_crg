@@ -48,7 +48,7 @@ module crg_pll_gate #(
     // gating active so an unlocked VCO NEVER leaks onto the clock tree!
     assign bypass_to_scan     = dft_pll_bypass | (scan_mode & (~atspeed_mode));
     assign atspeed_pll_active = scan_mode & atspeed_mode & (~dft_pll_bypass);
-    assign dft_lock_rst_byp   = (dft_rst_bypass | scan_mode) & (~atspeed_pll_active);
+    assign dft_lock_rst_byp   = (dft_rst_bypass) & (~atspeed_pll_active);
 
     // 1. Async-clear on POR or PLL unlock; sync-release after RST_SYNC_STAGES clean PLL edges.
     //    Bypassed only in Stuck-At / PLL-bypass scan (NEVER in active At-Speed).

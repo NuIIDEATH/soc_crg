@@ -1,3 +1,3 @@
 """SoC CRG (Clock & Reset Generator) automation toolchain."""
 
-__version__ = "2.2.1"
+__version__ = "2.2.2"

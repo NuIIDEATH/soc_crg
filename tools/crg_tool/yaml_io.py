@@ -6,6 +6,7 @@ post-analysis Intermediate Representation (IR) files on air-gapped EDA servers.
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from typing import Any
@@ -153,12 +154,12 @@ def dump_yaml(data: Any, header_comment: str = "") -> str:
 
 def _is_quote_start(s: str, i: int) -> bool:
     """YAML quoted scalars only open at start of token (never mid-word like Don't or 1'b0)."""
-    return i == 0 or s[i - 1] in " \t:,[{-"
+    return i == 0 or s[i - 1] in " \t:,[{"
 
 
-def _strip_comment(line: str) -> str:
-    in_sq = False
-    in_dq = False
+def _strip_comment(line: str, quote: str = "") -> str:
+    in_sq = quote == "'"
+    in_dq = quote == '"'
     i = 0
     n = len(line)
     while i < n:
@@ -271,6 +272,8 @@ def _split_flow_items(inner: str, lineno: int) -> list[str]:
         else:
             cur.append(ch)
         i += 1
+    if depth:
+        raise ValueError(f"YAML parse error at line {lineno}: unclosed flow collection")
     tail = "".join(cur).strip()
     if tail:
         items.append(tail)
@@ -312,19 +315,20 @@ def _parse_scalar_or_flow(raw: str, lineno: int) -> Any:
     if not s:
         return None
     if _is_fully_double_quoted(s):
-        out: list[str] = []
-        i = 1
-        end = len(s) - 1
-        while i < end:
-            if s[i] == "\\" and i + 1 < end:
-                nxt = s[i + 1]
-                esc_map = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\"}
-                out.append(esc_map.get(nxt, nxt))
-                i += 2
-            else:
-                out.append(s[i])
-                i += 1
-        return "".join(out)
+        try:
+            # Convert YAML-only escapes to JSON equivalents, leaving escaped backslashes intact.
+            def yaml_escape(match):
+                code = match[1]
+                if code.startswith("x"):
+                    return "\\u00" + code[1:]
+                if code.startswith("U"):
+                    return json.dumps(chr(int(code[1:], 16)))[1:-1]
+                extra = {"0": "\0", "a": "\a", "v": "\v", "e": "\x1b", "'": "'", " ": " ",
+                         "N": "\x85", "_": "\xa0", "L": "\u2028", "P": "\u2029"}
+                return json.dumps(extra[code])[1:-1] if code in extra else match[0]
+            return json.loads(re.sub(r"\\(x[0-9a-fA-F]{2}|U[0-9a-fA-F]{8}|.)", yaml_escape, s))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"YAML parse error at line {lineno}: {exc.msg}") from exc
     if _is_fully_single_quoted(s):
         return s[1:-1].replace("''", "'")
     if s[0] == "[" and s[-1] == "]":
@@ -347,6 +351,8 @@ def _parse_scalar_or_flow(raw: str, lineno: int) -> Any:
         return res
 
     low = s.lower()
+    if low in {".nan", ".inf", "+.inf", "-.inf"}:
+        return float(low.replace(".", ""))
     if low in {"null", "~"}:
         return None
     if low == "true":
@@ -363,16 +369,83 @@ def _parse_scalar_or_flow(raw: str, lineno: int) -> Any:
 def _preprocess_lines(text: str) -> list[tuple[int, int, str]]:
     """Return list of (lineno, indent, stripped_content) skipping blank/comment lines."""
     out: list[tuple[int, int, str]] = []
-    for lineno, raw in enumerate(text.splitlines(), start=1):
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        raw = lines[i]
+        i += 1
+        lineno = i
         if "\t" in raw[: len(raw) - len(raw.lstrip(" \t"))]:
             raise ValueError(f"YAML parse error at line {lineno}: tabs are not allowed for indentation")
-        cleaned = _strip_comment(raw)
-        if not cleaned.strip():
-            continue
+        cleaned = _strip_comment(raw).rstrip()
         stripped = cleaned.lstrip(" ")
-        if stripped in {"---", "..."}:
+        if not stripped or stripped in {"---", "..."}:
             continue
         indent = len(cleaned) - len(stripped)
+        while nested := re.match(r"- +(?=-(?: |$))", stripped):
+            out.append((lineno, indent, "-"))
+            indent += nested.end()
+            stripped = stripped[nested.end():]
+        value = stripped[1:].lstrip() if stripped.startswith("- ") else stripped
+        key_indent = indent + len(stripped) - len(value)
+        colon = _find_mapping_colon(value)
+        if colon >= 0:
+            value = value[colon + 1:].strip()
+        if re.fullmatch(r"[|>](?:[-+]?[1-9]?|[1-9][-+])", value):
+            block = []
+            digit = re.search(r"[1-9]", value)
+            parent_indent = key_indent if colon >= 0 else indent
+            base = parent_indent + int(digit[0]) if digit else None
+            while i < len(lines):
+                row = lines[i]
+                spaces = len(row) - len(row.lstrip(" "))
+                if row.strip():
+                    if spaces <= parent_indent or (base is not None and spaces < base):
+                        break
+                    if base is None:
+                        base = spaces
+                block.append(row[base:] if row.strip() else "")
+                i += 1
+            body = "".join(line + "\n" for line in block)
+            if value.startswith(">"):
+                body = re.sub(r"(?<=\S)\n(?=\S)", " ", body)
+                body = re.sub(r"(?<=\S)\n(?=\n+\S)", "", body)
+            if "+" not in value:
+                body = body.rstrip("\n") + ("\n" if body.strip() and "-" not in value else "")
+            stripped = stripped[:-len(value)] + json.dumps(body, ensure_ascii=False)
+        elif value.startswith(("[", "{", '"')):
+            stack = []
+            quote = ""
+            while True:
+                escaped = False
+                for j, ch in enumerate(value):
+                    if escaped:
+                        escaped = False
+                    elif quote:
+                        if ch == "\\" and quote == '"':
+                            escaped = True
+                        elif ch == quote:
+                            if ch == "'" and value[j + 1:j + 2] == "'":
+                                escaped = True
+                            else:
+                                quote = ""
+                    elif ch in "'\"" and _is_quote_start(value, j):
+                        quote = ch
+                    elif ch in "[{":
+                        stack.append("]" if ch == "[" else "}")
+                    elif ch in "]}":
+                        if not stack or stack.pop() != ch:
+                            raise ValueError(f"YAML parse error at line {lineno}: mismatched flow brackets")
+                if not stack and not quote:
+                    break
+                if i == len(lines):
+                    raise ValueError(f"YAML parse error at line {lineno}: unclosed flow collection")
+                value = _strip_comment(lines[i], quote).strip()
+                if escaped and quote == '"':
+                    stripped = stripped[:-1] + value
+                else:
+                    stripped += " " + value
+                i += 1
         out.append((lineno, indent, stripped))
     return out
 

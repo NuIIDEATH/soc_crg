@@ -6,11 +6,8 @@
 //     - Fixed `cap_mask_q` shift register: shifts BOTH `0` and `1` from `occ_si`
 //       (defaults to `1'b1` when unconnected so standalone benches still fire
 //       all `CAPTURE_PULSES` without extra stimulus).
-//     - Glitch-free Slow->Fast handover guard (ATE stopped-LOW & free-running
-//       scan_clk safe): synchronizes BOTH `scan_en` and `scan_clk` into
-//       `fast_clk` and arms capture once `!se_sync && !se_sync_d1_q && !sclk_sync`
-//       -> ZERO deadlock when ATE parks `scan_clk=0` during capture AND ZERO
-//       collision when `scan_en` drops while `scan_clk==1`!
+//     - Shift enable is sampled during the low scan phase, including parked LOW.
+//       Synchronize that level into fast_clk before enabling capture.
 //     - Clean `occ_bypass` semantics:
 //         * `scan_mode=0`                             -> free-running `fast_clk`
 //         * `scan_mode=1, atspeed_mode=0`             -> `scan_clk` (Stuck-At)
@@ -19,9 +16,8 @@
 //         * `scan_mode=1, atspeed_mode=1, occ_bypass=0` -> OCC Shift/Capture burst
 //     - Synchronized reset release in BOTH `fast_clk` and `scan_clk` domains.
 //     - Under `CRG_TECH_DFT_OCC`, instantiates Tessent / DFTMAX `dft_occ_macro`.
-//     - Behavioral model note: ATE vectors must hold `scan_en=0` across the entire
-//       capture window (`CAPTURE_PULSES` fast cycles); early `scan_en` re-assertion
-//       immediately aborts capture and re-arms shift.
+//     - Keep the mask stable and scan_en low through synchronization, capture
+//       and the last falling edge. Resume shift only after completion settles.
 //==============================================================================
 `include "crg_lib_defines.svh"
 
@@ -81,7 +77,7 @@ module crg_occ #(
         .clk            (fast_clk),
         .rst_in_n       (rst_n),
         .dft_rst_n      (dft_rst_n),
-        .dft_rst_bypass (dft_rst_bypass | scan_mode),
+        .dft_rst_bypass (dft_rst_bypass),
         .rst_out_n      (rst_fast_sync_n)
     );
 
@@ -89,7 +85,7 @@ module crg_occ #(
         .clk            (scan_clk),
         .rst_in_n       (rst_n),
         .dft_rst_n      (dft_rst_n),
-        .dft_rst_bypass (dft_rst_bypass | scan_mode),
+        .dft_rst_bypass (dft_rst_bypass),
         .rst_out_n      (rst_scan_sync_n)
     );
 
@@ -128,39 +124,36 @@ module crg_occ #(
     logic             scan_icg_en;
     logic             se_sync;
     logic             se_sync_d1_q;
-    logic             sclk_sync;
-    logic             fast_cap_en_sync_scan;
+    logic             shift_active;
+    logic             capture_done_q;
+    localparam int IDX_W = (MASK_W > 1) ? $clog2(MASK_W) : 1;
     logic             capture_armed_q;
     logic [CNT_W-1:0] cap_cnt_q;
     logic             fast_cap_en_q;
     logic             fast_clk_en;
 
-    crg_cdc_sync #(.WIDTH(1), .SYNC_STAGES(SYNC_STAGES), .RESET_VAL(1'b0)) u_sync_fast_en_scan (
-        .clk     (scan_clk),
-        .rst_n   (rst_scan_sync_n),
-        .d_async (fast_cap_en_q),
-        .q_sync  (fast_cap_en_sync_scan)
-    );
-
-    assign scan_icg_en = use_atspeed & scan_en & (~fast_cap_en_sync_scan);
+    // A low-transparent latch accepts scan_en even after scan_clk parks low.
+    // Hold scan_en low until capture_done_q settles and the last pulse ends.
+`ifndef SYNTHESIS
+    initial shift_active = 1'b0;
+`endif
+    // Intentional transparent latch with a separate simulation initializer.
+    /* verilator lint_off LATCH */
+    always @(scan_clk or scan_en) if (!scan_clk) shift_active = scan_en;
+    /* verilator lint_on LATCH */
+    assign scan_icg_en = use_atspeed & shift_active & capture_done_q;
 
     crg_cdc_sync #(.WIDTH(1), .SYNC_STAGES(SYNC_STAGES), .RESET_VAL(1'b1)) u_sync_se (
         .clk     (fast_clk),
         .rst_n   (rst_fast_sync_n),
-        .d_async (scan_en),
+        .d_async (shift_active),
         .q_sync  (se_sync)
-    );
-
-    crg_cdc_sync #(.WIDTH(1), .SYNC_STAGES(SYNC_STAGES), .RESET_VAL(1'b0)) u_sync_sclk (
-        .clk     (fast_clk),
-        .rst_n   (rst_fast_sync_n),
-        .d_async (scan_clk),
-        .q_sync  (sclk_sync)
     );
 
     always_ff @(posedge fast_clk or negedge rst_fast_sync_n) begin
         if (!rst_fast_sync_n) begin
             se_sync_d1_q    <= 1'b1;
+            capture_done_q  <= 1'b1;
             capture_armed_q <= 1'b0;
             cap_cnt_q       <= '0;
             fast_cap_en_q   <= 1'b0;
@@ -168,19 +161,20 @@ module crg_occ #(
             se_sync_d1_q <= se_sync;
             if (!use_atspeed || se_sync) begin
                 capture_armed_q <= 1'b0;
+                capture_done_q <= !fast_cap_en_q;
                 cap_cnt_q       <= '0;
                 fast_cap_en_q   <= 1'b0;
             end else if (!capture_armed_q) begin
                 fast_cap_en_q <= 1'b0;
-                // Wait until scan_en has been 0 for >=1 cycle AND scan_clk is observed LOW
-                // (guarantees u_occ_scan_icg negative latch closed at 0 -> scan_gated==0)
-                if (!se_sync_d1_q && !sclk_sync) begin
+                if (!se_sync_d1_q) begin
                     capture_armed_q <= 1'b1;
+                    capture_done_q <= 1'b0;
                 end
-            end else if (int'(cap_cnt_q) < CAPTURE_PULSES) begin
+            end else if (cap_cnt_q < CNT_W'(CAPTURE_PULSES)) begin
                 cap_cnt_q     <= cap_cnt_q + CNT_W'(1);
-                fast_cap_en_q <= cap_mask_q[int'(cap_cnt_q)];
+                fast_cap_en_q <= cap_mask_q[IDX_W'(cap_cnt_q)];
             end else begin
+                capture_done_q <= !fast_cap_en_q;
                 fast_cap_en_q <= 1'b0;
             end
         end

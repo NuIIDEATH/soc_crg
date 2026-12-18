@@ -1,0 +1,3 @@
+`verilator_config
+// The external CSR backend emits partial-word decode buses and unused APB bits.
+lint_off -rule UNUSEDSIGNAL -file "*_csr.sv"

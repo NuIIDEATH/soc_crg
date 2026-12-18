@@ -8,7 +8,8 @@
 module crg_icg_sync #(
     parameter bit DEFAULT_EN      = 1'b1,
     parameter int SYNC_STAGES     = 2,
-    parameter int RST_SYNC_STAGES = 2
+    parameter int RST_SYNC_STAGES = 2,
+    parameter bit HAS_HW_REQ = 1'b1
 ) (
     input  logic clk_in,
     input  logic rst_n,
@@ -31,7 +32,7 @@ module crg_icg_sync #(
         .clk            (clk_in),
         .rst_in_n       (rst_n),
         .dft_rst_n      (dft_rst_n),
-        .dft_rst_bypass (dft_rst_bypass | scan_mode),
+        .dft_rst_bypass (dft_rst_bypass),
         .rst_out_n      (rst_sync_n)
     );
 
@@ -50,16 +51,24 @@ module crg_icg_sync #(
         .q_sync  (sw_en_sync)
     );
 
-    crg_cdc_sync #(
-        .WIDTH       (1),
-        .RESET_VAL   (1'b0),
-        .SYNC_STAGES (SYNC_STAGES)
-    ) u_sync_hw_req (
-        .clk     (clk_in),
-        .rst_n   (rst_sync_n),
-        .d_async (hw_req),
-        .q_sync  (hw_req_sync)
-    );
+    if (HAS_HW_REQ) begin : gen_hw_req
+        crg_cdc_sync #(
+            .WIDTH       (1),
+            .RESET_VAL   (1'b0),
+            .SYNC_STAGES (SYNC_STAGES)
+        ) u_sync_hw_req (
+            .clk     (clk_in),
+            .rst_n   (rst_sync_n),
+            .d_async (hw_req),
+            .q_sync  (hw_req_sync)
+        );
+    end else begin : gen_no_hw_req
+        /* verilator lint_off UNUSEDSIGNAL */
+        logic unused_req;
+        /* verilator lint_on UNUSEDSIGNAL */
+        assign unused_req = |hw_req;
+        assign hw_req_sync = '0;
+    end
 
     assign en_eff     = sw_en_sync | hw_req_sync;
     assign clk_active = clk_en_stat;
@@ -80,5 +89,7 @@ module crg_icg_sync #(
         .scan_en (scan_en | dft_cg_en),
         .clk_out (clk_out)
     );
-
+/* verilator lint_off UNUSEDSIGNAL */
+    logic unused_scan_mode; /* verilator lint_on UNUSEDSIGNAL */
+    assign unused_scan_mode = scan_mode;
 endmodule

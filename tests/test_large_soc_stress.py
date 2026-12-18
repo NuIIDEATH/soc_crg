@@ -27,7 +27,7 @@ sys.path.insert(0, str(_REPO_ROOT / "tools"))
 sys.path.insert(0, str(_REPO_ROOT / "examples"))
 
 from create_example_soc import build_all_examples
-from crg_gen import main as cli_main
+from crg_gen import main as generate
 from crg_tool.graph import analyze_crg
 from crg_tool.schema import load_crg_spec
 from crg_tool.yaml_io import dump_yaml, load_yaml
@@ -513,6 +513,11 @@ def _build_flagship_stress_yamls(yaml_dir: Path) -> list[Path]:
     return paths
 
 
+def cli_main(args):
+    """Exercise the split-file compatibility contract in this regression suite."""
+    return generate(["--legacy-sdc", *args])
+
+
 class TestLargeSocStressAndYamlWorkflow(unittest.TestCase):
     def test_yaml_excel_bidirectional_lossless_roundtrip(self) -> None:
         """Verify 4 example Excels -> YAML SSOT -> Excel -> reload produces 100% identical IR & CSRs."""
@@ -565,6 +570,46 @@ class TestLargeSocStressAndYamlWorkflow(unittest.TestCase):
             elapsed = time.perf_counter() - t0
             self.assertEqual(rc, 0, "Flagship 300+ clock SoC generation failed!")
             self.assertLess(elapsed, 20.0, f"Generation too slow ({elapsed:.2f}s > 20s)")
+
+            exports = out_dir / "soc_overview/specs"
+            for ext in ("yaml", "xlsx"):
+                self.assertEqual(len(list(exports.glob(f"*.{ext}"))), len(yaml_files))
+            self.assertFalse((out_dir / "specs").exists())
+            portable = tmp_dir / "portable"
+            self.assertEqual(generate([*map(str, yaml_files), "-o", str(portable)]), 0)
+            self.assertEqual(len(list(portable.rglob("*_sdc_manifest.yaml"))), 8)
+            portable_sdc = portable / "soc_overview/sdc/soc_full.sdc"
+            modes = load_yaml((portable / "soc_overview/docs/soc_full_ir.yaml").read_text())["mode_map"]
+            self.assertEqual(sum(len(m) for m in modes.values()), 24)
+            try:
+                import tkinter
+            except ImportError:
+                print("[SKIP] Tcl unavailable. Skipping portable SDC evaluation only.")
+            else:
+                tcl = tkinter.Tcl()
+                tcl.eval("""
+                    foreach cmd {get_ports get_clocks get_pins get_cells} {
+                        proc $cmd {args} {return [lindex $args end]}
+                    }
+                    foreach cmd {create_clock set_case_analysis set_clock_sense set_false_path
+                                 set_input_delay set_output_delay set_clock_groups set_max_delay} {
+                        proc $cmd {args} {}
+                    }
+                    proc all_clocks {} {return {clk vclk_async_rst}}
+                    proc remove_from_collection {items excl} {return [lsearch -all -inline -not -exact $items $excl]}
+                    proc sizeof_collection {items} {return [llength $items]}
+                    proc create_generated_clock {args} {incr ::generated}
+                """)
+                view = portable_sdc.read_text()
+                for mode in ["", *modes]:
+                    tcl.setvar("generated", 0)
+                    tcl.setvar("CRG_MODE", mode)
+                    tcl.eval(view)
+                    suffix = "mode_" + mode.lower() if mode else "func"
+                    legacy = (out_dir / f"soc_overview/sdc/soc_full_{suffix}.sdc").read_text()
+                    expected = len(re.findall(r"(?m)^\s*create_generated_clock\s+", legacy))
+                    self.assertGreater(expected, 0)
+                    self.assertEqual(int(tcl.getvar("generated")), expected, suffix)
 
             # 1. Verify full-chip YAML IR (NO JSON snapshot!)
             ov_dir = out_dir / "soc_overview"
@@ -621,7 +666,7 @@ class TestLargeSocStressAndYamlWorkflow(unittest.TestCase):
             self.assertIn("Operating Modes & Frequency Matrix", cpu_spec)
             self.assertIn("`pll_cpu`=2400 MHz", cpu_spec)
 
-            # 5. Verify Pure Standard SDC 2.1 across 12 CRG instances (7 unique RTL modules, ZERO crg_sdc_utils.tcl!)
+            # 5. Verify Pure Standard SDC 2.2 across 12 CRG instances (7 unique RTL modules, ZERO crg_sdc_utils.tcl!)
             func_sdc = (ov_dir / "sdc" / "soc_full_func.sdc").read_text(encoding="utf-8")
             self.assertFalse((ov_dir / "sdc" / "crg_sdc_utils.tcl").exists())
             self.assertFalse((ov_dir / "sdc" / "clk_name_map.tcl").exists())
@@ -668,7 +713,7 @@ class TestLargeSocStressAndYamlWorkflow(unittest.TestCase):
                 self.assertEqual(code.count("["), code.count("]"), f"Unbalanced brackets in {p}")
                 self.assertNotIn("{*}", code, f"Tcl 8.5-only '{{*}}' syntax found in {p}")
                 if p.suffix == ".sdc":
-                    for bad in ("proc ", "eval ", "uplevel ", "get_attribute", "sizeof_collection"):
+                    for bad in ("eval ", "uplevel ", "get_attribute"):
                         self.assertNotIn(bad, code, f"Non-standard '{bad}' in {p}")
                     self.assertIsNone(re.search(r'get_pins\s+"[^"]*(?<!\\)\[\d+\]', code), f"Unescaped [0] in {p}")
 

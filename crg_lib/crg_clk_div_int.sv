@@ -1,3 +1,4 @@
+// Check posedge-to-negedge half-cycle timing at the fastest input, including duty distortion.
 //==============================================================================
 // Module      : crg_clk_div_int
 // Description : Dynamic Integer Clock Divider (50% Even & Odd Duty, Glitch-Free).
@@ -56,7 +57,7 @@ module crg_clk_div_int #(
         .clk            (clk_in),
         .rst_in_n       (rst_n),
         .dft_rst_n      (dft_rst_n),
-        .dft_rst_bypass (dft_rst_bypass | scan_mode),
+        .dft_rst_bypass (dft_rst_bypass),
         .rst_out_n      (rst_sync_n)
     );
 
@@ -91,7 +92,7 @@ module crg_clk_div_int #(
     logic             next_is_odd;
 
     generate
-        if ((MAX_DIV > 0) && (MAX_DIV < ((1 << DIV_W) - 1))) begin : gen_clamp_max
+        if ((MAX_DIV > 0) && (MAX_DIV_VAL < {DIV_W{1'b1}})) begin : gen_clamp_max
             always_comb begin
                 if (div_ratio < MIN_DIV_VAL)      div_norm = MIN_DIV_VAL;
                 else if (div_ratio > MAX_DIV_VAL) div_norm = MAX_DIV_VAL;
@@ -103,7 +104,7 @@ module crg_clk_div_int #(
     endgenerate
 
     assign load_pending = (load_tgl_sync != load_ack_q);
-    assign at_wrap      = (cnt >= (div_active - ONE_VAL));
+    // Register wrap lookahead before falling-edge selection.
 
     always_comb begin
         if (at_wrap) begin
@@ -123,10 +124,12 @@ module crg_clk_div_int #(
         if (!rst_sync_n) begin
             div_active <= DEF_DIV_VAL;
             cnt        <= DEF_WRAP;
+            at_wrap    <= 1'b1;
             clk_pos_q  <= 1'b0;
             load_ack_q <= 1'b0;
         end else begin
             cnt        <= next_cnt;
+            at_wrap    <= (next_cnt >= (next_div - ONE_VAL));
             div_active <= next_div;
             if (at_wrap && load_pending) begin
                 load_ack_q <= load_tgl_sync;
@@ -137,8 +140,6 @@ module crg_clk_div_int #(
 
     // Negedge FF: extends odd high phase by 0.5 cycle via OR2 AND switches
     // is_div1_neg_q / is_odd_neg_q ONLY at negedge of at_wrap (all clock inputs == 0).
-    // Timing note (multi-GHz domains): `at_wrap` is a half-cycle posedge->negedge path;
-    // for >2 GHz root clocks, keep DIV_W <= 4 or pipeline `at_wrap` ahead by 1 cycle.
     always_ff @(negedge clk_in or negedge rst_sync_n) begin
         if (!rst_sync_n) begin
             clk_neg_q     <= 1'b0;
@@ -181,7 +182,12 @@ module crg_clk_div_int #(
     assign bypass_sel     = dft_div_bypass | is_div1_neg_q;
     assign div_ack_tgl    = load_ack_q;
     assign div_curr       = div_active;
-    assign div_busy       = load_pending;
+    // Register the status before crossing into APB. The acknowledgement
+    // remains the source of truth for completion of a transaction.
+    always_ff @(posedge clk_in or negedge rst_sync_n) begin
+        if (!rst_sync_n) div_busy <= 1'b0;
+        else div_busy <= load_pending;
+    end
 
     crg_dft_clk_mux u_div_out_mux (
         .clk0    (clk_div_wave),

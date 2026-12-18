@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import posixpath
 import re
+import math
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -164,12 +165,14 @@ def read_xlsx(path: str | Path, *, include_hidden: bool = False) -> dict[str, li
                 result[name] = rows_out
                 continue
 
+            headers = []
             last_row_num = 0
             for row_el in sheet_data.findall(f"{{{_MAIN_NS}}}row"):
                 r_attr = row_el.attrib.get("r")
                 row_num = int(r_attr) if r_attr else (last_row_num + 1)
                 last_row_num = row_num
                 cell_map: dict[int, str] = {}
+                header_errors = []
                 max_col = -1
 
                 for c_el in row_el.findall(f"{{{_MAIN_NS}}}c"):
@@ -196,6 +199,14 @@ def read_xlsx(path: str | Path, *, include_hidden: bool = False) -> dict[str, li
                     elif cell_type == "e":
                         v_el = c_el.find(f"{{{_MAIN_NS}}}v")
                         err_tok = v_el.text if (v_el is not None and v_el.text) else "#ERR"
+                        if name not in {"1_Overview", "2_Clock_Tree", "3_Reset_Tree"}:
+                            continue
+                        if not headers:
+                            header_errors.append((ref, err_tok))
+                            continue
+                        if headers and (col_idx >= len(headers) or not headers[col_idx] or
+                                        headers[col_idx].lower().startswith("default freq")):
+                            continue
                         raise ValueError(
                             f"Excel formula error '{err_tok}' in {xlsx_path.name} sheet '{name}' cell {ref or f'row {row_num}'}"
                         )
@@ -208,6 +219,15 @@ def read_xlsx(path: str | Path, *, include_hidden: bool = False) -> dict[str, li
 
                 if max_col >= 0:
                     row_vals = [cell_map.get(i, "") for i in range(max_col + 1)]
+                    if row_vals and row_vals[0].startswith("["):
+                        headers = []
+                    elif not headers and ((name == "1_Overview" and (header_errors or any(row_vals)) and not row_vals[0].startswith("#"))
+                                          or (header_errors and row_num == 2 and name in {"2_Clock_Tree", "3_Reset_Tree"})
+                                          or any(cell.lower() == "subsystem" for cell in row_vals)):
+                        if header_errors:
+                            ref, err_tok = header_errors[0]
+                            raise ValueError(f"Excel formula error '{err_tok}' in {xlsx_path.name} sheet '{name}' header cell {ref}")
+                        headers = row_vals
                     if any(v != "" for v in row_vals):
                         rows_out.append((row_num, row_vals))
 
@@ -280,6 +300,8 @@ def write_rich_xlsx(path: str | Path, sheets: list[RichSheet]) -> None:
                     has_any_formula = True
                     f_xml = escape(val.formula)
                     if isinstance(val.cached, (int, float)) and not isinstance(val.cached, bool):
+                        if isinstance(val.cached, float) and not math.isfinite(val.cached):
+                            raise ValueError("Non-finite Excel numeric value")
                         cell_parts.append(f'<c r="{ref}" s="{st_id}"><f>{f_xml}</f><v>{val.cached}</v></c>')
                     else:
                         c_str = "" if val.cached is None else str(val.cached)
@@ -287,6 +309,8 @@ def write_rich_xlsx(path: str | Path, sheets: list[RichSheet]) -> None:
                 elif val is None or val == "":
                     cell_parts.append(f'<c r="{ref}" s="{st_id}"/>')
                 elif isinstance(val, (int, float)) and not isinstance(val, bool):
+                    if isinstance(val, float) and not math.isfinite(val):
+                        raise ValueError("Non-finite Excel numeric value")
                     cell_parts.append(f'<c r="{ref}" s="{st_id}"><v>{val}</v></c>')
                 else:
                     s_id = intern(str(val))
@@ -486,9 +510,9 @@ def write_rich_xlsx(path: str | Path, sheets: list[RichSheet]) -> None:
         "</cellXfs>"
         '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>'
         '<dxfs count="3">'
-        '<dxf><font><i/><color rgb="FF94A3B8"/></font><fill><patternFill patternType="solid"><bgColor rgb="FFF1F5F9"/></patternFill></fill></dxf>'
-        '<dxf><font><b/><color rgb="FFFFFFFF"/></font><fill><patternFill patternType="solid"><bgColor rgb="FFDC2626"/></patternFill></fill></dxf>'
-        '<dxf><fill><patternFill patternType="solid"><bgColor rgb="FFE6E6E6"/></patternFill></fill></dxf>'
+        '<dxf><font><i/><color rgb="FF94A3B8"/></font><fill><patternFill patternType="solid"><fgColor rgb="FFF1F5F9"/><bgColor rgb="FFF1F5F9"/></patternFill></fill></dxf>'
+        '<dxf><font><b/><color rgb="FFFFFFFF"/></font><fill><patternFill patternType="solid"><fgColor rgb="FFDC2626"/><bgColor rgb="FFDC2626"/></patternFill></fill></dxf>'
+        '<dxf><fill><patternFill patternType="solid"><fgColor rgb="FFE6E6E6"/><bgColor rgb="FFE6E6E6"/></patternFill></fill></dxf>'
         '</dxfs>'
         '<tableStyles count="0" defaultTableStyle="TableStyleMedium2" defaultPivotStyle="PivotStyleLight16"/>'
         "</styleSheet>"

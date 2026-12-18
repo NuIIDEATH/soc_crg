@@ -513,7 +513,7 @@ def _allocate_registers(
                         offset=soff,
                         lsb=bit,
                         msb=bit,
-                        reset_val=n.default_en,
+                        reset_val=next((int(cb.sync_rst_ip) for cb in cbc_bindings if n.name in cb.gated_clks), n.default_en),
                         signal_name=f"clk_en_stat_{n.name}",
                         target_node=n.name,
                         kind="CLK_EN_STAT",
@@ -997,11 +997,18 @@ def _allocate_registers(
     # so SystemRDL binds them to cold POR reset instead of warm APB reset (prevents RST_MASK
     # combinational reset feedback loops and warm-reset corruption of AON/Debug domains!).
     _COLD_SUBSYS = {"AON", "PMU", "DBG", "DEBUG"}
+    cold_groups = set()
+    for group in sync_div_groups:
+        cold_flags = {m.subsystem.upper() in _COLD_SUBSYS for m in group.members if m.sw_ctrl}
+        if len(cold_flags) > 1:
+            errors.append(f"SYNC_DIV {group.group_name}: atomic update spans cold and warm CSR reset domains")
+        if cold_flags == {True}:
+            cold_groups.add(group.group_name)
     for r in regs:
-        if any(f.kind in {"RST_MASK", "RST_CAUSE_RO", "RST_CAUSE_CLR"} for f in r.fields):
+        if any(f.kind == "SYNC_DIV_UPD" and f.target_node in cold_groups for f in r.fields):
             r.cold_reset = True
             continue
-        if any(r.name.endswith(f"_{cs}") or f"_{cs}_" in r.name for cs in _COLD_SUBSYS):
+        if any(f.kind in {"RST_MASK", "RST_CAUSE_RO", "RST_CAUSE_CLR"} for f in r.fields):
             r.cold_reset = True
             continue
         if r.fields and all(
@@ -1096,6 +1103,22 @@ def solve_single_mode(
 
     mctx = f"{mod}:Mode[{mode.name}]"
 
+    def active_parents(node, parents, freq):
+        active = [p for p in parents if freq.get(p, 0.0) > 0.0]
+        if node is None:
+            return active
+        policy = (node.sta_mux_policy or spec.config.default_mux_policy or "EXPAND").strip()
+        if policy.upper() in {"EXPAND", "LOCK_FIRST", "LOCK_MAX"}:
+            return active
+        allowed = {x.strip() for x in policy.split(":", 1)[-1].split(",")}
+        return [p for p in active if p in allowed]
+
+    def choose_mux(node, active, freq):
+        if (node.sta_mux_policy or spec.config.default_mux_policy or "").strip().upper() == "LOCK_FIRST":
+            return active[0]
+        return max(active, key=lambda p: (freq.get(p, 0.0), p in clk_sources_map and
+                   clk_sources_map[p].src_type in {"PLL", "LOCAL_PLL"}))
+
     def _solve_pass(
         init_pll: dict[str, float], record_errors: bool
     ) -> tuple[
@@ -1178,24 +1201,15 @@ def solve_single_mode(
             tuned_pll_mhz: float | None = None
 
             if not raw_cell:
-                nonzero_parents = [p for p in cand_parents if cur_freq.get(p, 0.0) > 0.0]
+                nonzero_parents = active_parents(mux_n, cand_parents, cur_freq)
                 if not nonzero_parents:
                     is_off = True
                     gated_off.append(ch_name)
                     out_freq = 0.0
                 else:
                     if mux_n is not None:
-                        pol = (mux_n.sta_mux_policy or spec.config.default_mux_policy or "LOCK_MAX").strip()
-                        if pol.upper() == "LOCK_FIRST":
-                            chosen_parent = (
-                                cand_parents[0] if cur_freq.get(cand_parents[0], 0.0) > 0.0 else nonzero_parents[0]
-                            )
-                        elif pol.upper().startswith("LOCK:"):
-                            t = pol.split(":", 1)[1].strip()
-                            chosen_parent = t if t in nonzero_parents else nonzero_parents[0]
-                        else:
-                            chosen_parent = max(nonzero_parents, key=lambda p: cur_freq.get(p, 0.0))
-                        if len(nonzero_parents) < len(cand_parents):
+                        chosen_parent = choose_mux(mux_n, nonzero_parents, cur_freq)
+                        if len(nonzero_parents) == 1 or (mux_n.sta_mux_policy or spec.config.default_mux_policy).upper().startswith("LOCK"):
                             mux_locks[mux_name] = (cand_parents.index(chosen_parent), chosen_parent)
                     else:
                         chosen_parent = nonzero_parents[0]
@@ -1223,7 +1237,7 @@ def solve_single_mode(
                     elif div_n is not None and not (dmin <= div_hint <= dmax):
                         _err(f"{ctx}: divider '/{div_hint}' out of configured range [{dmin}..{dmax}]")
                     chosen_div = div_hint
-                    nonzero_parents = [p for p in cand_parents if cur_freq.get(p, 0.0) > 0.0]
+                    nonzero_parents = active_parents(mux_n, cand_parents, cur_freq)
                     if not nonzero_parents:
                         _err(
                             f"{ctx}: cannot achieve '/{div_hint}' because upstream TOP_IN '{cand_parents[0]}' "
@@ -1233,8 +1247,9 @@ def solve_single_mode(
                         out_freq = 0.0
                     else:
                         if mux_n is not None:
-                            chosen_parent = max(nonzero_parents, key=lambda p: cur_freq.get(p, 0.0))
-                            mux_locks[mux_name] = (cand_parents.index(chosen_parent), chosen_parent)
+                            chosen_parent = choose_mux(mux_n, nonzero_parents, cur_freq)
+                            if len(nonzero_parents) == 1 or (mux_n.sta_mux_policy or spec.config.default_mux_policy).upper().startswith("LOCK"):
+                                mux_locks[mux_name] = (cand_parents.index(chosen_parent), chosen_parent)
                         else:
                             chosen_parent = nonzero_parents[0]
                         if div_n is not None:
@@ -1519,6 +1534,8 @@ def _resolve_modes(
 
 def analyze_crg(spec: CrgSpec) -> AnalyzedCrg:
     errors: list[str] = []
+    if int(spec.config.apb_base_addr.replace("_", ""), 0) % (1 << spec.config.apb_addr_width):
+        errors.append(f"{spec.config.crg_id}: APB base must be naturally aligned to its address window")
     warnings: list[str] = []
     mod = spec.config.module_name
 
@@ -1841,7 +1858,7 @@ def analyze_crg(spec: CrgSpec) -> AnalyzedCrg:
             if mpol_u == "LOCK_FIRST":
                 eff_parents_dom = [node.parents[0]]
             elif mpol_u == "LOCK_MAX":
-                eff_parents_dom = [max(node.parents, key=lambda p: clk_freq_max.get(p, 0.0))]
+                eff_parents_dom = [max(node.parents, key=lambda p: (clk_freq_max.get(p, 0.0), p in clk_sources_map and clk_sources_map[p].src_type in {"PLL", "LOCAL_PLL"}))]
             elif mpol_u.startswith("LOCK:"):
                 t = mpol.split(":", 1)[1].strip()
                 if t in node.parents:
@@ -1851,6 +1868,8 @@ def analyze_crg(spec: CrgSpec) -> AnalyzedCrg:
                 chosen_m = [p.strip() for p in raw_m.split(",") if p.strip() in node.parents]
                 if chosen_m:
                     eff_parents_dom = chosen_m
+            if node.async_group and len(eff_parents_dom) == 1:
+                errors.append(f"{name}: async_group requires a clock-generating EXPAND MUX, got {mpol}")
         for p in eff_parents_dom:
             for r in clk_root_sources[p]:
                 if r not in roots_ordered:
@@ -1928,6 +1947,15 @@ def analyze_crg(spec: CrgSpec) -> AnalyzedCrg:
                 stack_apb.append(cn.parents[0])
             else:
                 stack_apb.extend(cn.parents)
+
+    boot = apb_clk
+    while boot in clk_nodes_map:
+        boot = clk_nodes_map[boot].parents[0]
+    if boot in clk_sources_map and clk_sources_map[boot].has_lock:
+        warnings.append(f"{mod}: APB boot depends on PLL '{boot}' locking independently of CSR access")
+    for channel in {n.channel_name for n in spec.clk_nodes if n.reg_offset is not None and n.cell_type in {"MUX", "GF_MUX"}}:
+        if any(n.channel_name == channel and n.cell_type in {"DIV","SYNC_DIV","CLKEN"} and n.sw_ctrl for n in spec.clk_nodes):
+            warnings.append(f"{mod}: {channel} reg_offset pins CLK_SEL only. CLK_DIV is allocated automatically.")
 
     apb_rst = spec.config.apb_rst_name
     if apb_rst in rst_nodes_map:
@@ -2156,6 +2184,15 @@ def analyze_crg(spec: CrgSpec) -> AnalyzedCrg:
 
     if errors:
         raise SpecValidationError(errors)
+
+    # Preserve the register ABI even when a source only records reset causes.
+    reset_inputs = {parent for node in spec.rst_nodes for parent in node.parents}
+    for reg in registers:
+        for field in reg.fields:
+            if field.kind == "RST_MASK" and field.target_node not in reset_inputs:
+                field.description = "Reserved mask bit. Source only records reset causes."
+                warnings.append(f"{mod}: {field.target_node} has no reset-tree fanout. Mask bit is reserved.")
+    rst_mask_sources = [src for src in rst_mask_sources if src.name in reset_inputs]
 
     max_end = max((r.offset + r.byte_span - 1 for r in registers), default=0)
     if max_end >= (1 << spec.config.apb_addr_width):

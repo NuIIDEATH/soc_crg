@@ -28,7 +28,9 @@ module crg_clken_gen #(
     parameter bit DEFAULT_EN   = 1'b1,
     parameter bit LEADING_EDGE    = 1'b1,
     parameter int SYNC_STAGES     = 2,
-    parameter int RST_SYNC_STAGES = 2
+    parameter int RST_SYNC_STAGES = 2,
+    parameter bit HAS_HW_REQ = 1'b1,
+    parameter bit IS_DYNAMIC = 1'b1
 ) (
     input  logic             clk_in,        // High-speed synchronous parent clock
     input  logic             rst_n,         // Active-low async reset (DFT-bypassed)
@@ -65,7 +67,7 @@ module crg_clken_gen #(
         .clk            (clk_in),
         .rst_in_n       (rst_n),
         .dft_rst_n      (dft_rst_n),
-        .dft_rst_bypass (dft_rst_bypass | scan_mode),
+        .dft_rst_bypass (dft_rst_bypass),
         .rst_out_n      (rst_sync_n)
     );
 
@@ -75,16 +77,24 @@ module crg_clken_gen #(
     logic hw_req_sync;
     logic en_eff;
 
-    crg_cdc_sync #(
-        .WIDTH       (1),
-        .SYNC_STAGES (SYNC_STAGES),
-        .RESET_VAL   (1'b0)
-    ) u_sync_load_tgl (
-        .clk     (clk_in),
-        .rst_n   (rst_sync_n),
-        .d_async (div_load_tgl),
-        .q_sync  (load_tgl_sync)
-    );
+    if (IS_DYNAMIC) begin : gen_dynamic
+        crg_cdc_sync #(
+            .WIDTH       (1),
+            .SYNC_STAGES (SYNC_STAGES),
+            .RESET_VAL   (1'b0)
+        ) u_sync_load_tgl (
+            .clk     (clk_in),
+            .rst_n   (rst_sync_n),
+            .d_async (div_load_tgl),
+            .q_sync  (load_tgl_sync)
+        );
+    end else begin : gen_static
+        /* verilator lint_off UNUSEDSIGNAL */
+        logic unused_toggle;
+        /* verilator lint_on UNUSEDSIGNAL */
+        assign unused_toggle = div_load_tgl;
+        assign load_tgl_sync = 1'b0;
+    end
 
     crg_cdc_sync #(
         .WIDTH       (1),
@@ -97,16 +107,24 @@ module crg_clken_gen #(
         .q_sync  (sw_en_sync)
     );
 
-    crg_cdc_sync #(
-        .WIDTH       (1),
-        .SYNC_STAGES (SYNC_STAGES),
-        .RESET_VAL   (1'b0)
-    ) u_sync_hw_req (
-        .clk     (clk_in),
-        .rst_n   (rst_sync_n),
-        .d_async (hw_req),
-        .q_sync  (hw_req_sync)
-    );
+    if (HAS_HW_REQ) begin : gen_hw_req
+        crg_cdc_sync #(
+            .WIDTH       (1),
+            .SYNC_STAGES (SYNC_STAGES),
+            .RESET_VAL   (1'b0)
+        ) u_sync_hw_req (
+            .clk     (clk_in),
+            .rst_n   (rst_sync_n),
+            .d_async (hw_req),
+            .q_sync  (hw_req_sync)
+        );
+    end else begin : gen_no_hw_req
+        /* verilator lint_off UNUSEDSIGNAL */
+        logic unused_req;
+        /* verilator lint_on UNUSEDSIGNAL */
+        assign unused_req = |hw_req;
+        assign hw_req_sync = '0;
+    end
 
     assign en_eff = sw_en_sync | hw_req_sync | dft_cg_en;
 
@@ -127,7 +145,7 @@ module crg_clken_gen #(
     assign at_wrap     = (cnt_q >= (div_act_q - ONE_VAL));
 
     generate
-        if ((MAX_DIV > 0) && (MAX_DIV < ((1 << DIV_W) - 1))) begin : gen_clamp_max
+        if ((MAX_DIV > 0) && (MAX_DIV_VAL < {DIV_W{1'b1}})) begin : gen_clamp_max
             always_comb begin
                 if (div_ratio < MIN_DIV_VAL)      clamped_req = MIN_DIV_VAL;
                 else if (div_ratio > MAX_DIV_VAL) clamped_req = MAX_DIV_VAL;
@@ -184,7 +202,12 @@ module crg_clken_gen #(
 
     assign div_ack_tgl = ack_tgl_q;
     assign div_curr    = div_act_q;
-    assign div_busy    = upd_pending;
+    // Register the status before crossing into APB. The acknowledgement
+    // remains the source of truth for completion of a transaction.
+    always_ff @(posedge clk_in or negedge rst_sync_n) begin
+        if (!rst_sync_n) div_busy <= 1'b0;
+        else div_busy <= upd_pending;
+    end
     assign clken_out   = force_clken_hi ? 1'b1 : clken_q;
 
 endmodule

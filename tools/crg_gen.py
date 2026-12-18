@@ -8,8 +8,10 @@ atomic strobes + PeakRDL build script; optionally runs `peakrdl` via --run-peakr
 from __future__ import annotations
 
 import argparse
+import copy
 import contextlib
 import json
+import math
 import subprocess
 import sys
 from pathlib import Path
@@ -29,6 +31,7 @@ from crg_tool.graph import AnalyzedCrg, analyze_crg
 from crg_tool.schema import (
     CrgSpec,
     SpecValidationError,
+    _apply_mux_policy_override,
     expand_sub_crgs,
     export_spec_to_xlsx,
     spec_to_yaml,
@@ -42,14 +45,15 @@ def _generate_single_crg(
     hier_prefix: str,
     crg_lib_rel: str | None,
     run_peakrdl: bool,
+    sdc_options: dict,
 ) -> list[Path]:
     written: list[Path] = []
     written.extend(write_rdl_files(crg, out_dir / "csr", run_peakrdl=run_peakrdl))
     written.extend(write_rtl_files(crg, out_dir / "rtl", crg_lib_rel=crg_lib_rel))
-    written.extend(write_sdc_files(crg, out_dir / "sdc", hier_prefix=hier_prefix))
+    written.extend(write_sdc_files(crg, out_dir / "sdc", hier_prefix=hier_prefix, **sdc_options))
     written.extend(write_constraint_files(crg, out_dir / "constraints", hier_prefix=hier_prefix))
     written.extend(write_diagram_files(crg, out_dir / "diagram"))
-    written.extend(write_docs_files(crg, out_dir / "docs"))
+    written.extend(write_docs_files(crg, out_dir / "docs", legacy_sdc=sdc_options["legacy_sdc"]))
     written.extend(write_sva_files(crg, out_dir / "dv"))
     return written
 
@@ -119,18 +123,27 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Do not recursively expand [SUB_CRGS] mounted child specs",
     )
-    parser.add_argument("--crg-lib-rel", type=str, default=None, help="Override library path relative to the single-block rtl/ directory")
+    parser.add_argument("--crg-lib-rel", type=str, default=None, help="Override the library path (absolute or relative to the single-block rtl/ directory)")
     parser.add_argument(
         "--export-yaml",
         type=Path,
         default=None,
-        help="Optional directory to export parsed specs as Git-friendly YAML SSOT (.yaml)",
+        help="Override the default specs/ directory for Git-friendly YAML SSOT (.yaml)",
     )
     parser.add_argument(
         "--export-xlsx",
         type=Path,
         default=None,
-        help="Optional directory to export parsed specs as formatted 3-sheet Excel workbooks (.xlsx)",
+        help="Override the default specs/ directory for formatted 3-sheet Excel workbooks (.xlsx)",
+    )
+    parser.add_argument(
+        "--export-specs",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Export parsed specs as .yaml and .xlsx under <out>/specs "
+            "(or <overview>/specs when stitched). Default on; skipped under --check-only."
+        ),
     )
     parser.add_argument(
         "--run-peakrdl",
@@ -147,7 +160,7 @@ def main(argv: list[str] | None = None) -> int:
             "for blank MUX rows; FORCE_* overrides ALL MUX rows."
         ),
     )
-    parser.add_argument("--check-only", action="store_true", help="Run DRC only without writing files")
+    parser.add_argument("--check-only", action="store_true", help="Validate only, except for explicitly requested YAML or XLSX exports")
     parser.add_argument(
         "--json-report",
         action="store_true",
@@ -168,24 +181,46 @@ def main(argv: list[str] | None = None) -> int:
         "--hier",
         type=str,
         default=None,
-        help="Override hierarchy prefix for single-CRG output (use \"\" for bare top-level port SDCs)",
+        help="Override companion-script and legacy hierarchy. The default SDC uses CRG_HIER at load time.",
     )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--cdc-constraint-mode", choices=("layered", "strict-async"))
+    mode.add_argument("--strict-async-groups", dest="cdc_constraint_mode", action="store_const", const="strict-async")
+    ceiling = parser.add_mutually_exclusive_group()
+    ceiling.add_argument("--cdc-default-max-delay", type=float, help="Async ceiling in ns (default 20, audit 0)")
+    ceiling.add_argument("--cdc-strict-audit", dest="cdc_default_max_delay", action="store_const", const=0.0)
+    parser.add_argument("--cdc-sync-margin", type=float, help="Handshake budget fraction (default 0.8)")
+    parser.add_argument("--cdc-target-flow", choices=("asic", "fpga"))
+    parser.add_argument("--emit-manifest", action=argparse.BooleanOptionalAction, default=True,
+                        help="Write the integration clock manifest (default on)")
+    parser.add_argument("--legacy-sdc", action="store_true", help="Use split functional/mode files and integration Tcl")
     args = parser.parse_args(argv)
+    sdc_options = dict(emit_manifest=args.emit_manifest, legacy_sdc=args.legacy_sdc)
+    delay = args.cdc_default_max_delay
+    if delay is not None and (not math.isfinite(delay) or delay < 0):
+        parser.error("--cdc-default-max-delay must be finite and nonnegative")
+    if args.cdc_sync_margin is not None and not 0 < args.cdc_sync_margin <= 1:
+        parser.error("--cdc-sync-margin must be in (0, 1]")
 
-    if args.print_contract:
-        contract_path = _THIS_DIR.parent / "docs" / "CRG_LLM_YAML_CONTRACT.md"
-        if contract_path.exists():
-            print(f"# Contract Path: {contract_path}\n")
-            print(contract_path.read_text(encoding="utf-8"))
-        else:
-            print(f"[ERROR] Contract file not found: {contract_path}", file=sys.stderr)
+    if args.print_contract or args.init_yaml is not None:
+        try:
+            if args.print_contract:
+                path = _THIS_DIR.parent / "docs" / "CRG_LLM_YAML_CONTRACT.md"
+                payload = {"path": str(path), "contract": path.read_text(encoding="utf-8")}
+                message = f"# Contract Path: {path}\n\n{payload['contract']}"
+            else:
+                path = args.init_yaml
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(_MINIMAL_INIT_YAML, encoding="utf-8")
+                payload = {"path": str(path)}
+                message = f"[OK] Initialized minimal CRG YAML template at '{path}'."
+        except OSError as exc:
+            if args.json_report:
+                print(json.dumps(dict(status="error", errors=[str(exc)], warnings=[])))
+            else:
+                print(f"[ERROR] {exc}", file=sys.stderr)
             return 1
-        return 0
-
-    if args.init_yaml is not None:
-        args.init_yaml.parent.mkdir(parents=True, exist_ok=True)
-        args.init_yaml.write_text(_MINIMAL_INIT_YAML, encoding="utf-8")
-        print(f"[OK] Initialized minimal CRG YAML template at '{args.init_yaml}'.")
+        print(json.dumps(dict(status="ok", errors=[], warnings=[], **payload)) if args.json_report else message)
         return 0
 
     if not args.excels:
@@ -199,25 +234,77 @@ def main(argv: list[str] | None = None) -> int:
 
     analyzed: list[AnalyzedCrg] = []
     raw_specs_by_mod: dict[str, CrgSpec] = {}
+    raw_exports: list[tuple[Path, str, CrgSpec]] = []
+    names: dict[Path, str] = {}
+    used_names: set[str] = set()
+    auto_export = args.export_specs and not args.check_only
+    export_requested = auto_export or args.export_yaml is not None or args.export_xlsx is not None
+
+    def export_validated(default_spec_dir: Path) -> list[Path]:
+        auto_dir = default_spec_dir if auto_export else None
+        yaml_dir = args.export_yaml if args.export_yaml is not None else auto_dir
+        xlsx_dir = args.export_xlsx if args.export_xlsx is not None else auto_dir
+        written_specs: list[Path] = []
+        seen_dests: set[Path] = set()
+        for folder, ext, is_explicit in (
+            (yaml_dir, "yaml", args.export_yaml is not None),
+            (xlsx_dir, "xlsx", args.export_xlsx is not None),
+        ):
+            if folder is None:
+                continue
+            for source, stem, orig_copy in raw_exports:
+                dest = folder / f"{stem}.{ext}"
+                dest_res = dest.resolve()
+                if dest_res in seen_dests:
+                    continue
+                # 默认导出不原地覆盖输入源文件，避免丢掉 YAML 注释或独有字段
+                if not is_explicit and dest_res in names:
+                    continue
+                seen_dests.add(dest_res)
+                exported = copy.deepcopy(orig_copy)
+                for mount in exported.sub_crgs:
+                    child = (source.parent / mount.spec_file).resolve()
+                    if child in names:
+                        mount.spec_file = f"{names[child]}.{ext}"
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                if ext == "yaml":
+                    dest.write_text(spec_to_yaml(exported), encoding="utf-8")
+                else:
+                    export_spec_to_xlsx(exported, dest)
+                written_specs.append(dest)
+        return written_specs
+
     try:
       with (contextlib.redirect_stdout(sys.stderr) if args.json_report else contextlib.nullcontext()):
         for xp in args.excels:
-            raw_spec, expanded_specs, sub_raw_map = expand_sub_crgs(
+            _, expanded_specs, sub_raw_map = expand_sub_crgs(
                 xp,
-                mux_policy=args.mux_policy,
+                mux_policy="",
                 recurse=not args.no_recurse,
             )
-            for mod_k, r_sp in sub_raw_map.items():
-                raw_specs_by_mod.setdefault(mod_k, r_sp)
-            if args.export_yaml is not None:
-                args.export_yaml.mkdir(parents=True, exist_ok=True)
-                y_out = args.export_yaml / f"{raw_spec.config.crg_id}.yaml"
-                y_out.write_text(spec_to_yaml(raw_spec), encoding="utf-8")
-            if args.export_xlsx is not None:
-                args.export_xlsx.mkdir(parents=True, exist_ok=True)
-                x_out = args.export_xlsx / f"{raw_spec.config.crg_id}.xlsx"
-                export_spec_to_xlsx(raw_spec, x_out)
+            for original in sub_raw_map.values():
+                raw_specs_by_mod.setdefault(original.config.module_name, original)
+                if not export_requested:
+                    continue
+                source = Path(original.source_file).resolve()
+                if source in names:
+                    continue
+                name = original.config.crg_id
+                if name in used_names:
+                    name = source.stem
+                    suffix = 1
+                    while name in used_names:
+                        suffix += 1
+                        name = f"{source.stem}_{suffix}"
+                names[source] = name
+                used_names.add(name)
+                raw_exports.append((source, name, copy.deepcopy(original)))
 
+            for spec in [*expanded_specs, *sub_raw_map.values()]:
+                _apply_mux_policy_override(spec, args.mux_policy)
+                for key in ("cdc_constraint_mode", "cdc_default_max_delay", "cdc_sync_margin", "cdc_target_flow"):
+                    if getattr(args, key) is not None:
+                        setattr(spec.config, key, getattr(args, key))
             for spec in expanded_specs:
                 crg = analyze_crg(spec)
                 analyzed.append(crg)
@@ -232,18 +319,24 @@ def main(argv: list[str] | None = None) -> int:
                 )
 
         if len(analyzed) == 1:
+            spec_written = export_validated(args.out_dir / "specs")
             crg = analyzed[0]
             collected_warnings.extend(crg.warnings)
             for w in crg.warnings:
                 _log(f"[WARN] {w}")
-            if args.check_only:
-                pass
-            else:
-                hier_ovr = crg.spec.config.hier_instance if args.hier is None else args.hier
-                written = _generate_single_crg(crg, args.out_dir, hier_ovr, args.crg_lib_rel, args.run_peakrdl)
-                _log(f"[OK] Generated {len(written)} files under '{args.out_dir}'.")
+            if not args.check_only:
+                hier_ovr = args.hier if args.hier is not None else (
+                    crg.spec.config.hier_instance if args.legacy_sdc else "")
+                written = _generate_single_crg(crg, args.out_dir, hier_ovr, args.crg_lib_rel, args.run_peakrdl, sdc_options)
+                _log(f"[OK] Generated {len(written) + len(spec_written)} files under '{args.out_dir}'.")
         else:
+            if args.hier is not None:
+                collected_warnings.append("--hier only applies to single blocks. Using stitched instance paths.")
+                _log("[WARN] " + collected_warnings[-1])
             soc = stitch_soc_crgs(analyzed, entry_crg_id=analyzed[0].spec.config.crg_id)
+            ov_folder = "soc_overview" if not soc.is_partial else f"{soc.scope_name}_overview"
+            ov_dir = args.out_dir / ov_folder
+            spec_written = export_validated(ov_dir / "specs")
             unique_rtl_mods = list(dict.fromkeys(c.spec.config.module_name for c in soc.crgs))
             _log(
                 f"[OK] Stitched {len(soc.crgs)} CRG instance(s) ({len(unique_rtl_mods)} unique RTL module(s), scope={soc.scope_name}): "
@@ -255,7 +348,7 @@ def main(argv: list[str] | None = None) -> int:
                 _log(f"[WARN] {w}")
 
             if not args.check_only:
-                total_written: list[Path] = []
+                total_written: list[Path] = list(spec_written)
                 sub_lib_rel = args.crg_lib_rel
                 if sub_lib_rel and not Path(sub_lib_rel).is_absolute():
                     sub_lib_rel = f"../{sub_lib_rel}"
@@ -269,20 +362,20 @@ def main(argv: list[str] | None = None) -> int:
                     # Each unique CRG RTL module directory is generated ONCE using canonical pre-expansion spec
                     block_crg = crg
                     if crg.spec.config.instance_name and rtl_mod in raw_specs_by_mod:
-                        block_crg = analyze_crg(raw_specs_by_mod[rtl_mod])
+                        canonical = copy.deepcopy(raw_specs_by_mod[rtl_mod])
+                        canonical.config.instance_name = ""
+                        block_crg = analyze_crg(canonical)
                     total_written.extend(
-                        _generate_single_crg(block_crg, mod_dir, block_crg.spec.config.hier_instance, sub_lib_rel, args.run_peakrdl)
+                        _generate_single_crg(block_crg, mod_dir, block_crg.spec.config.hier_instance if args.legacy_sdc else "", sub_lib_rel, args.run_peakrdl, sdc_options)
                     )
 
-                ov_folder = "soc_overview" if not soc.is_partial else f"{soc.scope_name}_overview"
-                ov_dir = args.out_dir / ov_folder
                 filelist = write_full_soc_filelist(soc, ov_dir / "rtl", crg_lib_rel=sub_lib_rel)
                 total_written.extend([filelist, filelist.with_name(filelist.stem + "_abs.f")])
                 total_written.extend(write_full_soc_rdl(soc, ov_dir / "csr", run_peakrdl=args.run_peakrdl))
                 total_written.extend(write_full_soc_diagrams(soc, ov_dir / "diagram"))
-                total_written.extend(write_full_soc_sdcs(soc, ov_dir / "sdc"))
+                total_written.extend(write_full_soc_sdcs(soc, ov_dir / "sdc", **sdc_options))
                 total_written.extend(write_full_soc_constraints(soc, ov_dir / "constraints"))
-                total_written.extend(write_full_soc_overview(soc, ov_dir / "docs"))
+                total_written.extend(write_full_soc_overview(soc, ov_dir / "docs", legacy_sdc=args.legacy_sdc))
                 _log(f"[OK] Generated {len(total_written)} total files under '{args.out_dir}' (including {ov_folder}/).")
 
       if args.json_report:

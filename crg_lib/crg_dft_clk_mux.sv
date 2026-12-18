@@ -4,6 +4,9 @@
 //==============================================================================
 `include "crg_lib_defines.svh"
 
+`ifdef CRG_TECH_FPGA
+(* KEEP_HIERARCHY = "YES" *)
+`endif
 module crg_dft_clk_mux (
     input  logic clk0,
     input  logic clk1,
@@ -20,15 +23,22 @@ module crg_dft_clk_mux (
     );
 
 `elsif CRG_TECH_FPGA
-    BUFGMUX #(
-        .CLK_SEL_TYPE ("ASYNC")
+`ifdef CRG_FPGA_MUX_USE_BUFGMUX
+    // Static select or externally sequenced handover. Do not wait for a stopped input.
+    BUFGCTRL #(
+        .PRESELECT_I0 ("TRUE"),
+        .PRESELECT_I1 ("FALSE")
     ) u_mux_cell (
-        .I0 (clk0),
-        .I1 (clk1),
-        .S  (sel),
-        .O  (clk_out)
+        .I0 (clk0), .I1 (clk1),
+        .CE0 (1'b1), .CE1 (1'b1),
+        .IGNORE0 (1'b1), .IGNORE1 (1'b1),
+        .S0 (~sel), .S1 (sel),
+        .O (clk_out)
     );
 
+`else
+    assign clk_out = sel ? clk1 : clk0;
+`endif
 `else
     assign clk_out = sel ? clk1 : clk0;
 `endif

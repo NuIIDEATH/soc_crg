@@ -1,3 +1,10 @@
+// FPGA global clock resources are opt-in under CRG_TECH_FPGA.
+// CRG_FPGA_BUF_USE_BUFG selects a global buffer for anchor cells.
+// CRG_FPGA_ICG_USE_BUFGCE selects a dedicated enabled buffer.
+// CRG_FPGA_MUX_USE_BUFGMUX selects BUFGCTRL with both edge interlocks disabled.
+// Prefer a single top-level stage. Avoid cascaded observation muxes.
+// Change select only with quiescent inputs or an externally verified safe handover.
+// Select at most one technology backend. Never combine CRG_TECH_FPGA and CRG_TECH_ASIC_STD.
 `timescale 1ns/1ps
 //==============================================================================
 // File        : crg_lib_defines.svh

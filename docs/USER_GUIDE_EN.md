@@ -1,4 +1,4 @@
-# SoC CRG Automation Toolchain (V2.2.1) — User Guide
+# SoC CRG Automation Toolchain (V2.2.2) — User Guide
 
 > **Target Audience**: SoC Architects, RTL/DV Engineers, Synthesis/PnR/STA Backend Engineers, DFT Engineers, CDC/RDC Signoff Engineers, and Embedded Firmware (FW) Engineers.
 > **Core Architecture**: Zero-dependency Python Toolchain + 23-Module Silicon-Hardened `crg_lib` Primitive Library + Open-Source PeakRDL (SystemRDL 2.0).
@@ -11,9 +11,10 @@ Using a **3-Sheet workbook (`.xlsx`)** or **Git-friendly YAML (`.yaml`/`.yml`)**
 
 | Directory | Key Deliverables | Target Team & Purpose |
 | :--- | :--- | :--- |
+| `specs/` | `<mod>.yaml`, `<mod>.xlsx` | Parsed source snapshots under the output root for one block or inside the full or partial overview directory for stitched designs. |
 | `csr/` | `<mod>_csr.rdl`, `gen_csr.sh`, `soc_crg_top.rdl` | **RTL / DV / FW**: SystemRDL 2.0 CSR definitions (atomic `_SET`/`_CLR` triplets + cold/warm reset separation). Run PeakRDL to generate APB3 RTL, UVM RAL, C Headers, HTML docs, and IP-XACT. |
 | `rtl/` | `<mod>.sv`, `<mod>_clk_tree.sv`, `<mod>_rst_tree.sv`, `crg_filelist.f`, `crg_filelist_abs.f` | **RTL / DV / Synthesis**: Synthesizable SystemVerilog-2012 RTL featuring 1-bit toggle CDC handshakes, 4-mode CBC sequencers, phase-aligned divider groups, and DFT bypasses. |
-| `sdc/` | `<mod>_vc_cdc.sdc`, `<mod>_func.sdc`, `<mod>_mode_<m>.sdc`, `<mod>_top_integ.tcl` | **STA / Synthesis / PnR**: 100% Functional & DVFS Mode signoff (Track A pure static standard SDC 2.1 + Track B top-level integration Tcl; test clocks owned by the DFT flow). |
+| `sdc/` | `<mod>.sdc`, `<mod>_sdc_manifest.yaml`, `<mod>_vc_cdc.sdc` | Timing, integration metadata and structural analysis |
 | `constraints/` | `<mod>_dont_touch.tcl`, `<mod>_dft_nonscan.tcl`, `<mod>_dft_crg_case.tcl`, `<mod>_dft_handoff.yaml`, `<mod>_upf_handoff.yaml`, crossing checks and waiver templates | Protect hierarchy and clock anchors, configure CDC/RDC checks, and hand off DFT modes and power domains. |
 | `dv/` | `<mod>_sva.sv`, `<mod>_sva.f` | **DV / Formal**: Zero-intrusive `bind` SVA (10 assertion categories + coverage; opt-in via `+define+CRG_SVA_AUTO_BIND`, disabled by default; excluded from synthesis `crg_filelist.f`). |
 | `diagram/` | `<mod>_{clock,reset}_tree.{html,svg,drawio}` | **Architecture / Review**: Zero-CDN offline interactive schematic viewer (search, trace, async domain highlight), pure SVG, and editable XML. |
@@ -36,20 +37,31 @@ python3 tools/crg_gen.py <spec1.xlsx|yaml> [spec2.xlsx|yaml ...] [OPTIONS]
 | Input files (positional) | Required | One or more `.xlsx` / `.yaml` / `.yml` spec files. A single file enters **Standalone Mode**; multiple files or specs expanding `[SUB_CRGS]` / `[INSTANCES]` automatically enter **Multi-CRG Stitch Mode** (generating `soc_overview/` or `<scope>_overview/`). | Pass 1 file for block-level work; pass the top-level file (with `[SUB_CRGS]`) or multiple files for full-chip/subsystem stitching. |
 | `-o`, `--out-dir` | `output` | Root output directory. Standalone mode writes `csr/ rtl/ sdc/ ...` directly under it; Multi-CRG mode creates `<out-dir>/<module_name>/` per unique RTL module plus `<out-dir>/<scope>_overview/`. | Isolate builds by release or milestone (e.g., `-o build/crg_v2_1`). |
 | `--no-recurse` | Off | Disables automatic recursive expansion of `[SUB_CRGS]` mounted child specs. Only processes files explicitly passed on the CLI. | Use when checking or regenerating only a parent CRG block without triggering full-chip stitching. |
-| `--crg-lib-rel` | Auto (relative to `rtl/`) | Relative path to `crg_lib` written into `crg_filelist.f`. Multi-CRG mode automatically prepends `../` for sub-directories and `overview/rtl/`. | Adjust to match your repository depth so simulators/synthesizers can compile directly with `-f crg_filelist.f`. |
-| `--export-yaml <DIR>` | Disabled | Exports parsed top-level specs as clean, Git-diff-friendly `.yaml` SSOT files into `<DIR>`. | Edit the workbook for visual convenience, then export YAML to commit into Git for code review. |
-| `--export-xlsx <DIR>` | Disabled | Exports parsed specs back into formatted 3-Sheet `.xlsx` workbooks with native dropdowns, conditional gray-out, and hidden `_MC`/`_MD` formula engines. | Regenerate polished worksheets from YAML SSOT for cross-team architecture reviews. |
+| `--crg-lib-rel` | Auto (relative to `rtl/`) | Absolute or relative path to `crg_lib` written into `crg_filelist.f`. For relative paths only, multi-CRG mode prepends `../` for sub-directories and `overview/rtl/`. | Adjust to match your repository depth so simulators/synthesizers can compile directly with `-f crg_filelist.f`. |
+| `--export-specs` / `--no-export-specs` | On | Export both formats after validation. Check-only mode skips automatic exports. | Explicit format directories still apply with either opt-out. |
+| `--export-yaml <DIR>` | `specs/` | Exports root and recursively loaded child specs before temporary CLI overrides as clean, Git-diff-friendly `.yaml` SSOT files into `<DIR>`. | Edit the workbook for visual convenience, then export YAML to commit into Git for code review. |
+| `--export-xlsx <DIR>` | `specs/` | Recursively exports root and mounted source specs without CLI overrides into formatted 3-Sheet `.xlsx` workbooks with native dropdowns, conditional gray-out, and hidden `_MC`/`_MD` formula engines. | Regenerate polished worksheets from YAML SSOT for cross-team architecture reviews. |
 | `--run-peakrdl` | Off | Automatically invokes `peakrdl` (`csr/gen_csr.sh`) after generating `.rdl` files to produce `*_csr_pkg.sv`, `*_csr.sv`, UVM RAL, C headers, and HTML CSR docs. | Enable in CI or local RTL/DV builds once PeakRDL is installed (`pip install peakrdl peakrdl-regblock peakrdl-uvm peakrdl-cheader peakrdl-html`). |
 | `--mux-policy` | `""` | Overrides MUX STA policy: `LOCK_MAX` / `LOCK_FIRST` / `EXPAND` overrides `CONFIG.default_mux_policy` for blank MUX rows; `FORCE_*` overrides **all** MUX rows. | Use `FORCE_LOCK_MAX` for fast early-stage synthesis/STA closure; use `EXPAND` (default) for signoff. |
-| `--check-only` | Off | Runs full single-block and cross-CRG DRC validation without writing any output files. Exits with code `0` on pass, `1` on error. | Ideal for Git pre-commit hooks and CI pull-request gates. |
+| `--check-only` | Off | Runs full single-block and cross-CRG DRC validation without writing files unless a format-specific export directory is supplied. Exits with code `0` on pass, `1` on error. | Ideal for Git pre-commit hooks and CI pull-request gates. |
 | `--json-report` | Off | Emits pure structured JSON (`{"status","errors","warnings"}`) to `stdout` (diagnostic logs go to `stderr`). | Machine-readable feedback for LLM Agents / CI pipelines. |
 | `--print-contract` | Off | Prints [CRG_LLM_YAML_CONTRACT.md](CRG_LLM_YAML_CONTRACT.md) path and full YAML schema contract and exits. | One-shot schema & enum discovery for AI Agents. |
 | `--init-yaml <OUT>` | `None` | Writes a minimal valid CRG YAML SSOT template that passes `--check-only` and exits. | Scaffolding starting point for new CRG blocks. |
-| `--hier <PATH>` | `None` | Overrides the hierarchy prefix for Standalone Mode SDC/constraints. Pass `--hier ""` to generate bare top-level port SDCs (`[get_ports ...]`). | Pass `--hier ""` for standalone block synthesis/STA; omit (uses `hier_instance`) when targeting a container netlist. |
+| `--cdc-constraint-mode` | layered | layered / strict-async |
+| `--strict-async-groups` | — | strict-async |
+| `--cdc-default-max-delay` | 20.0 ns | Layer 1 |
+| `--cdc-strict-audit` | — | Layer 1 = 0 ns |
+| `--cdc-sync-margin` | 0.8 | 0 < margin ≤ 1 |
+| `--cdc-target-flow` | asic | asic / fpga |
+| `--emit-manifest / --no-emit-manifest` | on | SDC YAML |
+| `--legacy-sdc` | off | Separate mode files |
+| `--hier <PATH>` | — | Single-block companion scripts default to the bare block even with `block_hier`. Legacy scripts retain the configured instance. Set CRG_HIER at load time for portable SDC integration. |
 
 > **IR ABI Drift Audit**: `python3 tools/crg_diff.py old_ir.yaml new_ir.yaml [--fail-on-breaking] [--json]` compares both `crg_block_ir` and `soc_full_crg_ir` snapshots, classifying changes into `BREAKING` vs `NON-BREAKING`.
 
 ---
+
+Each explicit export directory overrides only that format. A snapshot reflects the source before temporary CLI overrides. Recursive exports update `spec_file` links by format. With `--no-recurse`, only the current level is exported and its child references stay unchanged. Automatic exports skip source paths. Explicit destinations can overwrite originals. Keep YAML for `hw_clk_ack` and active-high reset outputs, which the workbook omits with a warning.
 
 ## 3. Specification Guide (3-Sheet XLSX & YAML SSOT)
 
@@ -58,19 +70,20 @@ python3 tools/crg_gen.py <spec1.xlsx|yaml> [spec2.xlsx|yaml ...] [OPTIONS]
 * **`[CONFIG]`**: Global module and feature settings.
   * `crg_role`: `TOP` (full-chip root) or `SUBSYS` (subsystem CRG; triggers **Partial Stitch** if stitched without a `TOP` CRG).
   * `block_hier` / `crg_hier`: Physical container path inside the block and the CRG instance name (combined as `hier_instance`).
-  * `apb_base_addr` / `apb_addr_width`: 4-byte aligned APB base address and aperture width (`8..20` bits). Note: In `[SUB_CRGS]`, parent `APB Offset` and child `apb_base_addr` are **additive** (recommended: set child `apb_base_addr = 0x0` and manage base addresses centrally in parent `[SUB_CRGS]`).
+  * `apb_base_addr` / `apb_addr_width`: naturally aligned APB base address and aperture width (`8..20` bits). Note: In `[SUB_CRGS]`, parent `APB Offset` and child `apb_base_addr` are **additive** (recommended: set child `apb_base_addr = 0x0` and manage base addresses centrally in parent `[SUB_CRGS]`).
   * `dft_occ_mode`:
     * `PLACEHOLDER` (default) instantiates `crg_occ_stub` for in-place replacement during OCC insertion.
     * `INTERNAL`: Instantiates the behavioral/macro `crg_occ` primitive with scan chain ports (`dft_occ_si`/`so`).
     * `EXTERNAL`: Instantiates a plain `crg_clk_buf`; OCCs are inserted externally outside the CRG.
   * `default_mux_policy`: Default STA policy for MUXes with a blank `MUX Policy` (`EXPAND` | `LOCK_MAX` | `LOCK_FIRST`).
   * `auto_clk_anchor`: `Y` *(Default)* automatically inserts `size_only` `crg_clk_buf` anchors on `DIV`, `INV`, `SYNC_DIV`, and exported/expanded `MUX` outputs to immunize SDC pins against synthesis flattening.
+  * `cdc_constraint_mode` and `cdc_target_flow` default to `layered` and `asic`. The default ceiling `cdc_default_max_delay` is 20 ns and the default handshake fraction `cdc_sync_margin` is 0.8.
   * `cdc_sync_stages`: Global `crg_cdc_sync` synchronizer depth (`2..4`, default `2`), automatically propagated to RTL and CDC/RDC scripts.
   * `enable_clk_en_status` / `enable_rst_status`: `Y` *(Default)* auto-generates paired 4-byte RO `CLK_EN_STATUS_<SUBSYS>` and `RST_STATUS_<SUBSYS>` registers immediately after each `CLK_EN_<SUBSYS>` / `SW_RST_<SUBSYS>` triplet with 1:1 bit/field/ECO-lock parity (1-cycle settled FF Q-pin in target clock/CBC domain + `crg_cdc_sync` into APB; `RST_STATUS` always reports `1=Deasserted/Running, 0=In Reset`).
   * `export_hw_status`: `Y` *(Default `N`)* exports PMU/GIC hardware status pins (`hw_pll_lock_*`, `hw_cbc_busy_*`, `hw_rst_cause_*`) at the CRG top level.
 * **`[CLK_SOURCES]`**: Root clock inputs (`OSC`, `PLL`, `LOCAL_PLL`, `TOP_IN`, `PAD`, `SCAN`).
   * `Lock Gate` (`Y`/`N`): For `PLL`/`LOCAL_PLL`, `Y` inserts `crg_pll_gate` (lock-synchronized gating + dead-clock fallback); `N` inserts a lightweight `u_dft_pll_bypass_*` MUX for Stuck-At scan bypass.
-  * `Source Pin`: Optional `create_clock` target override (blank = default port/CRG pin; `i_clk` = top port; `u_pll/OUT` = macro pin; `CRG_PIN` = force CRG boundary pin).
+  * `Source Pin`: Standalone portable timing uses the named input port. During integration a macro pin is relative to `CRG_BLK_HIER`, which defaults to the parent of `CRG_HIER`. Read newly created roots from `::CRG_INTERNAL_ROOT_CLKS(<prefix><port>)`. Stitched target overrides (blank = default port/CRG pin; `i_clk` = top port; `u_pll/OUT` = macro pin; `CRG_PIN` = force CRG boundary pin).
 * **`[RST_SOURCES]`**: Root reset inputs (`POR`, `WDT`, `SW_GLB`, `EXT`, `DBG`, `TOP_IN`). Non-`POR`/`TOP_IN` sources are automatically recorded by `crg_rst_cause` (cold-POR sticky latch); `WDT`/`DBG` sources also get software mask bits in `RST_MASK`.
 * **`[MODES]`**: Up to 8 Operating Modes / DVFS voltage corners (e.g., `LP`, `NOM`, `TURBO`). `Sub Modes` maps parent modes to child CRG modes (e.g., `cpu=NOM, npu=TURBO`).
 * **`[SUB_CRGS]` & `[INSTANCES]`**: Recursive hierarchical sub-CRG mounting (`[SUB_CRGS]`) and 1-RTL-to-N-instance reuse (`[INSTANCES]`) with per-instance `Port Map` aliasing (`local_port=src_crg:src_sig`).
@@ -84,6 +97,7 @@ Each row is automatically lowered into atomic hardware stages in strict tapeout 
   * `SYNC_ICG` / `SYNC_50DUTY`: Phase-aligned synchronous divider group (requires `Sync Group` name; updates atomically at the LCM wrap boundary).
   * `CLKEN` / `CLKEN_ALIGN`: 1-cycle synchronous enable pulse (no generated clock tree; preserves the `/N` pulse interval in At-Speed capture to protect N-cycle MCPs).
   * `INV`: 180-degree balanced clock inverter.
+* **`Async Group`** overrides require a clock-generating stage. Locked MUXes, gates, buffers and OCCs inherit the upstream domain.
 * **`ICG Mode`**: `NONE`, `FIXED_ON`, `SW_ON` / `SW_OFF` (boot 1/0, atomic `_SET`/`_CLR` + RO `CLK_EN_STATUS_*` CSRs), or `SW_ON_HW` / `SW_OFF_HW` (exposes `hw_clk_req_<ch>`). Optional YAML `hw_clk_ack: true` exports a synchronized `hw_clk_ack_<ch>` port.
 * **`DFT OCC`**: `Y` inserts an At-Speed OCC at the channel output (after MUX & DIV).
 * **`Reg Offset`**: Optional ECO lock: `0x0040` (register offset), `bit:5` (bit position in `CLK_EN_<SUBSYS>`), or `0x0040, bit:5`.
@@ -122,23 +136,70 @@ verilator --lint-only -Wall -f build/crg/soc_overview/rtl/soc_full_crg_filelist_
 ```
 *Note*: Behavioral `crg_lib` requires no macro defines for simulation. For ASIC gate-level synthesis, pass `+define+CRG_TECH_ASIC_STD`.
 
-### 4.3 STA / Synthesis / PnR (Track A vs. Track B)
-* **Track A (Standalone Block or Full-Chip Static Signoff)**: Directly consume pure standard SDC 2.1 files:
-  ```tcl
-  read_sdc sdc/soc_full_func.sdc
-  # Or for MMMC Operating Modes (identical clock names):
-  read_sdc sdc/soc_full_mode_turbo.sdc
-  # Preserve CRG leaf cells, anchor boundaries, CTS skew groups & ignore pins:
-  source constraints/soc_full_dont_touch.tcl
-  ```
-* **Track B (Top-Level Integration with External / 3rd-Party Subsystems)**: Dynamically detects existing upstream clocks on `TOP_IN` pins and defers cross-domain async grouping:
-  ```tcl
-  source sdc/subsys_crg_top_integ.tcl
-  apply_subsys_crg_sdc -hier u_soc/u_subsys -mode NOM -defer_async_groups
-  apply_crg_deferred_async_groups
-  ```
+During at-speed capture and MBIST, the divider starts at `div_default`. A standalone programmable DIV with minimum ratio 1 uses bypass. MBIST retains functional APB clocking with the scan clock parked.
+
+### 4.3 Single-file timing integration
+
+Load `<mod>.sdc` or `soc_full.sdc` once per scenario. Leave `CRG_HIER` empty for standalone use. Set `CRG_MODE` before loading to select an operating point. The highest level creates root clocks, groups, hold exemptions and default delay ceilings. Standalone blocks use zero ns boundary budgets for reset, APB, DFT, request, status and clock-enable data signals. Review these against real interface requirements.
+
+For integration, create the upstream clocks first. Supply each external clock input with a list of clock names and the shortest period in ns. Internal PLLs default to their local targets. Use a unique prefix per instance.
+
+```tcl
+set CRG_HIER u_cpu_sub/u_cpu_crg
+set CRG_CLK_PREFIX cpu0_
+set CRG_IN_CLKS(osc_24m_buf) {osc_24m}
+set CRG_IN_PERIOD(osc_24m_buf) 41.6667
+set CRG_IN_CLKS(clk_sys_root) {pll_sys}
+set CRG_IN_PERIOD(clk_sys_root) 0.833333
+set CRG_IN_CLKS(clk_sys_div4) {clk_sys_div4}
+set CRG_IN_PERIOD(clk_sys_div4) 3.333333
+# LOCAL_PLL uses its internal clock target unless explicitly overridden.
+set CRG_SYNC_PAIRS {{clk_sys_root clk_sys_div4}}
+set CRG_DFT_MODE 0
+read_sdc [file join $CRG_SDC_DIR cpu_subsys_crg.sdc]
+set child_clocks $::CRG_OUT_CLKS(cpu0_clk_cpu_core0)
+```
+
+Pass `child_clocks` and its shortest period to the next instance. Refresh the input arrays and synchronous pairs before each load. Exported clocks persist across instances. `CRG_SYNC_PAIRS` accepts input port pairs in either order. `CRG_DFT_MODE=1` skips functional case analysis, propagation stops and internal CDC bounds. Hardware requests accept optional launch clock lists and periods in integrated designs.
+
+`--emit-manifest` writes a version 1.0 functional clock manifest by default. Use `--no-emit-manifest` to disable it or `--legacy-sdc` for the split-file interface. A cell exception also affects synchronous capture alternatives on the same register. The generator preserves synchronous timing for such mixed endpoints and emits a comment. Check asynchronous budgets in a mode that selects a single MUX branch.
+
+#### Inline CDC timing and hierarchy checks
+
+Set `CRG_SDC_DIR` and `CRG_CONSTRAINT_DIR` to absolute paths accessible to every worker. The crossing scripts resolve SDC paths from their own location unless overridden. Load `*_vc_spyglass.tcl` once after elaboration and before the first check. Enable both crossing analyses before reading RTL. Confirm each reset ordering assumption against the system reset protocol.
+
+Read one functional or mode SDC per timing scenario. CLI options override YAML `config` and workbook settings. The stitched view uses the TOP settings, or the first CLI input (`entry_crg_id`) for a partial stitch without TOP. Each block retains its own synchronizer depth.
+
+| CLI | Configuration key | Behavior |
+| --- | --- | --- |
+| `--cdc-constraint-mode` | `cdc_constraint_mode` | `layered` enables `-allow_paths` for ASIC timing. `strict-async` delegates delay constraints to the integrator. |
+| `--cdc-default-max-delay` | `cdc_default_max_delay` | The ceiling is 20 ns in both directions. Use 0 or `--cdc-strict-audit` to expose paths without tighter exceptions. |
+| `--cdc-sync-margin` | `cdc_sync_margin` | The handshake fraction defaults to 0.8 and must be in (0, 1]. |
+| `--cdc-target-flow` | `cdc_target_flow` | `asic` uses `-ignore_clock_latency` with hold exemptions. `fpga` uses `-datapath_only` and omits those exemptions. |
+
+The single-bit bound is the shorter clock period. Divider, clock-enable and synchronous group buses use `cdc_sync_margin × (cdc_sync_stages − 1) × destination period`. Each mode resolves its active clocks. Same-domain and exclusive pairs retain their timing relationships. Standalone primary inputs receive no tight endpoint budget. Structural analysis reads `*_vc_cdc.sdc` with plain asynchronous groups.
+
+Older placement flows before v21.x may count clock latency. Upgrade or use `--strict-async-groups` with physical constraints. After mapping, inspect `report_exceptions -ignored`, path segmentation, asynchronous hold violations and actual paths from every shadow register to its load register.
+
+Before `compare_block_to_top`, compare generated clock source pins, reset input delays (0 ns) and the virtual reset clock period (100 ns). Internally connected resets cease to be boundary inputs. Never apply `set_output_delay` to clock outputs such as `clk_*_o` (`CLK_0026`).
+
+Hierarchical generated clocks and case analysis can trigger `HIER_001`. Verify `ungroup_ok=false`, `boundary_opto=false` and the mapped clock anchor before granting an object-specific waiver.
+
+```tcl
+# create_waiver -rule HIER_001 -objects [get_pins u_top_crg/u_clk_tree/u_anchor_clk_sys_root/clk_out]
+```
+
+Use the standalone CTS script when only skew groups and ignore pins are needed. It detects the available interface. Avoid creating the same groups twice in one scenario.
+
+When loading blocks individually, check `::CRG_OUT_CLKS` for each mode before passing the clocks to the next block. If all allowed parents are off, the export may be empty or absent. Clear stale mappings and omit a fully stopped child. Use the stitched mode view if other child clocks remain active. An empty `CRG_IN_CLKS` is invalid.
+
+In layered FPGA timing, `-datapath_only` covers asynchronous clock pairs. Only exclusive groups and the virtual reset group remain. Use a Tcl reader for the generated control flow.
 
 ### 4.4 DFT handoff
+
+During MBIST, asserting `dft_rst_n=0` also resets the lock qualification chain through `por_rst_dft_n`. Outputs of `crg_pll_gate` may stop. Stop issuing transactions first. Keep the reference and PLL running, release reset and wait for lock synchronization and gate reopening before starting the memory test. Use an independent clock for the wait.
+
+For emulation, verify odd dividers, both-edge logic and low-level gate latches against the target clock model. Check duty cycle, pulse count and half-cycle timing after conversion.
 Use `dft_occ_mode = PLACEHOLDER` for downstream OCC insertion. The DFT flow defines test clocks. The generator omits scan SDC files.
 1. Read `constraints/<scope>_dft_handoff.yaml` for OCC insertion points, 6-mode control port truth tables (including `MBIST`), and reset bypass maps.
 2. Source `constraints/<scope>_dft_nonscan.tcl` (keeps `u_csr` scannable; excludes all clock/reset/sync/CBC/cause flops).
@@ -151,6 +212,7 @@ Save the unfiltered report and review each waiver by instance before applying it
 
 ### 4.6 Embedded Firmware (FW)
 * Run `soc_overview/csr/gen_soc_csr.sh` to generate flat chip-wide C headers (`--explode-top --instantiate`).
+* Allow one APB cycle after `_SET` or `_CLR` before reading the main register, then poll settled status. After synchronized POR release, reset causes are masked for `RST_SYNC_STAGES + SYNC_STAGES` cycles.
 * Follow the tailored, copy-pasteable bring-up sequences in `docs/<mod>_spec.md` (atomic `_SET`/`_CLR` gating + `CLK_EN_STATUS_*` settled polling, `MUX_STATUS_*.switch_busy` polling, `SYNC_DIV_CTRL_*` atomic updates, and `CBC_STATUS` / `RST_STATUS_*` polling).
 
 ---

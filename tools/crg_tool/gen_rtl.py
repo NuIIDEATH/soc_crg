@@ -267,6 +267,8 @@ def _rst_tree_reg_fields(crg: AnalyzedCrg) -> list[RegField]:
     fields: list[RegField] = []
     for r in crg.registers:
         for f in r.fields:
+            if f.kind == "RST_MASK" and not any(src.name == f.target_node for src in crg.rst_mask_sources):
+                continue
             if f.kind in {"SW_RST_N", "RST_MASK"}:
                 fields.append(f)
             elif f.kind == "ICG_EN" and f.target_node in crg.cbc_by_clk:
@@ -353,6 +355,8 @@ def _emit_sync_div_group_inst(
     lines.extend(
         [
             "    crg_sync_div_grp #(",
+            f"        .IS_DYNAMIC (1'b{int(grp.has_dynamic)}),",
+            f"        .HAS_HW_REQ (1'b{int(any(m.hw_cg for m in grp.members))}),",
             f"        .NUM_CH            ({nch}),",
             f"        .DIV_W             ({dw}),",
             f"        .MODE_ICG          ({mode_icg_lit}),",
@@ -402,6 +406,20 @@ def _emit_sync_div_group_inst(
     return lines
 
 
+def _rst_inputs(crg):
+    used = {p for rn in crg.spec.rst_nodes for p in rn.parents}
+    if crg.cbc_bindings:
+        used.add(crg.spec.config.por_rst_name)
+    return [r for r in crg.spec.rst_sources if r.name in used]
+
+
+def _ref_only(crg, src):
+    return (src.src_type in {"OSC", "PAD"} and src.name != crg.spec.config.dft_scan_clk
+            and not any(src.name in n.parents for n in crg.spec.clk_nodes)
+            and src.name not in _top_scan_safe_src_map(crg)
+            and src.name not in crg.clk_obs_sources)
+
+
 def generate_clk_tree_sv(crg: AnalyzedCrg) -> str:
     cfg = crg.spec.config
     mod = f"{cfg.module_name}_clk_tree"
@@ -417,7 +435,7 @@ def generate_clk_tree_sv(crg: AnalyzedCrg) -> str:
     unlocked_pll_names = {s.name for s in unlocked_plls}
     scan_bypass_srcs = [
         s for s in crg.spec.clk_sources
-        if s.src_type in {"OSC", "PAD"} and s.name != cfg.dft_scan_clk
+        if s.src_type in {"OSC", "PAD"} and s.name != cfg.dft_scan_clk and not _ref_only(crg, s)
     ]
     scan_bypass_names = {s.name for s in scan_bypass_srcs}
     rst_safe_src_map = _top_scan_safe_src_map(crg)
@@ -428,6 +446,8 @@ def generate_clk_tree_sv(crg: AnalyzedCrg) -> str:
 
     ports: list[str] = []
     for src in crg.spec.clk_sources:
+        if _ref_only(crg, src):
+            continue
         ports.append(f"    input  logic        {src.name}")
         if src.has_lock:
             ports.append(f"    input  logic        {src.name}_lock")
@@ -668,6 +688,19 @@ def generate_clk_tree_sv(crg: AnalyzedCrg) -> str:
             return f"{p}_scan_safe"
         return p
 
+    # Preserve externally visible PLL status even if the gated clock has no loads.
+    consumed = {p for n in crg.spec.clk_nodes for p in n.parents}
+    consumed.update(rst_safe_src_map)
+    consumed.update(crg.clk_obs_sources)
+    for src in crg.spec.clk_sources:
+        if src.src_type in {"PLL", "LOCAL_PLL", "TOP_IN"} and src.name not in consumed:
+            lines.extend([
+                "    /* verilator lint_off UNUSEDSIGNAL */",
+                f"    logic unused_source_{src.name};",
+                f"    assign unused_source_{src.name} = {_p_net(src.name)};",
+                "    /* verilator lint_on UNUSEDSIGNAL */",
+            ])
+
     last_subsys = None
     emitted_sync_grps: set[str] = set()
     occ_nodes_ordered = [c for c in crg.clk_topo_order if crg.clk_nodes_map[c].cell_type == "OCC"]
@@ -780,6 +813,7 @@ def generate_clk_tree_sv(crg: AnalyzedCrg) -> str:
                 lines.extend(
                     [
                         "    crg_icg_sync #(",
+                        f"        .HAS_HW_REQ (1'b{int(node.hw_cg)}),",
                         f"        .DEFAULT_EN      (1'b{node.default_en}),",
                         f"        .SYNC_STAGES     ({cfg.cdc_sync_stages}),",
                         f"        .RST_SYNC_STAGES ({cfg.default_rst_sync_stages})",
@@ -865,6 +899,8 @@ def generate_clk_tree_sv(crg: AnalyzedCrg) -> str:
             lines.extend(
                 [
                     "    crg_clken_gen #(",
+                    f"        .IS_DYNAMIC (1'b{int(node.sw_ctrl)}),",
+                    f"        .HAS_HW_REQ (1'b{int(node.hw_cg)}),",
                     f"        .DIV_W        ({dw}),",
                     f"        .MIN_DIV      ({node.div_min}),",
                     f"        .MAX_DIV      ({node.div_max}),",
@@ -966,7 +1002,7 @@ def generate_clk_tree_sv(crg: AnalyzedCrg) -> str:
                 )
             act_sig = f"mux_active_sel_{cname}" if has_st else f"unused_act_{cname}"
             dead_clr_terms = [
-                (f"(~pll_lock_sync_{p})" if (idx > 0 and p in locked_names) else "1'b0")
+                (f"pll_lock_sync_{p}" if (idx > 0 and p in locked_names) else "1'b1")
                 for idx, p in enumerate(node.parents)
             ]
             dead_clr_vec = "{ " + ", ".join(reversed(dead_clr_terms)) + " }"
@@ -976,6 +1012,7 @@ def generate_clk_tree_sv(crg: AnalyzedCrg) -> str:
                     "    crg_clk_mux_n #(",
                     f"        .NUM_CLK         ({n_clk}),",
                     f"        .GLITCH_FREE     ({gf}),",
+                    "        .DEAD_ACTIVE_LOW (1'b1),",
                     f"        .DFT_ATSPEED_SEL ({atspeed_idx}),",
                     f"        .SYNC_STAGES     ({cfg.cdc_sync_stages}),",
                     f"        .RST_SYNC_STAGES ({cfg.default_rst_sync_stages})",
@@ -1055,7 +1092,7 @@ def generate_rst_tree_sv(crg: AnalyzedCrg) -> str:
     hw_req_wires = _rst_tree_hw_req_wires(crg)
 
     ports: list[str] = []
-    for src in crg.spec.rst_sources:
+    for src in _rst_inputs(crg):
         ports.append(f"    input  logic {src.name}")
     for cname in req_clks:
         ports.append(f"    input  logic {cname}")
@@ -1101,6 +1138,14 @@ def generate_rst_tree_sv(crg: AnalyzedCrg) -> str:
         "    // Normalize active-high reset sources to active-low internal nets",
     ]
 
+    if not any(r.dft_bypass for r in crg.spec.rst_nodes):
+        lines.extend([
+            "    /* verilator lint_off UNUSEDSIGNAL */",
+            "    logic unused_test_reset;",
+            f"    assign unused_test_reset = {cfg.dft_rst_bypass} | {cfg.dft_rst_n};",
+            "    /* verilator lint_on UNUSEDSIGNAL */",
+        ])
+
     def _emit_rst_and_tree(inst_prefix: str, net_prefix: str, in_terms: list[str]) -> str:
         if len(in_terms) == 1:
             return in_terms[0]
@@ -1135,7 +1180,7 @@ def generate_rst_tree_sv(crg: AnalyzedCrg) -> str:
 
     maskable_names = {s.name for s in crg.rst_mask_sources}
     norm_src_wire: dict[str, str] = {}
-    for src in crg.spec.rst_sources:
+    for src in _rst_inputs(crg):
         if src.active_low:
             base_w = src.name
         else:
@@ -1229,6 +1274,7 @@ def generate_rst_tree_sv(crg: AnalyzedCrg) -> str:
             lines.extend(
                 [
                     "    crg_cbc #(",
+                    f"        .HAS_HW_REQ (1'b{int(any(crg.clk_nodes_map[n].hw_cg for n in cb.gated_clks))}),",
                     f"        .PRE_CYC     ({cb.pre_cycles}),",
                     f"        .HOLD_CYC    ({cb.hold_cycles}),",
                     f"        .POST_CYC    ({cb.post_cycles}),",
@@ -1677,6 +1723,53 @@ def collect_top_ports(crg: AnalyzedCrg) -> list[TopPortSpec]:
     return ports
 
 
+ASYNC_RO_KINDS = {"PLL_LOCK", "MUX_ACT", "DIV_BUSY", "SYNC_DIV_BUSY", "CBC_BUSY", "CLK_EN_STAT", "RST_STAT"}
+
+
+@dataclass
+class _ApbResetPlan:
+    apb: str
+    external: bool
+    warm_resync: bool
+    por_sync: bool
+    cold_targets: set[str]
+    cold_status: set[str]
+    cold_cbc: set[str]
+
+    @property
+    def toggle(self) -> str:
+        return "por_rst_apb_sync_n" if self.por_sync else self.apb
+
+
+def _apb_reset_plan(crg: AnalyzedCrg) -> _ApbResetPlan:
+    """Select the same reset nets for RTL and its bound assertions."""
+    cfg = crg.spec.config
+    node = cfg.apb_rst_name in crg.rst_nodes_map
+    external = not node and cfg.apb_rst_name in crg.rst_sources_map and cfg.apb_rst_name != cfg.por_rst_name
+    warm = (node or external) and cfg.apb_rst_name != cfg.por_rst_name
+    apb = cfg.apb_rst_name if node else ("apb_rst_src_sync_n" if external else "por_rst_apb_sync_n")
+    # A single CBC_STATUS word can contain both retained and warm channels.
+    cold_cbc = {f.target_node for r in crg.registers if r.cold_reset
+                for f in r.fields if f.kind in {"CBC_BUSY", "SW_RST_N"}}
+    cold_status = set()
+    cold_targets = set()
+    targets = set()
+    for reg in crg.registers:
+        for field in reg.fields:
+            if not field.signal_name:
+                continue
+            if field.kind in ASYNC_RO_KINDS:
+                if reg.cold_reset or field.kind == "PLL_LOCK" or (field.kind == "CBC_BUSY" and field.target_node in cold_cbc):
+                    cold_status.add(field.signal_name)
+            elif field.kind == "SYNC_DIV_UPD" or (field.kind == "DIV_RATIO" and field.swmod):
+                targets.add(field.target_node)
+                if reg.cold_reset:
+                    cold_targets.add(field.target_node)
+    resync = warm and bool(targets - cold_targets)
+    por_sync = has_cold_csr_regs(crg) or resync or bool(cold_status) or not warm
+    return _ApbResetPlan(apb, external, resync, por_sync, cold_targets, cold_status, cold_cbc)
+
+
 def generate_top_sv(crg: AnalyzedCrg) -> str:
     cfg = crg.spec.config
     mod = cfg.module_name
@@ -1760,7 +1853,6 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
             lines.append(f"    logic [{width-1:2d}:0] {sig};")
 
     # All single-bit/1-hot async RO statuses synced cleanly via crg_cdc_sync (zero multi-bit CDC!)
-    ASYNC_RO_KINDS = {"PLL_LOCK", "MUX_ACT", "DIV_BUSY", "SYNC_DIV_BUSY", "CBC_BUSY", "CLK_EN_STAT", "RST_STAT"}
     async_ro_fields: list[RegField] = []
     mux_sel_fields: list[tuple[RegField, bool]] = []
     mux_busy_fields: list[RegField] = []
@@ -1774,6 +1866,9 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
             if f.kind == "DIV_CURR":
                 continue
             _decl(f.signal_name, f.width)
+            if f.kind == "RST_MASK" and f not in rst_reg_fields:
+                lines.append(f"    /* verilator lint_off UNUSEDSIGNAL */ logic unused_{f.signal_name}; /* verilator lint_on UNUSEDSIGNAL */")
+                lines.append(f"    assign unused_{f.signal_name} = {f.signal_name};")
             if f.kind in ASYNC_RO_KINDS:
                 async_ro_fields.append(f)
                 _decl(f"{f.signal_name}_apb_sync", f.width)
@@ -1838,21 +1933,10 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
             stk_occ.extend(cn_c.parents)
         return False
 
-    apb_rst_is_node = cfg.apb_rst_name in crg.rst_nodes_map
-    apb_rst_is_ext_src = (
-        not apb_rst_is_node
-        and cfg.apb_rst_name in crg.rst_sources_map
-        and cfg.apb_rst_name != cfg.por_rst_name
-    )
-    has_warm_apb_rst = (apb_rst_is_node or apb_rst_is_ext_src) and (cfg.apb_rst_name != cfg.por_rst_name)
-    need_warm_resync = bool((div_ratio_swmod_fields or sync_upd_fields) and has_warm_apb_rst)
-    need_por_apb_sync = use_cold_csr or need_warm_resync or (not has_warm_apb_rst)
-    if apb_rst_is_node:
-        apb_rst_eff = cfg.apb_rst_name
-    elif apb_rst_is_ext_src:
-        apb_rst_eff = "apb_rst_src_sync_n"
-    else:
-        apb_rst_eff = "por_rst_apb_sync_n"
+    resets = _apb_reset_plan(crg)
+    apb_rst_eff = resets.apb
+    need_warm_resync = resets.warm_resync
+    cold_targets = resets.cold_targets
 
     lines.extend(
         [
@@ -1884,7 +1968,7 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
                 "    crg_dft_clk_mux u_dft_apb_clk_mux (",
                 f"        .clk0    ({apb_clk_raw}),",
                 f"        .clk1    ({cfg.dft_scan_clk}),",
-                f"        .sel     ({cfg.dft_scan_mode}),",
+                f"        .sel     ({cfg.dft_scan_mode} & ~crg_mbist_mode),",
                 "        .clk_out (apb_clk_scan_safe)",
                 "    );",
             ]
@@ -1893,7 +1977,7 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
     else:
         apb_clk_eff = apb_clk_raw
 
-    if need_por_apb_sync:
+    if resets.por_sync:
         lines.extend(
             [
                 "    logic por_rst_apb_sync_n;",
@@ -1901,12 +1985,12 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
                 f"        .clk            ({apb_clk_eff}),",
                 f"        .rst_in_n       ({cfg.por_rst_name}),",
                 f"        .dft_rst_n      ({cfg.dft_rst_n}),",
-                f"        .dft_rst_bypass ({cfg.dft_rst_bypass} | {cfg.dft_scan_mode}),",
+                f"        .dft_rst_bypass (crg_test_rst_bypass),",
                 "        .rst_out_n      (por_rst_apb_sync_n)",
                 "    );",
             ]
         )
-    if apb_rst_is_ext_src:
+    if resets.external:
         apb_rsrc = crg.rst_sources_map[cfg.apb_rst_name]
         apb_rst_raw_n = cfg.apb_rst_name if apb_rsrc.active_low else f"~{cfg.apb_rst_name}"
         lines.extend(
@@ -1916,7 +2000,7 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
                 f"        .clk            ({apb_clk_eff}),",
                 f"        .rst_in_n       ({apb_rst_raw_n}),",
                 f"        .dft_rst_n      ({cfg.dft_rst_n}),",
-                f"        .dft_rst_bypass ({cfg.dft_rst_bypass} | {cfg.dft_scan_mode}),",
+                f"        .dft_rst_bypass (crg_test_rst_bypass),",
                 "        .rst_out_n      (apb_rst_src_sync_n)",
                 "    );",
             ]
@@ -1933,6 +2017,7 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
             ]
         )
         for f in async_ro_fields:
+            status_rst = "por_rst_apb_sync_n" if f.signal_name in resets.cold_status else apb_rst_eff
             lines.extend(
                 [
                     "    crg_cdc_sync #(",
@@ -1941,7 +2026,7 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
                     f"        .RESET_VAL   ({f.width}'d{f.reset_val})",
                     f"    ) u_sync_{f.signal_name} (",
                     f"        .clk     ({apb_clk_eff}),",
-                    f"        .rst_n   ({apb_rst_eff}),",
+                    f"        .rst_n   ({status_rst}),",
                     f"        .d_async ({f.signal_name}),",
                     f"        .q_sync  ({f.signal_name}_apb_sync)",
                     "    );",
@@ -1950,6 +2035,7 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
         for cb in crg.cbc_bindings:
             rn = crg.rst_nodes_map.get(cb.rst_node)
             if rn is not None and rn.sw_ctrl:
+                status_rst = "por_rst_apb_sync_n" if cb.rst_node in resets.cold_cbc else apb_rst_eff
                 lines.extend(
                     [
                         f"    logic cbc_sw_ack_{cb.rst_node};",
@@ -1957,7 +2043,7 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
                         f"    crg_cdc_sync #(.WIDTH(1), .SYNC_STAGES({cfg.cdc_sync_stages}), .RESET_VAL(1'b0)) "
                         f"u_sync_cbc_sw_ack_{cb.rst_node} (",
                         f"        .clk     ({apb_clk_eff}),",
-                        f"        .rst_n   ({apb_rst_eff}),",
+                        f"        .rst_n   ({status_rst}),",
                         f"        .d_async (cbc_sw_ack_{cb.rst_node}),",
                         f"        .q_sync  (cbc_sw_ack_{cb.rst_node}_apb_sync)",
                         "    );",
@@ -1972,6 +2058,10 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
         for f, is_cold_mux in mux_sel_fields:
             cname = f.target_node
             n_clk = len(crg.clk_nodes_map[cname].parents)
+            decode = f"({n_clk}'d1 << {f.signal_name})"
+            if n_clk < (1 << f.width):
+                decode = f"({f.signal_name} < {f.width}'d{n_clk}) ? {decode} : {n_clk}'d1"
+            lines.append(f"    wire [{n_clk-1}:0] mux_sel_1hot_next_{cname} = {decode};")
             mux_rst = "por_rst_apb_sync_n" if (is_cold_mux and use_cold_csr) else apb_rst_eff
             lines.extend(
                 [
@@ -1980,7 +2070,7 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
                     f"        if (!{mux_rst}) begin",
                     f"            mux_sel_1hot_{cname} <= {n_clk}'d1;",
                     "        end else begin",
-                    f"            mux_sel_1hot_{cname} <= (int'({f.signal_name}) < {n_clk}) ? ({n_clk}'(1) << {f.signal_name}) : {n_clk}'d1;",
+                    f"            mux_sel_1hot_{cname} <= mux_sel_1hot_next_{cname};",
                     "        end",
                     "    end",
                 ]
@@ -1995,7 +2085,12 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
                     "    logic apb_post_rst_cold_sync;",
                     "    logic apb_post_rst_cold_d1_q;",
                     "    logic cold_boot_done_q;",
-                    "    logic warm_rst_resync_pulse;",
+                    "    logic warm_rst_resync_pulse, warm_rst_resync_pending;",
+                    f"    always_ff @(posedge {apb_clk_eff} or negedge {apb_rst_eff}) begin",
+                    f"        if (!{apb_rst_eff}) warm_rst_resync_pending <= 1'b1;",
+                    "        else if (apb_post_rst_cold_sync && (!cold_boot_done_q || warm_rst_resync_pulse))",
+                    "            warm_rst_resync_pending <= 1'b0;",
+                    "    end",
                     f"    always_ff @(posedge {apb_clk_eff} or negedge {apb_rst_eff}) begin",
                     f"        if (!{apb_rst_eff}) apb_post_rst_q <= 1'b0;",
                     "        else                 apb_post_rst_q <= 1'b1;",
@@ -2016,7 +2111,7 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
                     "    assign warm_rst_resync_pulse = cold_boot_done_q & apb_post_rst_cold_sync & (~apb_post_rst_cold_d1_q);",
                 ]
             )
-        tgl_rst_n = "por_rst_apb_sync_n" if need_warm_resync else apb_rst_eff
+        tgl_rst_n = resets.toggle
 
         # 1-bit toggle-handshake generators with back-to-back retrigger guard, [MIN, MAX] clamp,
         # and CDC-stable TX shadow buffer (div_tx_buf_<cname>_q) frozen while infl==1!
@@ -2033,7 +2128,9 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
             _decl(swm_d1, 1)
             _decl(tx_buf, f.width)
             div_tx_buf_map[f"reg_div_{cname}"] = tx_buf
-            resync_cond = f"{swm_d1} || warm_rst_resync_pulse" if need_warm_resync else swm_d1
+            warm = need_warm_resync and cname not in cold_targets
+            csr_reset = apb_rst_eff if warm else tgl_rst_n
+            resync_cond = f"{swm_d1} || warm_rst_resync_pulse" if warm else swm_d1
             max_clamp_lit = f"{f.width}'d{dn.div_max}"
             min_clamp_lit = f"{f.width}'d{dn.div_min}"
             if dn.div_max < ((1 << f.width) - 1):
@@ -2047,8 +2144,8 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
             lines.extend(
                 [
                     f"    // Register PeakRDL combinational swmod by 1 cycle so {f.signal_name} holds the NEW written ratio",
-                    f"    always_ff @(posedge {apb_clk_eff} or negedge {apb_rst_eff}) begin",
-                    f"        if (!{apb_rst_eff}) {swm_d1} <= 1'b0;",
+                    f"    always_ff @(posedge {apb_clk_eff} or negedge {csr_reset}) begin",
+                    f"        if (!{csr_reset}) {swm_d1} <= 1'b0;",
                     f"        else                {swm_d1} <= {f.swmod_expr};",
                     "    end",
                     f"    // CDC-clean 1-bit toggle handshake + back-to-back retrigger guard + TX shadow buffer for '{cname}'",
@@ -2077,10 +2174,10 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
                     f"        .clk({apb_clk_eff}), .rst_n({tgl_rst_n}), "
                     f".d_async(div_ack_tgl_{cname}), .q_sync({ack_s})",
                     "    );",
-                    f"    always_ff @(posedge {apb_clk_eff} or negedge {apb_rst_eff}) begin",
-                    f"        if (!{apb_rst_eff}) begin",
+                    f"    always_ff @(posedge {apb_clk_eff} or negedge {csr_reset}) begin",
+                    f"        if (!{csr_reset}) begin",
                     f"            div_curr_{cname}_apb_q <= {f.width}'d{f.reset_val};",
-                    f"        end else if ({'apb_post_rst_cold_sync && ' if need_warm_resync else ''}!({f.swmod_expr}) && !({resync_cond}) && !{rtr} && !{infl}) begin",
+                    f"        end else if ({'apb_post_rst_q && !warm_rst_resync_pending && ' if warm else ''}!({f.swmod_expr}) && !({resync_cond}) && !{rtr} && !{infl}) begin",
                     f"            div_curr_{cname}_apb_q <= {tx_buf};",
                     "        end",
                     "    end",
@@ -2094,7 +2191,7 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
             ack_s = f"sync_div_ack_tgl_{gname}_apb_sync"
             infl = f"sync_div_in_flight_{gname}"
             rtr = f"sync_div_retrig_{gname}_q"
-            sync_trig = f"{f.signal_name} || warm_rst_resync_pulse" if need_warm_resync else f.signal_name
+            sync_trig = f"{f.signal_name} || warm_rst_resync_pulse" if need_warm_resync and gname not in cold_targets else f.signal_name
             grp = next((g for g in crg.sync_div_groups if g.group_name == gname), None)
             grp_dyn_members = [m for m in grp.members if m.sw_ctrl] if grp is not None else []
             tx_resets: list[str] = []
@@ -2148,8 +2245,19 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
         for f in mux_busy_fields:
             cname = f.target_node
             lines.append(
-                f"    assign {f.signal_name} = (mux_active_sel_{cname}_apb_sync != mux_sel_1hot_{cname});"
+                f"    assign {f.signal_name} = (mux_active_sel_{cname}_apb_sync != mux_sel_1hot_{cname}) | (mux_sel_1hot_{cname} != mux_sel_1hot_next_{cname});"
             )
+
+    def cbc_busy(name):
+        cb = crg.cbc_by_rst[name]
+        busy = f"{cb.busy_wire}_apb_sync"
+        for field in crg.node_reg_fields.get(name, []):
+            if field.kind == "SW_RST_N":
+                busy += f" | (cbc_sw_ack_{name}_apb_sync != reg_sw_rst_n_{name})"
+                if any(r.name == field.reg_name and r.has_set_clr for r in crg.registers):
+                    for action in ("SET", "CLR"):
+                        busy += f" | hwif_out.{field.reg_name}_{action}.{field.field_name}.value"
+        return busy
 
     # 2) PeakRDL CSR Block (PeakRDL-regblock native hwset/hwclr atomic SET/CLR + APB OOB Guard)
     if has_hwif_in:
@@ -2187,18 +2295,15 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
                             f"div_retrig_{cname}_q | div_swmod_d1_{cname}_q"
                         )
                     elif f.kind == "CBC_BUSY":
-                        rname = f.target_node
-                        rn = crg.rst_nodes_map.get(rname)
-                        if rn is not None and rn.sw_ctrl:
-                            src_sig = f"{f.signal_name}_apb_sync | (cbc_sw_ack_{rname}_apb_sync != reg_sw_rst_n_{rname})"
-                        else:
-                            src_sig = f"{f.signal_name}_apb_sync"
+                        src_sig = cbc_busy(f.target_node)
                     elif f.kind in ASYNC_RO_KINDS:
                         src_sig = f"{f.signal_name}_apb_sync"
                     elif f.kind == "DIV_CURR":
                         src_sig = f"{f.signal_name}_apb_q"
                     else:
                         src_sig = f.signal_name
+                    if need_warm_resync and f.target_node not in cold_targets and f.kind in {"DIV_BUSY", "SYNC_DIV_BUSY"}:
+                        src_sig += " | warm_rst_resync_pending"
                     lines.append(f"        {f.hwif_expr} = {src_sig};")
         lines.append("    end")
     else:
@@ -2265,7 +2370,16 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
 
     # 3) Clock Tree (with ATPG-controllable POR async-reset bypass mux & consistent DFT reset bypass)
     clk_conns: list[tuple[str, str]] = []
+    used_rst = {r.name for r in _rst_inputs(crg)}
+    for rst in crg.spec.rst_sources:
+        if rst.src_type == "TOP_IN" and rst.name not in used_rst and rst.name not in {cfg.apb_rst_name, cfg.por_rst_name}:
+            lines.append(f"    /* verilator lint_off UNUSEDSIGNAL */ logic unused_rst_{rst.name}; /* verilator lint_on UNUSEDSIGNAL */")
+            lines.append(f"    assign unused_rst_{rst.name} = {rst.name};")
     for src in crg.spec.clk_sources:
+        if _ref_only(crg, src):
+            lines.append(f"    /* verilator lint_off UNUSEDSIGNAL */ logic unused_ref_{src.name}; /* verilator lint_on UNUSEDSIGNAL */")
+            lines.append(f"    assign unused_ref_{src.name} = {src.name};")
+            continue
         clk_conns.append((src.name, src.name))
         if src.has_lock:
             clk_conns.append((f"{src.name}_lock", f"{src.name}_lock"))
@@ -2318,7 +2432,7 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
     lines.append("    );")
 
     # 5) Reset Tree & CBC Sequencers (root OSC/PAD/PLL clocks routed via DFT scan-safe nets!)
-    rst_conns: list[tuple[str, str]] = [(src.name, src.name) for src in crg.spec.rst_sources]
+    rst_conns: list[tuple[str, str]] = [(src.name, src.name) for src in _rst_inputs(crg)]
     for cname in rst_clks:
         rst_conns.append((cname, rst_safe_src_map.get(cname, cname)))
     if crg.cbc_bindings:
@@ -2406,14 +2520,7 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
         for pll in crg.locked_plls:
             lines.append(f"    assign hw_pll_lock_{pll.name} = pll_lock_sync_{pll.name}_apb_sync;")
         for cb in crg.cbc_bindings:
-            rn = crg.rst_nodes_map.get(cb.rst_node)
-            if rn is not None and rn.sw_ctrl:
-                lines.append(
-                    f"    assign hw_cbc_busy_{cb.rst_node} = {cb.busy_wire}_apb_sync | "
-                    f"(cbc_sw_ack_{cb.rst_node}_apb_sync != reg_sw_rst_n_{cb.rst_node});"
-                )
-            else:
-                lines.append(f"    assign hw_cbc_busy_{cb.rst_node} = {cb.busy_wire}_apb_sync;")
+            lines.append(f"    assign hw_cbc_busy_{cb.rst_node} = {cbc_busy(cb.rst_node)};")
         if crg.rst_cause_sources:
             lines.append("    assign hw_rst_cause_por = rst_cause_por_flag;")
             for rs in crg.rst_cause_sources:
@@ -2440,9 +2547,9 @@ def _write_absolute_filelist(path: Path, lines: list[str]) -> Path:
 
 def _filelist_library(out_dir: Path, override: str | None) -> str:
     """Resolve paths from the directory where -f is invoked, including nested outputs."""
-    if override and not Path(override).is_absolute():
-        return override.rstrip("/")
-    library = Path(override) if override else Path(__file__).resolve().parents[2] / "crg_lib"
+    if override:
+        return Path(override).as_posix()
+    library = Path(__file__).resolve().parents[2] / "crg_lib"
     return Path(os.path.relpath(library, out_dir.resolve())).as_posix()
 
 

@@ -5,6 +5,9 @@
 //==============================================================================
 `include "crg_lib_defines.svh"
 
+`ifdef CRG_TECH_FPGA
+(* KEEP_HIERARCHY = "YES" *)
+`endif
 module crg_icg (
     input  logic clk_in,
     input  logic en,
@@ -23,6 +26,7 @@ module crg_icg (
     );
 
 `elsif CRG_TECH_FPGA
+`ifdef CRG_FPGA_ICG_USE_BUFGCE
     BUFGCE u_icg_cell (
         .I  (clk_in),
         .CE (en | scan_en),
@@ -30,23 +34,32 @@ module crg_icg (
     );
 
 `else
+    logic gate_q;
+`ifndef SYNTHESIS
+    initial gate_q = 1'b0;
+`endif
+    // Intentional transparent latch with a separate simulation initializer.
+    /* verilator lint_off LATCH */
+    always @(clk_in or en or scan_en) if (!clk_in) gate_q = en | scan_en;
+    /* verilator lint_on LATCH */
+    assign clk_out = clk_in & gate_q;
+`endif
+`else
     logic en_latched;
 `ifndef SYNTHESIS
     initial en_latched = 1'b0;
 `endif
 
-    // Use a nonblocking transparent latch. The simulation initializer above
+    // Use a blocking transparent latch. The simulation initializer above
     // is separate, so avoid always_latch's single-writer restriction.
-    /* verilator lint_off COMBDLY */
     /* verilator lint_off LATCH */
     always @* begin
         if (!clk_in) begin
-            en_latched <= en | scan_en;
+            en_latched = en | scan_en;
         end
     end
 
     /* verilator lint_on LATCH */
-    /* verilator lint_on COMBDLY */
     assign clk_out = clk_in & en_latched;
 `endif
 

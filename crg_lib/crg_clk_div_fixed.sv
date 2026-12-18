@@ -53,7 +53,7 @@ module crg_clk_div_fixed #(
                 .clk            (clk_in),
                 .rst_in_n       (rst_n),
                 .dft_rst_n      (dft_rst_n),
-                .dft_rst_bypass (dft_rst_bypass | scan_mode),
+                .dft_rst_bypass (dft_rst_bypass),
                 .rst_out_n      (rst_sync_n)
             );
 
@@ -73,7 +73,7 @@ module crg_clk_div_fixed #(
                     clk_pos_q <= 1'b0;
                 end else begin
                     cnt_q     <= next_cnt;
-                    clk_pos_q <= (int'(next_cnt) < HALF_CNT);
+                    clk_pos_q <= (next_cnt < CNT_W'(HALF_CNT));
                 end
             end
 

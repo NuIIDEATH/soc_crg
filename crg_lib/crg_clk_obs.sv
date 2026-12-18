@@ -81,7 +81,7 @@ module crg_clk_obs #(
         .clk            (clk_selected),
         .rst_in_n       (rst_n),
         .dft_rst_n      (dft_rst_n),
-        .dft_rst_bypass (dft_rst_bypass | scan_mode),
+        .dft_rst_bypass (dft_rst_bypass),
         .rst_out_n      (rst_sync_n)
     );
 
@@ -99,16 +99,19 @@ module crg_clk_obs #(
         .q_sync  (obs_div_sync)
     );
 
+    // Intentional registered feedback from obs_out_q to u_obs_in_icg.en:
+    // drain a high tap on the next selected edge before closing the gate.
+    // The output FF breaks the feedback path, so there is no combinational loop.
+    logic obs_out_q;
     crg_icg u_obs_in_icg (
         .clk_in  (clk_selected),
-        .en      (obs_en_sync),
+        .en      (obs_en_sync | obs_out_q),
         .scan_en (scan_en | dft_cg_en),
         .clk_out (clk_gated_in)
     );
 
     // 4. Bounded prescaler (<=16 bits) + glitch-free single-FF Q output
     logic [MAX_STAGE-1:0] div_cnt_q;
-    logic                 obs_out_q;
     logic                 tap_bit;
 
     generate
@@ -125,7 +128,7 @@ module crg_clk_obs #(
             always_comb begin
                 tap_bit = div_cnt_q[0];
                 for (int i = 1; i < MAX_STAGE; i++) begin
-                    if (int'(obs_div_sync) > i) tap_bit = div_cnt_q[i];
+                    if (obs_div_sync > DIV_W'(i)) tap_bit = div_cnt_q[i];
                 end
             end
         end
@@ -137,7 +140,7 @@ module crg_clk_obs #(
             obs_out_q <= 1'b0;
         end else begin
             div_cnt_q <= div_cnt_q + MAX_STAGE'(1);
-            obs_out_q <= tap_bit;
+            obs_out_q <= (obs_en_sync | scan_en | dft_cg_en) & tap_bit;
         end
     end
 

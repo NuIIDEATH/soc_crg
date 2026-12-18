@@ -51,10 +51,16 @@ module crg_rst_sync #(
     end
     assign rst_sync_out_n = sync_chain[EFF_STAGES-1];
 `else
+`ifdef CRG_TECH_FPGA
+    (* ASYNC_REG = "TRUE", SHREG_EXTRACT = "NO" *)
+`endif
     logic rst_sync_out_q;
 
     generate
         if (EFF_STAGES > 2) begin : gen_sync_multi
+`ifdef CRG_TECH_FPGA
+            (* ASYNC_REG = "TRUE", SHREG_EXTRACT = "NO" *)
+`endif
             logic [EFF_STAGES-2:0] sync_pre_q;
             always_ff @(posedge clk or negedge eff_rst_in_n) begin
                 if (!eff_rst_in_n) begin
@@ -66,6 +72,9 @@ module crg_rst_sync #(
                 end
             end
         end else begin : gen_sync_2stage
+`ifdef CRG_TECH_FPGA
+            (* ASYNC_REG = "TRUE", SHREG_EXTRACT = "NO" *)
+`endif
             logic sync_s0_q;
             always_ff @(posedge clk or negedge eff_rst_in_n) begin
                 if (!eff_rst_in_n) begin

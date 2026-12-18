@@ -11,13 +11,13 @@ from pathlib import Path
 from typing import Any
 
 from .gen_rtl import TopPortSpec, collect_top_ports
-from .gen_sdc import _SdcLineage, _compute_sdc_lineages
+from .gen_sdc import _generate_full_soc_func_or_mode, _SdcLineage, _compute_sdc_lineages
 from .graph import AnalyzedCrg
 from .soc_stitch import StitchedSoc
 from .yaml_io import dump_yaml
 
 
-def generate_markdown_report(crg: AnalyzedCrg) -> str:
+def generate_markdown_report(crg: AnalyzedCrg, *, legacy_sdc=False) -> str:
     cfg = crg.spec.config
     local_plls = [s for s in crg.spec.clk_sources if s.src_type in {"PLL", "LOCAL_PLL"}]
     top_in_clks = [s for s in crg.spec.clk_sources if s.src_type == "TOP_IN"]
@@ -144,7 +144,7 @@ def generate_markdown_report(crg: AnalyzedCrg) -> str:
             [
                 "## Operating Modes & Frequency Matrix (DVFS / Voltage Corners)",
                 "",
-                "| Mode | Voltage (mV) | PLL Targets | Overlay SDC | Description |",
+                "| Mode | Voltage (mV) | PLL Targets | Timing view | Description |",
                 "| :--- | ---: | :--- | :--- | :--- |",
             ]
         )
@@ -154,7 +154,9 @@ def generate_markdown_report(crg: AnalyzedCrg) -> str:
                 if rm.pll_overrides
                 else "nominal"
             )
-            sdc_f = f"`{cfg.crg_id}_mode_{rm.mode.name.lower()}.sdc`"
+            sdc_f = f"`{cfg.module_name}_mode_{rm.mode.name.lower()}.sdc`"
+            if not legacy_sdc:
+                sdc_f = f"`set CRG_MODE {rm.mode.name}` then load `{cfg.module_name}.sdc`"
             lines.append(
                 f"| **{rm.mode.name}** | {rm.mode.voltage_mv} | {pll_s} | {sdc_f} | {rm.mode.description} |"
             )
@@ -454,6 +456,8 @@ def _emit_fw_programming_guide(crg: AnalyzedCrg) -> list[str]:
             ]
         )
 
+    lines.extend(["", "Atomic SET/CLR writes update the main field one APB clock after the pulse. "
+                  "Allow that cycle before reading back. Poll CBC busy and settled status before using the IP.", ""])
     return lines
 
 
@@ -534,6 +538,10 @@ def analyzed_crg_to_ir_dict(crg: AnalyzedCrg) -> dict[str, Any]:
             "enable_clk_obs": cfg.enable_clk_obs,
             "enable_clk_en_status": cfg.enable_clk_en_status,
             "enable_rst_status": cfg.enable_rst_status,
+            "cdc_constraint_mode": cfg.cdc_constraint_mode,
+            "cdc_sync_margin": cfg.cdc_sync_margin,
+            "cdc_target_flow": cfg.cdc_target_flow,
+            "cdc_default_max_delay": cfg.cdc_default_max_delay,
             "cdc_sync_stages": cfg.cdc_sync_stages,
             "dft_occ_mode": cfg.dft_occ_mode,
             "export_hw_status": cfg.export_hw_status,
@@ -613,6 +621,7 @@ def analyzed_crg_to_ir_dict(crg: AnalyzedCrg) -> dict[str, Any]:
                 "mux_locks": {k: {"sel": v[0], "source": v[1]} for k, v in rm.mux_locks.items()},
                 "div_overrides": dict(rm.div_overrides),
                 "gated_off": list(rm.gated_off),
+                "clk_freqs": {k: round(v, 6) for k, v in rm.clk_freqs.items()},
                 "channels": list(rm.channel_rows),
             }
             for rm in crg.resolved_modes
@@ -704,49 +713,25 @@ def stitched_soc_to_ir_dict(soc: StitchedSoc) -> dict[str, Any]:
     """Build full-chip post-stitching IR dictionary (serialized to `soc_full_ir.yaml`)."""
     unique_mods = list(dict.fromkeys(c.spec.config.module_name for c in soc.crgs))
     all_lins: dict[str, dict[str, list[_SdcLineage]]] = {}
-    used_names: set[str] = set()
-    ext_clk_by_dst: dict[tuple[str, str], _SdcLineage] = {}
-    if soc.is_partial and soc.external_clk_ins:
-        seen_ext_k: dict[tuple[str, str], str] = {}
-        for ep in soc.external_clk_ins:
-            key = (ep.from_crg or "", ep.up_sig)
-            if key not in seen_ext_k:
-                cname = ep.up_sig if ep.up_sig not in used_names else f"ext_{ep.from_crg}_{ep.up_sig}".strip("_")
-                while cname in used_names:
-                    cname = f"ext_{cname}"
-                used_names.add(cname)
-                seen_ext_k[key] = cname
-            cname = seen_ext_k[key]
-            ext_clk_by_dst[(ep.dst_crg, ep.dst_signal)] = _SdcLineage(
-                sdc_clk_name=cname,
-                root_source=cname,
-                async_group=ep.async_group or f"grp_{ep.up_sig}",
-                freq_max=ep.freq_mhz_max,
-            )
+    if soc.crgs:
+        _generate_full_soc_func_or_mode(soc, lineages_out=all_lins)
     soc_sdc_clocks: list[dict[str, Any]] = []
-    base_used_names = set(used_names)
-    lin_passes = (len(soc.clock_links) + len(soc.crgs) + 2) if soc.has_bidirectional_links else 1
-    for _lp in range(lin_passes):
-        used_names = set(base_used_names)
-        for c in soc.crgs:
-            cid = c.spec.config.crg_id
-            ext_map: dict[str, list[_SdcLineage]] = {}
-            for lk in soc.clock_links:
-                if lk.dst_crg != cid:
-                    continue
-                if lk.src_signal == "clk_obs_out":
-                    ext_map[lk.dst_signal] = []
-                elif lk.src_signal in all_lins.get(lk.src_crg, {}):
-                    ext_map[lk.dst_signal] = list(all_lins[lk.src_crg][lk.src_signal])
-            for (d_cid, d_sig), lin in ext_clk_by_dst.items():
-                if d_cid == cid and d_sig not in ext_map:
-                    ext_map[d_sig] = [lin]
-            all_lins[cid] = _compute_sdc_lineages(c, external_top_in_lineages=ext_map, used_clk_names=used_names)
     for c in soc.crgs:
         cid = c.spec.config.crg_id
         soc_sdc_clocks.extend(_build_ir_sdc_clocks(c, all_lins[cid], crg_instance=cid))
 
+    # Independent subsystem modes are still auditable without a chip mode.
+    mode_map = soc.mode_map
+    if not mode_map:
+        mode_map = {}
+        for block in soc.crgs:
+            for resolved in block.resolved_modes:
+                mode_map.setdefault(resolved.mode.name, {})[block.spec.config.crg_id] = resolved
+    entry = soc.crg_by_mod[soc.entry_crg_id].spec.config if soc.crgs else None
     return {
+        "entry_crg_id": soc.entry_crg_id,
+        "config": {key: getattr(entry, key) for key in (
+            "cdc_constraint_mode", "cdc_target_flow", "cdc_default_max_delay", "cdc_sync_margin")} if entry else {},
         "schema_version": soc.crgs[0].spec.config.schema_version if soc.crgs else "2.0",
         "ir_kind": "soc_full_crg_ir",
         "summary": {
@@ -809,11 +794,12 @@ def stitched_soc_to_ir_dict(soc: StitchedSoc) -> dict[str, Any]:
                     "pll_overrides": {k: round(v, 6) for k, v in rm.pll_overrides.items()},
                     "div_overrides": dict(rm.div_overrides),
                     "gated_off": list(rm.gated_off),
+                    "channel_by_node": {n.name: n.channel_name or n.name for n in soc.crg_by_mod[cid].spec.clk_nodes},
                     "clk_freqs": {k: round(v, 6) for k, v in rm.clk_freqs.items()},
                 }
                 for cid, rm in rm_by_cid.items()
             }
-            for pmode, rm_by_cid in soc.mode_map.items()
+            for pmode, rm_by_cid in mode_map.items()
         },
         "boundary_ports": _collect_soc_boundary_ports(soc),
         "sdc_clocks": soc_sdc_clocks,
@@ -821,7 +807,7 @@ def stitched_soc_to_ir_dict(soc: StitchedSoc) -> dict[str, Any]:
     }
 
 
-def generate_full_soc_overview_md(soc: StitchedSoc) -> str:
+def generate_full_soc_overview_md(soc: StitchedSoc, *, legacy_sdc=False) -> str:
     tot_clks = sum(len(c.spec.clk_nodes) for c in soc.crgs)
     tot_rsts = sum(len(c.spec.rst_nodes) for c in soc.crgs)
     tot_cbcs = sum(len(c.cbc_bindings) for c in soc.crgs)
@@ -835,6 +821,9 @@ def generate_full_soc_overview_md(soc: StitchedSoc) -> str:
         title,
         "",
         "> Aggregated automatically from CRG specs (PeakRDL SET/CLR + 4-Mode CBC + Operating Modes).",
+        "",
+        f"Load ../sdc/{soc.scope_name}_func.sdc or ../sdc/{soc.scope_name}_mode_<mode>.sdc." if legacy_sdc else
+        f"Use `../sdc/{soc.scope_name}.sdc` for standalone timing or set `CRG_HIER` and boundary clock mappings before integration. Legacy generation emits separate mode files.",
         "",
         "## Executive Summary",
         "",
@@ -1097,12 +1086,12 @@ def generate_full_soc_overview_md(soc: StitchedSoc) -> str:
     return "\n".join(lines)
 
 
-def write_docs_files(crg: AnalyzedCrg, out_dir: Path) -> list[Path]:
+def write_docs_files(crg: AnalyzedCrg, out_dir: Path, *, legacy_sdc=False) -> list[Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     mod = crg.spec.config.module_name
 
     p_md = out_dir / f"{mod}_spec.md"
-    p_md.write_text(generate_markdown_report(crg), encoding="utf-8")
+    p_md.write_text(generate_markdown_report(crg, legacy_sdc=legacy_sdc), encoding="utf-8")
 
     p_ir = out_dir / f"{mod}_ir.yaml"
     ir_header = (
@@ -1114,11 +1103,11 @@ def write_docs_files(crg: AnalyzedCrg, out_dir: Path) -> list[Path]:
     return [p_md, p_ir]
 
 
-def write_full_soc_overview(soc: StitchedSoc, out_dir: Path) -> list[Path]:
+def write_full_soc_overview(soc: StitchedSoc, out_dir: Path, *, legacy_sdc=False) -> list[Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     pfx = soc.scope_name
     p_md = out_dir / f"{pfx}_overview.md"
-    p_md.write_text(generate_full_soc_overview_md(soc), encoding="utf-8")
+    p_md.write_text(generate_full_soc_overview_md(soc, legacy_sdc=legacy_sdc), encoding="utf-8")
 
     p_ir = out_dir / f"{pfx}_ir.yaml"
     ir_header = (

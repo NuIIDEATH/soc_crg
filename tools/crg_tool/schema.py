@@ -22,6 +22,7 @@ SCHEMA_VERSION = "2.0"
 
 _IDENT_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]*$")
 _SV_RDL_KEYWORDS = frozenset({
+    "reset", "resetsignal", "fieldwidth", "regwidth", "accesswidth",
     # SystemVerilog-2017 reserved words
     "always", "always_comb", "always_ff", "always_latch", "and", "assign", "begin", "bit",
     "byte", "case", "chandle", "class", "clocking", "const", "context", "continue", "covergroup",
@@ -95,6 +96,10 @@ class GlobalConfig:
     dft_occ_bypass: str = "dft_occ_bypass"
     dft_pll_bypass: str = "dft_pll_bypass"
     default_rst_sync_stages: int = 2
+    cdc_constraint_mode: str = 'layered'
+    cdc_default_max_delay: float = 20.0
+    cdc_sync_margin: float = 0.8
+    cdc_target_flow: str = 'asic'
     cdc_sync_stages: int = 2                # 2 or 3 stages for crg_cdc_sync (MTBF hardening)
     occ_capture_pulses: int = 2
     cbc_pre_cycles: int = 2
@@ -712,6 +717,7 @@ def _build_global_config(cfg_kv: dict[str, str], errors: list[str]) -> GlobalCon
     _check_ident(subsys_name, "CONFIG.subsys_name", errors)
 
     apb_base_str = cfg_kv.get("apb_base_addr", "0x0000_0000") or "0x0000_0000"
+    base_int = 0
     try:
         base_int = int(apb_base_str.replace("_", ""), 0)
         if base_int < 0 or (base_int % 4) != 0:
@@ -724,6 +730,8 @@ def _build_global_config(cfg_kv: dict[str, str], errors: list[str]) -> GlobalCon
     if not (8 <= apb_aw <= 20):
         errors.append(f"CONFIG.apb_addr_width: {apb_aw} out of valid range [8, 20]")
         apb_aw = max(8, min(20, apb_aw))
+    if base_int % (1 << apb_aw):
+        errors.append(f"CONFIG.apb_base_addr: {apb_base_str} must be aligned to its {1 << apb_aw}-byte window")
     if apb_dw != 32:
         errors.append(f"CONFIG.apb_data_width: {apb_dw} unsupported (CRG APB CSR requires 32-bit data width)")
 
@@ -771,6 +779,18 @@ def _build_global_config(cfg_kv: dict[str, str], errors: list[str]) -> GlobalCon
         )
         raw_occ_mode = "PLACEHOLDER"
 
+    cdc_constraint_mode = cfg_kv.get("cdc_constraint_mode", "layered").strip().lower()
+    cdc_target_flow = cfg_kv.get("cdc_target_flow", "asic").strip().lower()
+    cdc_default_max_delay = _parse_float(cfg_kv.get("cdc_default_max_delay", ""), 20.0, "CONFIG.cdc_default_max_delay", errors)
+    cdc_sync_margin = _parse_float(cfg_kv.get("cdc_sync_margin", ""), 0.8, "CONFIG.cdc_sync_margin", errors)
+    if cdc_constraint_mode not in {"layered", "strict-async"}:
+        errors.append("CONFIG.cdc_constraint_mode: expected layered or strict-async")
+    if cdc_target_flow not in {"asic", "fpga"}:
+        errors.append("CONFIG.cdc_target_flow: expected asic or fpga")
+    if cdc_default_max_delay < 0:
+        errors.append("CONFIG.cdc_default_max_delay: expected nonnegative ns")
+    if not 0 < cdc_sync_margin <= 1:
+        errors.append("CONFIG.cdc_sync_margin: expected (0, 1]")
     cdc_stages = _parse_int(cfg_kv.get("cdc_sync_stages", "2"), 2, "CONFIG.cdc_sync_stages", errors)
     if cdc_stages < 2 or cdc_stages > 4:
         errors.append(f"CONFIG.cdc_sync_stages: must be 2..4 (got {cdc_stages})")
@@ -802,6 +822,10 @@ def _build_global_config(cfg_kv: dict[str, str], errors: list[str]) -> GlobalCon
         dft_occ_bypass=sig_fields["dft_occ_bypass"],
         dft_pll_bypass=sig_fields["dft_pll_bypass"],
         default_rst_sync_stages=rst_stages,
+        cdc_constraint_mode=cdc_constraint_mode,
+        cdc_default_max_delay=cdc_default_max_delay,
+        cdc_sync_margin=cdc_sync_margin,
+        cdc_target_flow=cdc_target_flow,
         cdc_sync_stages=cdc_stages,
         occ_capture_pulses=occ_pulses,
         cbc_pre_cycles=cbc_pre,
@@ -1045,6 +1069,9 @@ def _lower_clock_row(row_num: int, r: dict[str, str], spec: CrgSpec, errors: lis
     if not stages:
         stages.append(("BUF", {"cell_type": "BUF"}))
 
+    clock_stages = [tag for tag, _ in stages if tag in {"MUX", "DIV", "SYNC_DIV", "INV"}]
+    if node_async_grp and not clock_stages:
+        errors.append(f"{ctx} ({clk_name}): async_group requires a generated clock, not a pass-through or enable")
     ch_record: dict[str, str] = {}
     curr_parent = clk_srcs[0]
     pin_remaining = reg_off
@@ -1096,7 +1123,7 @@ def _lower_clock_row(row_num: int, r: dict[str, str], spec: CrgSpec, errors: lis
                 en_bit_pos=node_bit,
                 channel_name=clk_name,
                 sta_mux_policy=cfg.get("sta_mux_policy", ""),
-                async_group=node_async_grp if (tag in {"DIV", "SYNC_DIV", "INV"} or is_last) else "",
+                async_group=node_async_grp if clock_stages and tag == clock_stages[-1] else "",
                 description=desc if is_last else f"{clk_name} internal {tag} stage",
                 excel_row=row_num,
             )
@@ -1296,8 +1323,8 @@ def _load_crg_spec_xlsx(path_obj: Path) -> CrgSpec:
         ibase = r.get("apb_base_addr", "").strip() or spec.config.apb_base_addr
         try:
             bi = int(ibase.replace("_", ""), 0)
-            if bi < 0 or (bi % 4) != 0:
-                errors.append(f"{ctx}.apb_base_addr: '{ibase}' must be non-negative and 4-byte aligned")
+            if bi < 0 or (bi % (1 << spec.config.apb_addr_width)) != 0:
+                errors.append(f"{ctx}.apb_base_addr: '{ibase}' must be non-negative and naturally aligned")
         except ValueError:
             errors.append(f"{ctx}.apb_base_addr: invalid address '{ibase}'")
         pmap = _parse_port_map_str(r.get("port_map", ""), ctx, errors)
@@ -1406,6 +1433,10 @@ _YAML_CONFIG_KEYS: frozenset[str] = frozenset({
     "dft_scan_mode", "dft_atpg_mode", "dft_atspeed_mode", "dft_scan_en",
     "dft_cg_en", "dft_rst_bypass", "dft_rst_n", "dft_scan_clk",
     "dft_occ_bypass", "dft_pll_bypass", "default_rst_sync_stages",
+    "cdc_constraint_mode",
+    "cdc_default_max_delay",
+    "cdc_sync_margin",
+    "cdc_target_flow",
     "cdc_sync_stages", "occ_capture_pulses", "cbc_pre_cycles",
     "cbc_hold_cycles", "cbc_post_cycles", "enable_clk_obs",
     "enable_clk_en_status", "enable_rst_status", "clk_obs_div_bits",
@@ -1571,8 +1602,8 @@ def load_crg_spec_yaml(yaml_path: str | Path) -> CrgSpec:
         ibase = _str_val(entry.get("apb_base_addr")) or spec.config.apb_base_addr
         try:
             bi = int(ibase.replace("_", ""), 0)
-            if bi < 0 or (bi % 4) != 0:
-                errors.append(f"{ctx}.apb_base_addr: '{ibase}' must be non-negative and 4-byte aligned")
+            if bi < 0 or (bi % (1 << spec.config.apb_addr_width)) != 0:
+                errors.append(f"{ctx}.apb_base_addr: '{ibase}' must be non-negative and naturally aligned")
         except ValueError:
             errors.append(f"{ctx}.apb_base_addr: invalid address '{ibase}'")
         raw_pm = entry.get("port_map")
@@ -1815,8 +1846,13 @@ def expand_sub_crgs(
                 errors.append(f"{parent_spec.config.crg_id}: missing [SUB_CRGS] spec_file '{sub_p}'")
                 continue
             child_raw = load_crg_spec(sub_p)
+            if int(m.apb_offset.replace("_", ""), 0) % (1 << child_raw.config.apb_addr_width):
+                errors.append(f"{m.mount_id}: apb_offset must be naturally aligned to the child window")
             _apply_mux_policy_override(child_raw, mux_policy)
-            raw_by_mod.setdefault(child_raw.config.module_name, child_raw)
+            key = child_raw.config.module_name
+            if key in raw_by_mod and Path(raw_by_mod[key].source_file).resolve() != sub_p.resolve():
+                key = str(sub_p.resolve())
+            raw_by_mod.setdefault(key, child_raw)
 
             child_scope = f"{parent_scope}_{m.mount_id}" if parent_scope else m.mount_id
             child_mount_path = f"{parent_mount_path}/{m.mount_id}" if parent_mount_path else m.mount_id
@@ -1872,7 +1908,7 @@ def expand_crg_instances(spec: CrgSpec) -> list[CrgSpec]:
     expanded: list[CrgSpec] = []
     errors: list[str] = []
     seen_inst: set[str] = set()
-    outer_mp = spec.config.mount_prefix.strip("/")
+    outer_mp = (spec.config.block_hier if spec.config.mount_path else spec.config.mount_prefix).strip("/")
     outer_path = spec.config.mount_path.strip("/")
     outer_inst = spec.config.instance_name.strip()
     outer_apb = spec.config.apb_base_addr
@@ -1954,6 +1990,14 @@ def spec_to_yaml_dict(spec: CrgSpec) -> dict[str, Any]:
     }
     if cfg.instance_name:
         cfg_d["instance_name"] = cfg.instance_name
+    if cfg.cdc_constraint_mode != 'layered':
+        cfg_d["cdc_constraint_mode"] = cfg.cdc_constraint_mode
+    if cfg.cdc_default_max_delay != 20.0:
+        cfg_d["cdc_default_max_delay"] = cfg.cdc_default_max_delay
+    if cfg.cdc_sync_margin != 0.8:
+        cfg_d["cdc_sync_margin"] = cfg.cdc_sync_margin
+    if cfg.cdc_target_flow != 'asic':
+        cfg_d["cdc_target_flow"] = cfg.cdc_target_flow
     if cfg.cdc_sync_stages != 2:
         cfg_d["cdc_sync_stages"] = cfg.cdc_sync_stages
     if cfg.export_hw_status:
@@ -2114,6 +2158,10 @@ def export_spec_to_xlsx(spec: CrgSpec, out_xlsx: str | Path) -> Path:
         ["apb_rst_name", cfg.apb_rst_name, "APB CSR reset"],
         ["por_rst_name", cfg.por_rst_name, "Chip hard power-on reset"],
         ["default_rst_sync_stages", cfg.default_rst_sync_stages, "Default reset synchronizer FF stages"],
+        ["cdc_constraint_mode", cfg.cdc_constraint_mode, "layered or strict-async"],
+        ["cdc_default_max_delay", cfg.cdc_default_max_delay, "Async ceiling in ns (0 for audit)"],
+        ["cdc_sync_margin", cfg.cdc_sync_margin, "Handshake fraction (0, 1]"],
+        ["cdc_target_flow", cfg.cdc_target_flow, "asic or fpga"],
         ["cdc_sync_stages", cfg.cdc_sync_stages, "Global crg_cdc_sync FF stages (2..4)"],
         ["occ_capture_pulses", cfg.occ_capture_pulses, "At-Speed OCC capture burst pulses"],
         ["cbc_pre_cycles", cfg.cbc_pre_cycles, "CBC pre-reset clock-off guard cycles"],

@@ -24,7 +24,7 @@ sys.path.insert(0, str(_REPO_ROOT))
 sys.path.insert(0, str(_REPO_ROOT / "tools"))
 sys.path.insert(0, str(_REPO_ROOT / "examples"))
 
-from crg_gen import main as cli_main
+from crg_gen import main as generate
 from crg_tool.excel_template import write_crg_excel
 from crg_tool.gen_rdl import has_cold_csr_regs
 from crg_tool.graph import analyze_crg
@@ -87,6 +87,18 @@ def _parse_sv_instantiations(fpath: Path, known_modules: set[str]) -> list[tuple
     for m in inst_re.finditer(text):
         insts.append((m.group(1), m.group(2), set(port_conn_re.findall(m.group(3)))))
     return insts
+
+
+from crg_tool.gen_rdl import _resolve_peakrdl_env
+from crg_tool.gen_rtl import CRG_LIB_FILES
+
+
+_CSR_LINT = str(_REPO_ROOT / "tests/csr_lint.vlt")
+
+
+def cli_main(args):
+    """Exercise the split-file compatibility contract in this regression suite."""
+    return generate(["--legacy-sdc", *args])
 
 
 class TestSocCrgFullSuite(unittest.TestCase):
@@ -302,9 +314,9 @@ class TestSocCrgFullSuite(unittest.TestCase):
         self.assertNotIn("} alias ", text, f"Unsupported PeakRDL-regblock alias found in {rdl_path.name}!")
 
     def _verify_sdc_clock_integrity(self, sdc_path: Path) -> None:
-        """Strict standard SDC 2.1 static integrity check (PrimeTime, Tempus, DC, Genus, ICC2, Innovus, SpyGlass, JG):
+        """Strict standard SDC 2.2 static integrity check (PrimeTime, Tempus, DC, Genus, ICC2, Innovus, SpyGlass, JG):
         - Balanced braces/brackets, zero Tcl 8.5 `{*}`, zero unescaped `[0]`
-        - ZERO proprietary Tcl runtime (`crg_sdc_utils.tcl`, `proc`, `eval`, `uplevel`, `get_attribute`, `sizeof_collection`)
+        - No external Tcl helpers or dynamic evaluation. Inline procedures resolve leaf endpoints.
         - Every `create_clock` has explicit `-period` and `-waveform`
         - Every `create_generated_clock` references a known master clock
         """
@@ -315,9 +327,9 @@ class TestSocCrgFullSuite(unittest.TestCase):
         self.assertEqual(code_text.count("{"), code_text.count("}"), f"{sdc_path.name}: unbalanced braces!")
         self.assertEqual(code_text.count("["), code_text.count("]"), f"{sdc_path.name}: unbalanced brackets!")
 
-        # Zero proprietary Tcl runtime or EDA-vendor-only reflection/collection primitives!
+        # Inline CDC checks use local collections without external helper files.
         self.assertFalse((sdc_path.parent / "crg_sdc_utils.tcl").exists(), f"Legacy crg_sdc_utils.tcl found next to {sdc_path}")
-        for forbidden in ("crg_sdc_utils.tcl", "proc ", "eval ", "uplevel ", "get_attribute", "sizeof_collection", "foreach_in_collection", "append_to_collection"):
+        for forbidden in ("crg_sdc_utils.tcl", "eval ", "uplevel ", "get_attribute", "foreach_in_collection", "append_to_collection"):
             self.assertNotIn(forbidden, code_text, f"{sdc_path.name}: forbidden runtime construct '{forbidden}' found!")
 
         # Every create_clock MUST include both -period and -waveform
@@ -332,6 +344,39 @@ class TestSocCrgFullSuite(unittest.TestCase):
             re.search(r'get_pins\s+"[^"]*(?<!\\)\[\d+\]', code_text),
             f"{sdc_path.name}: unescaped Verilog bus index inside get_pins!",
         )
+
+    def test_default_spec_exports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = _REPO_ROOT / "examples/subsys_npu_crg.xlsx"
+            out = root / "block"
+            self.assertEqual(generate([str(source), "-o", str(out), "--cdc-strict-audit"]), 0)
+            stem = out / "specs/npu_subsys_crg"
+            for ext in (".yaml", ".xlsx"):
+                cfg = load_crg_spec(stem.with_suffix(ext)).config
+                self.assertEqual(cfg.cdc_default_max_delay, 20.0)
+            yaml = stem.with_suffix(".yaml")
+            original = "# Keep this comment\n" + yaml.read_text()
+            yaml.write_text(original)
+            self.assertEqual(generate([str(yaml), "-o", str(out)]), 0)
+            self.assertEqual(yaml.read_text(), original)
+
+            for flag in ("--no-export-specs", "--check-only"):
+                dest = root / flag
+                args = [str(source), "-o", str(dest), flag]
+                self.assertEqual(generate(args), 0)
+                self.assertFalse((dest / "specs").exists())
+                if flag == "--check-only":
+                    self.assertFalse(dest.exists())
+                override = dest / "custom"
+                self.assertEqual(generate([*args, "--export-yaml", str(override)]), 0)
+                self.assertTrue((override / yaml.name).is_file())
+                self.assertFalse((dest / "specs").exists())
+
+            split = root / "split"
+            self.assertEqual(generate([str(source), "-o", str(split), "--export-xlsx", str(root)]), 0)
+            self.assertTrue((root / stem.with_suffix(".xlsx").name).exists())
+            self.assertEqual(list((split / "specs").iterdir()), [split / "specs" / yaml.name])
 
     def test_standalone_npu_2plus1_excel_occ_dft_dvfs_rdl(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -453,7 +498,7 @@ class TestSocCrgFullSuite(unittest.TestCase):
             self.assertIn('state="hidden"', wb_xml)
             self.assertIn('fullCalcOnLoad="1"', wb_xml)
             self.assertIn('errorStyle="information"', s2_xml)
-            self.assertIn("OFFSET(_MD!$AO$", s2_xml)
+            self.assertIn("OFFSET(_MD!$AY$", s2_xml)
             self.assertIn("IF('1_Overview'!$A$", s2_xml)
             self.assertIn("1000 MHz (pll_npu/1)", s2_xml)  # Default Freq column!
             self.assertIn("1000 MHz (pll_npu/1)", s5_xml)
@@ -494,7 +539,7 @@ class TestSocCrgFullSuite(unittest.TestCase):
             self.assertIn("} clk_dmac[", top_rdl)
             self.assertNotIn("clk_dmac_icg", top_rdl)
             top_sdc = (out_dir / "top_crg" / "sdc" / "top_crg_func.sdc").read_text(encoding="utf-8")
-            # Pure standard SDC 2.1 (zero crg_sdc_utils.tcl, zero CRG_* input globals, direct create_clock/create_generated_clock/set_clock_groups!)
+            # Pure standard SDC 2.2 (zero crg_sdc_utils.tcl, zero CRG_* input globals, direct create_clock/create_generated_clock/set_clock_groups!)
             self.assertNotIn("crg_sdc_utils.tcl", top_sdc)
             self.assertNotIn("CRG_HIER", top_sdc)
             self.assertIn("create_clock -name osc_24m -period 41.6667 -waveform {0.0000 20.8333} [get_ports osc_24m]", top_sdc)
@@ -505,8 +550,8 @@ class TestSocCrgFullSuite(unittest.TestCase):
             self.assertNotIn("u_clk_sys_div2/u_div_out_mux", top_sdc)
             self.assertIn('set_case_analysis 0 [get_pins "u_top_crg/u_clk_tree/u_clk_ddr_ctrl_div/u_div_out_mux/sel"]', top_sdc)
             self.assertIn("create_generated_clock -name clk_apb_fab", top_sdc)
-            self.assertIn("-edges {1 2 17}", top_sdc)
-            self.assertIn("set_clock_groups -name grp_async_top_crg -asynchronous", top_sdc)
+            self.assertIn("-edges {1 2 17} -add", top_sdc)
+            self.assertIn("set_clock_groups -asynchronous -allow_paths -name grp_async_top_crg", top_sdc)
             self.assertIn("set CRG_ALL_CLKS [list ", top_sdc)
             top_top_sv = (out_dir / "top_crg" / "rtl" / "top_crg.sv").read_text(encoding="utf-8")
             self.assertIn("crg_rst_cause #(", top_top_sv)
@@ -679,10 +724,10 @@ class TestSocCrgFullSuite(unittest.TestCase):
             self.assertNotIn("[list pll_cpu ", phys_cpu_blk)
             self.assertNotIn("[list pll_sys ", phys_cpu_blk)
             self.assertIn("clk_spi0", peri_func_txt)
-            # Verify SYNC_ICG uses exact 1/N pulse -edges {1 2 <2N+1>} directly in SDC
-            self.assertIn("-edges {1 2 5}", top_sdc)
-            self.assertIn("-edges {1 2 9}", top_sdc)
-            self.assertIn("-edges {1 2 17}", top_sdc)
+            # Each synchronous divider has a single ratio specification.
+            self.assertIn("-divide_by 2 -add", top_sdc)
+            self.assertIn("-divide_by 4 -add", top_sdc)
+            self.assertIn("-edges {1 2 17} -add", top_sdc)
             # Verify ARM CLKEN creates NO generated clock and emits multicycle template guidance
             self.assertNotIn("create_generated_clock -name aclken_cpu_dbg", cpu_func_txt)
             self.assertNotIn("create_generated_clock -name pclken_peri_apb", peri_func_txt)
@@ -976,7 +1021,7 @@ class TestSocCrgFullSuite(unittest.TestCase):
             self.assertIn("not exported by 'top_crg'", str(ctx2.exception))
 
     def test_verilator_lint_and_live_simulation(self) -> None:
-        """If Verilator is installed: lint all 20 crg_lib modules, lint all 4 generated top CRGs
+        """If Verilator is installed: lint all crg_lib modules, lint all 4 generated top CRGs
         with PeakRDL-compatible stubs (-Wall 0 warnings!), and execute tb/tb_crg_lib.sv live!
         """
         if not shutil.which("verilator"):
@@ -1091,7 +1136,7 @@ class TestSocCrgFullSuite(unittest.TestCase):
             mdir = tmp_dir / "obj_tb"
             build = subprocess.run(
                 [
-                    "verilator", "--binary", "--timing", "-Wall", *_verilator_cxx_flags(),
+                    "verilator", "--binary", "--timing", "--assert", "-Wall", *_verilator_cxx_flags(),
                     "-Wno-TIMESCALEMOD", "-Wno-PROCASSINIT", "-Wno-BLKSEQ",
                     "-Wno-IMPLICITSTATIC", "-Wno-SYNCASYNCNET",
                     "--Mdir", str(mdir), f"-I{_REPO_ROOT / 'crg_lib'}",
@@ -1157,6 +1202,8 @@ class TestSocCrgFullSuite(unittest.TestCase):
                     "module TECH_CLK_BUF(input logic I, output logic Z); assign Z = I; endmodule\n"
                     "module TECH_CLK_INV(input logic I, output logic ZN); assign ZN = ~I; endmodule\n"
                     "module TECH_CLK_AND2(input logic A1, A2, output logic Z); assign Z = A1 & A2; endmodule\n"
+                    "module TECH_RST_AND2(input logic A1, A2, output logic Z); assign Z = A1 & A2; endmodule\n"
+                    "module TECH_RST_OR2(input logic A1, A2, output logic Z); assign Z = A1 | A2; endmodule\n"
                     "module TECH_CLK_OR2(input logic A1, A2, output logic Z); assign Z = A1 | A2; endmodule\n"
                     "module TECH_CLK_MUX2(input logic I0, I1, S, output logic Z); assign Z = S ? I1 : I0; endmodule\n"
                     "module TECH_RST_MUX2(input logic I0, I1, S, output logic Z); assign Z = S ? I1 : I0; endmodule\n"
@@ -1171,7 +1218,7 @@ class TestSocCrgFullSuite(unittest.TestCase):
                     "endmodule\n"
                     "module BUFG(input logic I, output logic O); assign O = I; endmodule\n"
                     "module BUFGCE(input logic I, CE, output logic O); assign O = I & CE; endmodule\n"
-                    'module BUFGMUX #(parameter string CLK_SEL_TYPE = "SYNC") (input logic I0, I1, S, output logic O); assign O = S ? I1 : I0; endmodule\n'
+                    'module BUFGCTRL #(parameter string PRESELECT_I0 = "FALSE", PRESELECT_I1 = "FALSE") (input logic I0, I1, CE0, CE1, IGNORE0, IGNORE1, S0, S1, output logic O); assign O = (CE0 & S0 & I0) | (CE1 & S1 & I1); endmodule\n'
                     "module dft_occ_macro #(parameter int CAPTURE_PULSES=2) (\n"
                     "  input logic fast_clk, slow_clk, rst_n, scan_mode, atpg_mode, atspeed_mode, scan_en, occ_bypass, si,\n"
                     "  output logic so, occ_clk_out\n"
@@ -1179,15 +1226,13 @@ class TestSocCrgFullSuite(unittest.TestCase):
                     "/* verilator lint_on UNUSEDSIGNAL */\n",
                     encoding="utf-8",
                 )
-                for macro in ("CRG_TECH_ASIC_STD", "CRG_TECH_FPGA", "CRG_TECH_DFT_OCC"):
-                    for top_m in (
-                        "crg_clk_buf", "crg_dft_clk_mux", "crg_icg",
-                        "crg_rst_sync", "crg_cdc_sync", "crg_sync_div_grp", "crg_clk_div_int", "crg_occ", "crg_cbc",
-                    ):
+                for macro in ("", "CRG_TECH_ASIC_STD", "CRG_TECH_FPGA", "CRG_TECH_DFT_OCC",
+                              "CRG_TECH_FPGA+CRG_FPGA_BUF_USE_BUFG+CRG_FPGA_ICG_USE_BUFGCE+CRG_FPGA_MUX_USE_BUFGMUX"):
+                    for top_m in [Path(file).stem for file in lib_files]:
                         res = subprocess.run(
                             [
                                 "verilator", "--lint-only", "-Wall",
-                                f"+define+{macro}", f"-I{_REPO_ROOT / 'crg_lib'}",
+                                *([f"+define+{macro}"] if macro else []), f"-I{_REPO_ROOT / 'crg_lib'}",
                                 str(asic_stubs), *lib_files, "--top-module", top_m,
                             ],
                             capture_output=True, text=True,
@@ -1311,7 +1356,7 @@ class TestSocCrgFullSuite(unittest.TestCase):
                 p_ovl,
                 config_rows=[
                     ["module_name", "ovl_crg", ""], ["crg_role", "SUBSYS", ""], ["subsys_name", "OVL", ""],
-                    ["apb_base_addr", "0x4000_0800", ""], ["apb_clk_name", "clk_sys_div2", ""],
+                    ["apb_base_addr", "0x4000_0000", ""], ["apb_clk_name", "clk_sys_div2", ""],
                     ["apb_rst_name", "por_rst_n", ""], ["por_rst_name", "por_rst_n", ""],
                 ],
                 clk_source_rows=[["clk_sys_div2", "TOP_IN", 600, 50, "dom_sys", "top_crg", "", "N", ""]],
@@ -1605,7 +1650,7 @@ class TestSocCrgFullSuite(unittest.TestCase):
             self.assertIn("E2E cpu_subsys_crg APB", sim.stdout)
 
     def test_bottomup_sdc_methodology_and_integration(self) -> None:
-        """Verify Pure Standard SDC 2.1 architecture & all 4 subsystem/top-level integration features:
+        """Verify Pure Standard SDC 2.2 architecture & all 4 subsystem/top-level integration features:
         - ZERO `crg_sdc_utils.tcl` / `clk_name_map.tcl` clutter (8 pure standard SDCs in soc_overview/sdc/: func + 4 modes + 3 scans)
         - Feature 1: `CRG_EXT_CLK_*` & `CRG_SRC_PIN_*` (port/pin auto-detect) in both per-block and full-chip SDCs
         - Feature 2: Split `CRG_SKIP_ASYNC_GROUPS` vs `CRG_SKIP_PHYS_EXCL` + exported `CRG_DOM_<mod>_<dom>` / `CRG_DOM_soc_<dom>`
@@ -1642,7 +1687,7 @@ class TestSocCrgFullSuite(unittest.TestCase):
             self.assertNotIn("CRG_SKIP_", bu_txt)
             self.assertIn("create_clock -name osc_24m -period 41.6667 -waveform {0.0000 20.8333} [get_ports osc_24m]", bu_txt)
             self.assertIn("create_clock -name pll_cpu -period 0.5000 -waveform {0.0000 0.2500} [get_pins \"u_cpu_sub/u_cpu_crg/pll_cpu\"]", bu_txt)
-            self.assertIn("set_clock_groups -name grp_soc_full_async -asynchronous", bu_txt)
+            self.assertIn("set_clock_groups -asynchronous -allow_paths -name grp_soc_full_async", bu_txt)
             self.assertIn("set CRG_ALL_CLKS [list ", bu_txt)
             self.assertLess(bu_txt.index("CRG Instance: top_crg"), bu_txt.index("CRG Instance: cpu_subsys_crg"))
             self.assertLess(bu_txt.index("CRG Instance: top_crg"), bu_txt.index("CRG Instance: npu_subsys_crg"))
@@ -1694,7 +1739,7 @@ class TestSocCrgFullSuite(unittest.TestCase):
             cpu_ft = (out_dir / "cpu_subsys_crg" / "sdc" / "cpu_subsys_crg_func.sdc").read_text(encoding="utf-8")
             self.assertNotIn("CRG_EXT_CLK_", cpu_ft)
             self.assertNotIn("CRG_SRC_PIN_", cpu_ft)
-            self.assertNotIn("foreach ", cpu_ft)
+            self.assertIn("foreach {_g_src _g_dst}", cpu_ft)
             self.assertIn('create_clock -name pll_cpu -period 0.5000 -waveform {0.0000 0.2500} [get_pins "u_cpu_sub/u_cpu_crg/pll_cpu"]', cpu_ft)
             self.assertIn("-physically_exclusive", cpu_ft)
             self.assertIn("-asynchronous", cpu_ft)
@@ -1751,7 +1796,7 @@ class TestSocCrgFullSuite(unittest.TestCase):
             for dv in mode_dvs:
                 f1 = dv.find("s:formula1", ns)
                 self.assertIsNotNone(f1)
-                self.assertIn("OFFSET(_MD!$AO$", f1.text)
+                self.assertIn("OFFSET(_MD!$AY$", f1.text)
             r2_el = root.find('.//s:row[@r="2"]', ns)
             mode_hdr_formulas = [c.find("s:f", ns).text for c in r2_el.findall("s:c", ns) if c.find("s:f", ns) is not None]
             self.assertEqual(len(mode_hdr_formulas), 8)
@@ -2142,13 +2187,13 @@ class TestSocCrgFullSuite(unittest.TestCase):
             self.assertIn("crg_rst_or2.sv", fl_txt)
             func_sdc = generate_func_sdc(inv_crg, hier_prefix="u_sub/u_inv_crg/")
             self.assertNotIn("CRG_HIER", func_sdc)
-            self.assertIn("u_sub/u_inv_crg/u_clk_tree/*/u_sync_*/u_sync_cell/D", func_sdc)
-            self.assertIn("u_sub/u_inv_crg/u_clk_tree/*/*/*/u_sync_*/u_sync_cell/D", func_sdc)
-            self.assertIn("u_sub/u_inv_crg/u_rst_cause/u_sync_*/u_sync_cell/D", func_sdc)
+            self.assertIn("sync_ff0_q_reg", func_sdc)
+            self.assertIn("u_sync_cell", func_sdc)
+            self.assertIn("-through $_data -to $_sync_cell", func_sdc)
             self.assertIn('"u_sub/u_inv_crg/u_csr/*/*"', func_sdc)
-            self.assertIn('div_tx_buf_*_q*', func_sdc)
+            self.assertNotIn('div_tx_buf_*_q*', func_sdc)
             self.assertIn("-divide_by 1 -invert", func_sdc)
-            self.assertIn("-combinational -add", func_sdc)
+            self.assertIn("-divide_by 1 -add", func_sdc)
             self.assertIn("clk_mux_direct_mux__osc_24m", func_sdc)
             self.assertIn("clk_mux_direct_mux__pll_sys", func_sdc)
             self.assertIn("grp_mux_inv_crg_clk_mux_direct", func_sdc)
@@ -2214,9 +2259,9 @@ class TestSocCrgFullSuite(unittest.TestCase):
             self.assertAlmostEqual(sub_standalone_lp.clk_freqs["clk_sub_mux"], 50.0, places=3)
 
             # V3 P0-3, P1-1, P1-2, P1-3, P1-4, P1-5, P1-6 regressions:
-            self.assertIn("u_sync_*/*/*/u_sync_cell/D", func_sdc)
-            self.assertIn("is_div1_neg_q", func_sdc)
-            self.assertIn("is_odd_neg_q", func_sdc)
+            self.assertIn("sizeof_collection $_sync_cell", func_sdc)
+            self.assertIn("-ignore_clock_latency", func_sdc)
+            self.assertIn("set_false_path -hold", func_sdc)
             self.assertIn(".scan_en        (dft_scan_en)", (out_dir / "rtl" / "inv_crg_clk_tree.sv").read_text(encoding="utf-8"))
             pll_gate_sv = (_REPO_ROOT / "crg_lib" / "crg_pll_gate.sv").read_text(encoding="utf-8")
             self.assertIn("crg_rst_and2 u_pll_lock_rst_and", pll_gate_sv)
@@ -2274,6 +2319,15 @@ class TestSocCrgFullSuite(unittest.TestCase):
             dft_case_inv = (out_dir / "constraints" / "inv_crg_dft_crg_case.tcl").read_text(encoding="utf-8")
             self.assertIn('u_clk_tree/u_clk_occ_test/u_occ_fast_icg/en', dft_case_inv)
 
+            occ = "u_clk_tree/u_clk_occ_test/"
+            self.assertIn(occ + "u_occ_scan_icg/clk_in", dft_case_inv)
+            for val in (0, 1):
+                self.assertRegex(dft_case_inv, rf"set_case_analysis {val} .*{occ}u_occ_scan_icg/en")
+            self.assertIn(occ + 'u_occ_scan_icg"', dt_tcl)
+            self.assertIn(occ + "u_sync_rst_scan/*", dt_tcl)
+            self.assertNotIn("u_clk_tree/*/u_sync_rst/*", dt_tcl)
+            self.assertNotIn("u_clk_tree/*/u_sync_se/*", dt_tcl)
+
             # V4 P0-1 & P1-1 regressions:
             self.assertIn('get_cells -quiet -hier -filter "full_name =~ ${pattern} && is_hierarchical == false"', dt_tcl)
             self.assertIn('get_cells -quiet -hier -filter "full_name =~ ${hinst_pat}/* && is_sequential == true"', ns_tcl)
@@ -2281,8 +2335,8 @@ class TestSocCrgFullSuite(unittest.TestCase):
             self.assertIn('"u_clk_tree/u_clk_occ_test/u_occ_fast_icg"', dt_tcl)
 
             # V5 P1-1 & P2-1 regressions:
-            self.assertIn("u_clk_tree/*/*/*/*/u_sync_*/u_sync_cell/D", func_sdc)
-            self.assertIn("u_clk_tree/*/*/*/*/u_sync_*/s1_q*/D", func_sdc)
+            self.assertIn("set _data [get_pins -quiet", func_sdc)
+            self.assertIn("/d_async", func_sdc)
             self.assertIn("cls0_crg_pll_cls", full_html_txt)
 
     def test_v2_refactor_suite(self) -> None:
@@ -2520,6 +2574,22 @@ reset_tree:
 """,
                 encoding="utf-8",
             )
+
+            for entry, overview, scope in ((top_yaml, "soc_overview", "soc_full"),
+                                           (mid_yaml, "mid_crg_overview", "mid_crg")):
+                portable = t / ("portable_" + scope)
+                self.assertEqual(generate([str(entry), "-o", str(portable)]), 0)
+                self.assertFalse((portable / "specs").exists())
+                exports = portable / overview / "specs"
+                for ext in ("yaml", "xlsx"):
+                    exported = exports / f"{entry.stem}.{ext}"
+                    self.assertEqual(generate([str(exported), "--check-only"]), 0)
+                    mid = load_crg_spec(exports / f"mid_crg.{ext}")
+                    self.assertEqual(mid.sub_crgs[0].spec_file, f"leaf_crg.{ext}")
+                    self.assertTrue((exports / mid.sub_crgs[0].spec_file).is_file())
+                folder = portable / overview / "sdc"
+                self.assertIn("u_leaf_pll/CLKOUT", (folder / f"{scope}.sdc").read_text())
+                self.assertIn("exclusive_pairs", load_yaml((folder / f"{scope}_sdc_manifest.yaml").read_text()))
 
             # 2a. Full 3-level CLI run from top_crg.yaml
             out_full = t / "out_full"
@@ -2880,7 +2950,6 @@ reset_tree:
         """Verify CRG_V2_AUDIT_FIX_2 (soc_crg_v2_2.md): P0-1..4, P1-1..2, P2-1."""
         import re
         from tools.crg_tool.schema import expand_sub_crgs
-        from tools.crg_gen import main as cli_main
 
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
@@ -3054,14 +3123,14 @@ reset_tree:
             # SYNC_DIV OFF in mode LOW gates u_anchor_*/clk_in & sw_clk_en[0]
             self.assertIn("u_anchor_clk_b_sync/clk_in", integ)
             self.assertIn("u_sync_grp_grp_b/sw_clk_en\\[0\\]", integ)
-            # clk_obs truncation + CDC/datapath_only exceptions in Track B
+            # clk_obs truncation + externally owned CDC in Track B
             self.assertIn("u_clk_tree/u_clk_obs/u_obs_in_icg/en", integ)
-            self.assertIn("set_max_delay 1.50 -datapath_only", integ)
-            self.assertIn("div_tx_buf_*_q*", integ)
+            self.assertNotIn("set_max_delay", integ)
+            self.assertNotIn("div_tx_buf_*_q*", integ)
             self.assertNotIn("set_multicycle_path 2 -setup -start", integ)
             # P0-3: Independent LOCAL_PLL domains queued separately as pure strings & emitted per-group
-            self.assertIn('lappend ::CRG_DEFERRED_ASYNC_GROUPS [list "${_pfx}grp_cpu_crg_dom_plla_async" $_priv_dom_clks 1]', integ)
-            self.assertIn('lappend ::CRG_DEFERRED_ASYNC_GROUPS [list "${_pfx}grp_cpu_crg_dom_pllb_async" $_priv_dom_clks 1]', integ)
+            self.assertIn('lappend ::CRG_DEFERRED_ASYNC_GROUPS [list "${_pfx}grp_cpu_crg_dom_plla_async" $_priv_dom_clks 0]', integ)
+            self.assertIn('lappend ::CRG_DEFERRED_ASYNC_GROUPS [list "${_pfx}grp_cpu_crg_dom_pllb_async" $_priv_dom_clks 0]', integ)
             self.assertIn("set gname [lindex $item 0]", integ)
             self.assertIn("-master_clock $_mc", integ)
             for line in integ.splitlines():
@@ -3072,7 +3141,6 @@ reset_tree:
 
     def test_v2_3_signoff_fixes(self) -> None:
         """Verify CRG_V2_AUDIT_FIX_3 (soc_crg_v2_3.md): P0-1..2, P1-1..2, P2."""
-        from tools.crg_gen import main as cli_main
 
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
@@ -3152,7 +3220,7 @@ instances:
             integ = (ov / "sdc" / "pcie0_top_integ.tcl").read_text(encoding="utf-8")
 
             # Every expanded MUX branch must retain pre-existing clocks.
-            self.assertIn("-master_clock $_mc -divide_by 1 -combinational -add", integ)
+            self.assertIn("-master_clock $_mc -divide_by 1 -add", integ)
             self.assertNotIn("-combinational [get_pins", integ)
 
             # P0-2: DIV -> ICG channel OFF gates ICG (u_clk_div_icg/u_icg/en), NEVER DIV stage (u_clk_div_icg_div/u_icg/en)
@@ -3169,7 +3237,6 @@ instances:
 
     def test_v2_1_dft_handoff_suite(self) -> None:
         """Verify CRG_V2_1_DFT_HANDOFF_PLAN (soc_crg_v2_1_dft.md): 3 OCC modes, scan_mux, 3-vendor handoff & Verilator -Wall."""
-        from tools.crg_gen import main as cli_main
         from tools.crg_tool.gen_rtl import CRG_LIB_FILES
         from tools.crg_tool.yaml_io import load_yaml
 
@@ -3271,7 +3338,7 @@ reset_tree:
                     self.assertNotIn("dft_occ_si", top_sv)
                     self.assertNotIn("dft_occ_so", top_sv)
                     self.assertNotIn("u_occ_fast_icg/en", case_tcl)
-                    self.assertIn('"u_clk_tree/u_clk_osc_fast"', dt_tcl)
+                    self.assertIn('u_clk_tree/u_clk_osc_fast" 1', dt_tcl)
                     self.assertNotIn("u_occ_fast_icg", dt_tcl)
                 elif exp_mode == "INTERNAL":
                     self.assertIn("crg_occ #(", clk_sv)
@@ -3326,7 +3393,7 @@ reset_tree:
                     lib_svs = [str(_REPO_ROOT / "crg_lib" / f) for f in CRG_LIB_FILES]
                     cmd = [
                         verilator, "--lint-only", "-Wall",
-                        "-Wno-DECLFILENAME", "-Wno-MULTIDRIVEN", "-Wno-UNUSEDPARAM", "-Wno-UNUSEDSIGNAL",
+                        "-Wno-DECLFILENAME", "-Wno-MULTIDRIVEN", _CSR_LINT, "-Wno-UNUSEDPARAM",
                         f"-I{_REPO_ROOT / 'crg_lib'}",
                         *lib_svs,
                         str(out_d / "rtl" / "dft_demo_crg_clk_tree.sv"),
@@ -3337,7 +3404,6 @@ reset_tree:
 
     def test_v2_1_p1_polish_suite(self) -> None:
         """Verify CRG_V2_1_POLISH (soc_crg_v2_1_p1.md): P1-1..4 and ENH-1..2."""
-        from tools.crg_gen import main as cli_main
         from tools.crg_tool.gen_rtl import CRG_LIB_FILES
 
         verilator = shutil.which("verilator")
@@ -3405,7 +3471,7 @@ reset_tree:
                 encoding="utf-8",
             )
             out_hier = t / "out_hier"
-            self.assertEqual(cli_main([str(blk_y), "-o", str(out_hier)]), 0)
+            self.assertEqual(cli_main([str(blk_y), "-o", str(out_hier)] + (["--run-peakrdl"] if _resolve_peakrdl_env() else [])), 0)
 
             top_sv = (out_hier / "rtl" / "blk_crg.sv").read_text(encoding="utf-8")
             # P1-1 + RTL-P0-4: u_dft_apb_clk_mux takes osc_24m_scan_safe (NOT bare osc_24m) and feeds u_csr/u_sync_por_apb/u_rst_cause via apb_clk_scan_safe
@@ -3423,7 +3489,7 @@ reset_tree:
                 res = subprocess.run(
                     [
                         verilator, "--lint-only", "-Wall",
-                        "-Wno-DECLFILENAME", "-Wno-MULTIDRIVEN", "-Wno-UNUSEDPARAM", "-Wno-UNUSEDSIGNAL",
+                        "-Wno-DECLFILENAME", "-Wno-MULTIDRIVEN", _CSR_LINT, "-Wno-UNUSEDPARAM",
                         f"-I{_REPO_ROOT / 'crg_lib'}",
                         *lib_svs,
                         str(out_hier / "rtl" / "blk_crg_csr_pkg.sv"),
@@ -3628,7 +3694,6 @@ reset_tree:
         """Verify CRG_V2_1_FINAL_POLISH (soc_crg_v3.md): P1-1..3, P2-1..3, and 8-way MUX Excel formulas."""
         import xml.etree.ElementTree as ET
         import zipfile
-        from tools.crg_gen import main as cli_main
         from tools.crg_tool.excel_template import write_crg_excel
         from tools.crg_tool.gen_rtl import CRG_LIB_FILES
         from tools.crg_tool.graph import analyze_crg
@@ -3694,7 +3759,7 @@ reset_tree:
                 res = subprocess.run(
                     [
                         verilator, "--lint-only", "-Wall",
-                        "-Wno-DECLFILENAME", "-Wno-MULTIDRIVEN", "-Wno-UNUSEDPARAM", "-Wno-UNUSEDSIGNAL",
+                        "-Wno-DECLFILENAME", "-Wno-MULTIDRIVEN", _CSR_LINT, "-Wno-UNUSEDPARAM",
                         f"-I{_REPO_ROOT / 'crg_lib'}",
                         *lib_svs,
                         str(out_min / "rtl" / "min_crg_csr_pkg.sv"),
@@ -3941,7 +4006,7 @@ instances:
                 self.assertIn(hdr_tok, sst_xml)
             self.assertIn('ref="A1:AD', mc_xml)
             self.assertIn("800 MHz (clk_s7)", mc_xml)
-            self.assertIn('ref="A1:BD', md_xml)
+            self.assertIn('ref="A1:BS', md_xml)
             self.assertIn("800 MHz (clk_s7/1)", md_xml)
             self.assertIn("500 MHz (clk_s4/1)", md_xml)
             self.assertIn("_MC!$V3", ct_xml)
@@ -3950,7 +4015,6 @@ instances:
     def test_v2_1_hotfix_suite(self) -> None:
         """Verify CRG_V2_1_HOTFIX (soc_crg_v2_1.md): At-Speed MUX filtering, Tessent -silent, and __version__ 2.1.0."""
         import tools.crg_tool as crg_pkg
-        from tools.crg_gen import main as cli_main
         from tools.crg_tool.graph import analyze_crg
         from tools.crg_tool.schema import load_crg_spec
 
@@ -4250,7 +4314,6 @@ endmodule
 
     def test_v5_final_closeout_suite(self) -> None:
         """Verify CRG_V2_1_FINAL_CLOSEOUT (soc_crg_v5.md): unlocked PLL bypass, u_sync_pll_en CTS ignore, warning dedup."""
-        from tools.crg_gen import main as cli_main
         from tools.crg_tool.gen_rtl import CRG_LIB_FILES
         from tools.crg_tool.graph import analyze_crg
         from tools.crg_tool.schema import load_crg_spec
@@ -4321,7 +4384,7 @@ reset_tree:
                 encoding="utf-8",
             )
             out_ul = t / "out_ul"
-            self.assertEqual(cli_main([str(ul_y), "-o", str(out_ul)]), 0)
+            self.assertEqual(cli_main([str(ul_y), "-o", str(out_ul)] + (["--run-peakrdl"] if _resolve_peakrdl_env() else [])), 0)
 
             clk_sv = (out_ul / "rtl" / "ul_pll_crg_clk_tree.sv").read_text(encoding="utf-8")
             top_sv = (out_ul / "rtl" / "ul_pll_crg.sv").read_text(encoding="utf-8")
@@ -4346,7 +4409,7 @@ reset_tree:
                 res = subprocess.run(
                     [
                         verilator, "--lint-only", "-Wall",
-                        "-Wno-DECLFILENAME", "-Wno-MULTIDRIVEN", "-Wno-UNUSEDPARAM", "-Wno-UNUSEDSIGNAL",
+                        "-Wno-DECLFILENAME", "-Wno-MULTIDRIVEN", _CSR_LINT, "-Wno-UNUSEDPARAM",
                         f"-I{_REPO_ROOT / 'crg_lib'}",
                         *lib_svs,
                         str(out_ul / "rtl" / "ul_pll_crg_csr_pkg.sv"),
@@ -4481,11 +4544,11 @@ reset_tree:
             filelist = out / "soc_overview/rtl/soc_full_crg_filelist_abs.f"
             build = subprocess.run([
                 "verilator", "--binary", "--timing", *_verilator_cxx_flags(),
-                "-Wno-MULTIDRIVEN", "-f", str(filelist),
+                "-Wno-MULTIDRIVEN", _CSR_LINT, "-f", str(filelist),
                 str(_REPO_ROOT / "tb/tb_soc_dft.sv"), "--top-module", "tb_soc_dft",
             ], cwd=td, capture_output=True, text=True)
             self.assertEqual(build.returncode, 0, build.stderr)
-            for mode in ("MBIST", "SHIFT", "CAPTURE"):
+            for mode in ("MBIST", "SHIFT", "CAPTURE", "ATSPEED_SHIFT", "ATSPEED_CAPTURE"):
                 with self.subTest(mode=mode):
                     sim = subprocess.run([str(Path(td) / "obj_dir/Vtb_soc_dft"), "+" + mode],
                                          cwd=td, capture_output=True, text=True, timeout=30)
@@ -4504,9 +4567,14 @@ reset_tree:
                 "-o", str(out), "--run-peakrdl",
             ]), 0)
             rtl = out / "rtl"
+            cpu = analyze_crg(load_crg_spec(_REPO_ROOT / "examples/subsys_cpu_crg.xlsx"))
+            offsets = {r.name: r.offset for r in cpu.registers}
+            params = dict(SEL=offsets["CLK_SEL_CLK_CPU_BUS"], DIV=offsets["CLK_DIV_CLK_CPU_BUS"],
+                          SW_CLR=offsets["SW_RST_CPU"] + 8, EN_CLR=offsets["CLK_EN_CPU"] + 8)
             build = subprocess.run([
                 "verilator", "--binary", "--timing", *_verilator_cxx_flags(),
-                "-Wno-TIMESCALEMOD", "-Wno-MULTIDRIVEN", "-f", "crg_filelist.f",
+                *(f"-G{key}_ADDR=12'd{val}" for key, val in params.items()),
+                "-Wno-TIMESCALEMOD", "-Wno-MULTIDRIVEN", _CSR_LINT, "-f", "crg_filelist.f",
                 str(_REPO_ROOT / "tb/tb_crg_mbist.sv"), "--top-module", "tb_crg_mbist",
             ], cwd=rtl, capture_output=True, text=True)
             self.assertEqual(build.returncode, 0, build.stderr)
@@ -4554,9 +4622,9 @@ reset_tree:
                         "--lint-only",
                         "-Wall",
                         "-Wno-DECLFILENAME",
-                        "-Wno-MULTIDRIVEN",
+                        "-Wno-MULTIDRIVEN", _CSR_LINT,
                         "-Wno-UNUSEDPARAM",
-                        "-Wno-UNUSEDSIGNAL",
+
                         f"-I{_REPO_ROOT / 'crg_lib'}",
                         *sv_files,
                         "--top-module",
@@ -5006,7 +5074,7 @@ reset_tree:
         from crg_tool import __version__
         from crg_tool.gen_diagram import _build_full_soc_clock_layout, _build_single_clock_layout, _route_all_edges
 
-        self.assertEqual(__version__, "2.2.1")
+        self.assertEqual(__version__, "2.2.2")
 
         with tempfile.TemporaryDirectory() as td:
             t = Path(td)
@@ -5571,6 +5639,7 @@ reset_tree: []
 
     int fast_cnt_div, div_edges, clken_pulses, i;
     logic [31:0] rd;
+    wire unused_rd = ^rd | s_apb_pslverr;
 
     initial begin
         #60 por_rst_n = 1'b1;
@@ -5578,18 +5647,20 @@ reset_tree: []
 
         // Single APB write to change clk_dyn_div from /2 -> /4 and pclken_dyn from /2 -> /5
         apb_write(12'h{reg_off['CLK_DIV_CLK_DYN_DIV']:03X}, 32'd4);
+        apb_read(12'h{reg_off['DIV_STATUS_CLK_DYN_DIV']:03X}, rd);
+        if (rd[16] !== 1'b1) $fatal(1, "Expected in-flight DIV busy");
         apb_write(12'h{reg_off['CLK_DIV_PCLKEN_DYN']:03X}, 32'd5);
 
         // Poll until both div_busy bits deassert
         for (i = 0; i < 40; i = i + 1) begin
             apb_read(12'h{reg_off['DIV_STATUS_CLK_DYN_DIV']:03X}, rd);
-            if (rd[31] == 1'b0) break;
+            if (rd[16] == 1'b0) break;
         end
         if (rd[3:0] !== 4'd4) $fatal(1, "DIV_STATUS_CLK_DYN_DIV div_curr=%0d expected 4 after 1st write!", rd[3:0]);
 
         for (i = 0; i < 40; i = i + 1) begin
             apb_read(12'h{reg_off['DIV_STATUS_PCLKEN_DYN']:03X}, rd);
-            if (rd[31] == 1'b0) break;
+            if (rd[16] == 1'b0) break;
         end
         if (rd[3:0] !== 4'd5) $fatal(1, "DIV_STATUS_PCLKEN_DYN div_curr=%0d expected 5 after 1st write!", rd[3:0]);
 
@@ -5629,7 +5700,7 @@ endmodule
                 comp = subprocess.run(
                     [
                         verilator, "--binary", "--timing", *_verilator_cxx_flags(), "-Wall",
-                        "-Wno-DECLFILENAME", "-Wno-MULTIDRIVEN", "-Wno-UNUSEDPARAM", "-Wno-UNUSEDSIGNAL",
+                        "-Wno-DECLFILENAME", "-Wno-MULTIDRIVEN", _CSR_LINT, "-Wno-UNUSEDPARAM",
                         "-Wno-BLKSEQ",
                         "--Mdir", str(t / "obj_p01"), f"-I{lib_dir}",
                         *[str(lib_dir / f) for f in CRG_LIB_FILES],
@@ -5791,7 +5862,7 @@ reset_tree: []
 
             # ------------------------------------------------------------------
             # 3. STA-P0-1..6 checks (standalone TOP_IN pins, single-block Track B,
-            #    shared-root reset, datapath_only div_tx_buf, VC SpyGlass \\[*\\],
+            #    shared-root reset, layered CDC, VC SpyGlass \\[*\\],
             #    multi-instance OSC get_pins)
             # ------------------------------------------------------------------
             cpu_xlsx = _REPO_ROOT / "examples" / "subsys_cpu_crg.xlsx"
@@ -5804,7 +5875,7 @@ reset_tree: []
             self.assertIn("-block_hier", cpu_integ)
             self.assertNotIn("-scan", cpu_integ)
             self.assertNotIn("set_multicycle_path 2 -setup -start", cpu_func)
-            self.assertIn("set_max_delay 0.50 -datapath_only", cpu_func)
+            self.assertIn("set_max_delay $_cdc_default_max -ignore_clock_latency", cpu_func)
             top_crg_ex = analyze_crg(load_crg_spec(_REPO_ROOT / "examples" / "top_crg.xlsx"))
             top_vc = generate_vc_spyglass_tcl(top_crg_ex, hier_prefix=top_crg_ex.spec.config.hier_instance)
             self.assertIn('create_static -name "${_hp}reg_clk_obs_sel"', top_vc)
@@ -6241,9 +6312,9 @@ reset_tree: []
 
         lib_dir = _REPO_ROOT / "crg_lib"
         # P1-4, P1-5, P1-7, P1-8, P1-9: crg_lib RTL checks
-        self.assertIn("u_sync_fast_en_scan", (lib_dir / "crg_occ.sv").read_text(encoding="utf-8"))
+        self.assertIn("capture_done_q", (lib_dir / "crg_occ.sv").read_text(encoding="utf-8"))
         cbc_sv = (lib_dir / "crg_cbc.sv").read_text(encoding="utf-8")
-        self.assertIn(".dft_rst_bypass (dft_rst_bypass | dft_scan_mode)", cbc_sv)
+        self.assertIn(".dft_rst_bypass (dft_rst_bypass)", cbc_sv)
         self.assertIn("sw_req_ack     <= eff_rst_req_n;", cbc_sv)
         self.assertIn("input  logic dft_cg_en,", (lib_dir / "crg_icg_sync.sv").read_text(encoding="utf-8"))
         obs_sv = (lib_dir / "crg_clk_obs.sv").read_text(encoding="utf-8")
@@ -6253,7 +6324,14 @@ reset_tree: []
             "assign force_clken_hi = scan_mode & ((~atspeed_mode) | scan_en);",
             (lib_dir / "crg_clken_gen.sv").read_text(encoding="utf-8"),
         )
-        self.assertIn('.CLK_SEL_TYPE ("ASYNC")', (lib_dir / "crg_dft_clk_mux.sv").read_text(encoding="utf-8"))
+        mux = (lib_dir / "crg_dft_clk_mux.sv").read_text(encoding="utf-8")
+        self.assertIn("BUFGCTRL #(", mux)
+        for index, preselect in enumerate(("TRUE", "FALSE")):
+            self.assertIn(f'.PRESELECT_I{index} ("{preselect}")', mux)
+            self.assertIn(f".IGNORE{index} (1'b1)", mux)
+        for module in ("crg_clk_buf", "crg_dft_clk_mux", "crg_icg", "crg_occ_stub", "crg_cdc_sync"):
+            rtl = (lib_dir / f"{module}.sv").read_text()
+            self.assertIn('`ifdef CRG_TECH_FPGA\n(* KEEP_HIERARCHY = "YES" *)', rtl)
 
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
@@ -6393,7 +6471,7 @@ clock_groups:
             with self.assertRaises(SpecValidationError):
                 load_crg_spec(eg_y)
 
-            # P1-19 & P1-20 & P1-22 & P1-23: Leaf SW_ON ICG emits CDC max_delay; handoff YAML has STUCKAT_CAPTURE
+            # P1-19 & P1-20 & P1-22 & P1-23: Leaf SW_ON ICG avoids blanket CDC delays; handoff YAML has STUCKAT_CAPTURE
             # & dft_occ_modes_by_crg; INTERNAL OCC keeps dft_occ_si/so in boundary ports
             leaf_y = t / "leaf_icg.yaml"
             leaf_y.write_text(
@@ -6435,10 +6513,10 @@ reset_tree: []
             )
             leaf_crg = analyze_crg(load_crg_spec(leaf_y))
             leaf_sdc = generate_func_sdc(leaf_crg)
-            self.assertIn("set_max_delay 1.50 -datapath_only", leaf_sdc)
+            self.assertNotIn("-from [all_clocks]", leaf_sdc)
             leaf_case = generate_dft_crg_case_tcl(leaf_crg)
-            # CDC exceptions placed inside atspeed_capture branch (indented 8 spaces), not top-level
-            self.assertIn("_crg_dft_apply set_max_delay 1.50 -datapath_only", leaf_case)
+            # DFT owns its external clock partition
+            self.assertNotIn("set_max_delay", leaf_case)
             leaf_ho = generate_dft_handoff_yaml(leaf_crg)
             self.assertIn("STUCKAT_CAPTURE:", leaf_ho)
             self.assertIn("dft_occ_modes_by_crg:", leaf_ho)
@@ -6757,6 +6835,7 @@ reset_tree:
 
     logic last_slverr;
     logic [31:0] last_rdata;
+    wire unused_read = ^last_rdata | clk_ack_ch;
     task automatic apb_write(input logic [11:0] addr, input logic [31:0] data);
         @(posedge osc_24m);
         s_apb_psel    <= 1'b1;
@@ -6827,7 +6906,7 @@ endmodule
                 comp = subprocess.run(
                     [
                         verilator, "--binary", "--timing", *_verilator_cxx_flags(), "-Wall",
-                        "-Wno-DECLFILENAME", "-Wno-MULTIDRIVEN", "-Wno-UNUSEDPARAM", "-Wno-UNUSEDSIGNAL",
+                        "-Wno-DECLFILENAME", "-Wno-MULTIDRIVEN", _CSR_LINT, "-Wno-UNUSEDPARAM",
                         "-Wno-BLKSEQ",
                         "--Mdir", str(t / "obj_p2"), f"-I{lib_dir}",
                         *[str(lib_dir / f) for f in CRG_LIB_FILES],
@@ -6974,7 +7053,7 @@ reset_tree:
             en_reg = reg_map["CLK_EN_SYS"]
             st_reg = reg_map["CLK_EN_STATUS_SYS"]
             self.assertEqual(
-                [(f.field_name, f.lsb, f.msb, f.reset_val) for f in en_reg.fields],
+                [(f.field_name, f.lsb, f.msb, 0 if f.field_name == "clk_cbc" else f.reset_val) for f in en_reg.fields],
                 [(f.field_name, f.lsb, f.msb, f.reset_val) for f in st_reg.fields],
             )
             rst_reg = reg_map["SW_RST_SYS"]
@@ -7009,7 +7088,7 @@ reset_tree:
                 lint = subprocess.run(
                     [
                         verilator, "--lint-only", "-Wall",
-                        "-Wno-DECLFILENAME", "-Wno-MULTIDRIVEN", "-Wno-UNUSEDPARAM", "-Wno-UNUSEDSIGNAL",
+                        "-Wno-DECLFILENAME", "-Wno-MULTIDRIVEN", _CSR_LINT, "-Wno-UNUSEDPARAM",
                         f"-I{lib_dir}",
                         *[str(lib_dir / f) for f in CRG_LIB_FILES],
                         str(out_on / "rtl" / "clk_stat_crg_csr_pkg.sv"),
@@ -7059,6 +7138,7 @@ reset_tree:
 
     logic clk_sw, clk_swhw, clk_cbc, clk_sdiv, clk_cken, rst_cbc, rst_sync, rst_hi;
 
+    wire unused_status = s_apb_pslverr ^ clk_cbc;
     clk_stat_crg dut (.*);
 
     int unsigned sw_edges, swhw_edges, sdiv_edges, cken_pulses;
@@ -7193,7 +7273,7 @@ endmodule
                 comp = subprocess.run(
                     [
                         verilator, "--binary", "--timing", *_verilator_cxx_flags(), "-Wall",
-                        "-Wno-DECLFILENAME", "-Wno-MULTIDRIVEN", "-Wno-UNUSEDPARAM", "-Wno-UNUSEDSIGNAL",
+                        "-Wno-DECLFILENAME", "-Wno-MULTIDRIVEN", _CSR_LINT, "-Wno-UNUSEDPARAM",
                         "-Wno-BLKSEQ",
                         "--Mdir", str(t / "obj_stat"), f"-I{lib_dir}",
                         *[str(lib_dir / f) for f in CRG_LIB_FILES],
@@ -7336,7 +7416,7 @@ endmodule
                     lint = subprocess.run(
                         [
                             verilator, "--lint-only", "-Wall",
-                            "-Wno-DECLFILENAME", "-Wno-MULTIDRIVEN", "-Wno-UNUSEDPARAM", "-Wno-UNUSEDSIGNAL",
+                            "-Wno-DECLFILENAME", "-Wno-MULTIDRIVEN", _CSR_LINT, "-Wno-UNUSEDPARAM",
                             f"-I{lib_dir}",
                             *[str(lib_dir / f) for f in CRG_LIB_FILES],
                             str(out_dir / mod / "rtl" / f"{mod}_csr_pkg.sv"),
@@ -7511,7 +7591,7 @@ reset_tree:
                     lint = subprocess.run(
                         [
                             verilator, "--lint-only", "-Wall", "-DCRG_SVA_AUTO_BIND",
-                            "-Wno-DECLFILENAME", "-Wno-MULTIDRIVEN", "-Wno-UNUSEDPARAM", "-Wno-UNUSEDSIGNAL",
+                            "-Wno-DECLFILENAME", "-Wno-MULTIDRIVEN", _CSR_LINT, "-Wno-UNUSEDPARAM",
                             f"-I{lib_dir}",
                             *[str(lib_dir / f) for f in CRG_LIB_FILES],
                             str(out_aud / mname / "rtl" / f"{mname}_csr_pkg.sv"),
@@ -8008,10 +8088,10 @@ reset_tree:
             self.assertIn("$past(por_rst_dft_n) && $past(rst_cause_por_flag)", up_sva)
 
             # P1-1: Full-chip SDC phys_excl_groups keeps BOTH upstream MUX branches and downstream generated div
-            soc_sdc = (out_soc / "soc_overview" / "sdc" / "soc_full_func.sdc").read_text(encoding="utf-8")
+            soc_sdc = (out_soc / "soc_overview" / "sdc" / "soc_full.sdc").read_text(encoding="utf-8")
             self.assertIn("clk_dn_mux_div", soc_sdc)
             self.assertIn("clk_mux_exp", soc_sdc)
-            mux_grp_blk = soc_sdc.split("set_clock_groups -name grp_mux_up_crg_clk_mux_exp -physically_exclusive", 1)[1].split("\n\n", 1)[0]
+            mux_grp_blk = soc_sdc.split('set_clock_groups -name "${_pfx}grp_mux_up_crg_clk_mux_exp" -physically_exclusive', 1)[1].split("\n\n", 1)[0]
             self.assertIn("clk_mux_exp", mux_grp_blk)
             self.assertIn("clk_dn_mux_div", mux_grp_blk)
 
@@ -8056,17 +8136,17 @@ reset_tree:
 
             # Verilator -Wall lint on cdc_sync_stages=3 generated RTL
             verilator = shutil.which("verilator")
-            if verilator and shutil.which("peakrdl"):
+            if verilator and _resolve_peakrdl_env():
                 self.assertEqual(cli_main([str(up_y), "-o", str(t / "up_pk"), "--run-peakrdl"]), 0)
                 lib_dir = _REPO_ROOT / "crg_lib"
                 lint = subprocess.run(
                     [
                         verilator, "--lint-only", "-Wall", "-DCRG_SVA_AUTO_BIND",
-                        "-Wno-DECLFILENAME", "-Wno-MULTIDRIVEN", "-Wno-UNUSEDPARAM", "-Wno-UNUSEDSIGNAL",
+                        "-Wno-DECLFILENAME", "-Wno-MULTIDRIVEN", _CSR_LINT, "-Wno-UNUSEDPARAM",
                         f"-I{lib_dir}",
                         *[str(lib_dir / f) for f in CRG_LIB_FILES],
-                        str(t / "up_pk" / "csr" / "up_crg_csr_pkg.sv"),
-                        str(t / "up_pk" / "csr" / "up_crg_csr.sv"),
+                        str(t / "up_pk" / "rtl" / "up_crg_csr_pkg.sv"),
+                        str(t / "up_pk" / "rtl" / "up_crg_csr.sv"),
                         str(t / "up_pk" / "rtl" / "up_crg_clk_tree.sv"),
                         str(t / "up_pk" / "rtl" / "up_crg_rst_tree.sv"),
                         str(t / "up_pk" / "rtl" / "up_crg.sv"),
@@ -8310,6 +8390,7 @@ reset_tree:
     // 2) crg_pll_gate unlock/relock
     logic pll_lock;
     logic pll_lock_sync, pll_clk_out;
+    wire unused_mon = pll_clk_out | pulse_s[0] | ack_s | busy_s;
     crg_pll_gate #(.SYNC_STAGES(3), .RST_SYNC_STAGES(3)) u_pg (
         .pll_clk_in(clk_in), .pll_lock(pll_lock), .scan_clk(1'b0), .por_rst_n(rst_n),
         .scan_mode(1'b0), .atspeed_mode(1'b0), .dft_pll_bypass(1'b0),
@@ -8388,7 +8469,7 @@ endmodule
                 )
                 sim_build = subprocess.run(
                     [
-                        verilator, "--binary", "--timing", "-Wall", "-Wno-DECLFILENAME", "-Wno-UNUSEDSIGNAL",
+                        verilator, "--binary", "--timing", "-Wall", "-Wno-DECLFILENAME",
                         "-Mdir", str(t / "obj_closeout"),
                         f"-I{lib_dir}",
                         *[str(lib_dir / f) for f in CRG_LIB_FILES],
@@ -8406,7 +8487,7 @@ endmodule
                 self.assertIn("RTL_CLOSEOUT_SIM_PASS", sim_run.stdout)
 
     def test_v2_2_1_signoff_enhancements(self) -> None:
-        """Verify soc_crg.md V2.2.1 enhancements: dynamic CDC max_delay, crg_diff DVFS drift, SVA Cat 8-10."""
+        """Verify soc_crg.md V2.2.2 enhancements: dynamic CDC max_delay, crg_diff DVFS drift, SVA Cat 8-10."""
         import crg_diff
         from crg_tool.yaml_io import load_yaml
 
@@ -8416,7 +8497,7 @@ endmodule
             lib_dir = _REPO_ROOT / "crg_lib"
             has_peakrdl = (shutil.which("peakrdl") is not None) or (_REPO_ROOT / ".venv" / "bin" / "peakrdl").exists()
 
-            # 1. Dynamic CDC max_delay: 2 GHz domain -> 0.50 ns, 24 MHz domain -> 1.50 ns cap
+            # 1. Dynamic CDC max_delay: 2 GHz domain -> 0.50 ns, single domain keeps native setup
             hi_y = t / "hi_2ghz.yaml"
             hi_y.write_text(
                 """schema_version: "2.0"
@@ -8522,7 +8603,7 @@ reset_tree:
                 0,
             )
             hi_sdc = (hi_out / "sdc" / "hi_2ghz_crg_func.sdc").read_text(encoding="utf-8")
-            self.assertIn("set_max_delay 0.50 -datapath_only -from [all_clocks]", hi_sdc)
+            self.assertRegex(hi_sdc, r"(?m)^    set_max_delay 0\.5 -ignore_clock_latency")
 
             lo_y = t / "lo_24m.yaml"
             lo_y.write_text(
@@ -8561,7 +8642,7 @@ reset_tree:
             lo_out = t / "lo_out"
             self.assertEqual(cli_main([str(lo_y), "-o", str(lo_out)]), 0)
             lo_sdc = (lo_out / "sdc" / "lo_24m_crg_func.sdc").read_text(encoding="utf-8")
-            self.assertIn("set_max_delay 1.50 -datapath_only -from [all_clocks]", lo_sdc)
+            self.assertNotIn("set_max_delay", lo_sdc)
 
             # 2. crg_diff DVFS drift detection (block IR + full-chip IR)
             hi_ir_base = load_yaml((hi_out / "docs" / "hi_2ghz_crg_ir.yaml").read_text(encoding="utf-8"))

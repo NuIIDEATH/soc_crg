@@ -59,6 +59,7 @@ class StitchedSoc:
     plls: list[PllInventoryItem]
     mode_items: list[tuple[str, str, ResolvedMode]]  # (crg_id, subsys, ResolvedMode)
     warnings: list[str] = field(default_factory=list)
+    entry_crg_id: str = ""
     scope_name: str = "soc_full"
     is_partial: bool = False
     rel_hier_by_crg: dict[str, str] = field(default_factory=dict)
@@ -209,16 +210,42 @@ def stitch_soc_crgs(crgs: list[AnalyzedCrg], *, entry_crg_id: str = "") -> Stitc
     errors: list[str] = []
     warnings: list[str] = []
 
+    if not crgs:
+        raise SpecValidationError(["Cross-CRG: at least one CRG is required"])
     initial = sorted(crgs, key=lambda c: (0 if c.spec.config.crg_role == "TOP" else 1, c.spec.config.crg_id))
 
+    if sum(c.spec.config.crg_role == "TOP" for c in initial) > 1:
+        errors.append("Cross-CRG: more than one TOP was specified")
+    seen_por = {}
+    seen_ports = {}
+    for c in initial:
+        cfg = c.spec.config
+        for rst in c.spec.rst_sources:
+            if rst.src_type == "POR" and seen_por.setdefault(rst.name, rst.active_low) != rst.active_low:
+                errors.append(f"Conflicting POR polarity for {rst.name}")
+        for src in c.spec.clk_sources:
+            if src.src_type not in {"OSC", "PAD", "PLL", "LOCAL_PLL"}:
+                continue
+            if not src.source_pin and (cfg.instance_name or src.src_type in {"PLL", "LOCAL_PLL"}):
+                continue
+            port = src.source_pin or src.name
+            if "/" in port or port.upper() == "CRG_PIN":
+                continue
+            if port in seen_ports:
+                errors.append(f"Duplicate clock port {port} in {seen_ports[port]} and {cfg.crg_id}. Use TOP_IN for shared roots.")
+            seen_ports[port] = cfg.crg_id
+
     def _rtl_sig(ac: AnalyzedCrg) -> tuple[object, ...]:
+        from .gen_rtl import _atspeed_sel_for_mux
         cfg_i = ac.spec.config
         return (
-            tuple((s.name, s.src_type, s.has_lock) for s in ac.spec.clk_sources),
+            tuple(sorted(ac.clk_anchor_inst.items())),
+            tuple(_atspeed_sel_for_mux(ac, n.parents) for n in ac.spec.clk_nodes if n.cell_type in {"MUX","GF_MUX"}),
+            tuple((s.name, s.src_type, s.has_lock, s.ref_clk) for s in ac.spec.clk_sources),
             tuple((r.name, r.src_type, r.active_low) for r in ac.spec.rst_sources),
             tuple(
                 (
-                    n.name, n.cell_type, tuple(n.parents), n.div_min, n.div_max, n.div_default,
+                    n.name, n.channel_name, n.cell_type, tuple(n.parents), n.div_min, n.div_max, n.div_default,
                     n.sw_ctrl, n.icg_sw_ctrl, n.hw_cg, n.hw_clk_ack, n.sync_div_mode,
                     n.clken_leading, n.default_en, n.dft_bypass, n.export_port, n.sync_group,
                 )
@@ -233,7 +260,7 @@ def stitch_soc_crgs(crgs: list[AnalyzedCrg], *, entry_crg_id: str = "") -> Stitc
                 for rn in ac.spec.rst_nodes
             ),
             tuple(
-                (r.name, r.offset, tuple((f.field_name, f.lsb, f.msb, f.reset_val) for f in r.fields))
+                (r.name, r.offset, r.cold_reset, r.has_set_clr, tuple((f.kind, f.swmod, f.singlepulse, f.field_name, f.lsb, f.msb, f.reset_val) for f in r.fields))
                 for r in ac.registers
             ),
             cfg_i.apb_addr_width,
@@ -287,6 +314,8 @@ def stitch_soc_crgs(crgs: list[AnalyzedCrg], *, entry_crg_id: str = "") -> Stitc
         try:
             base = int(c.spec.config.apb_base_addr.replace("_", ""), 0)
             size = 1 << c.spec.config.apb_addr_width
+            if base % size:
+                errors.append(f"{m}: APB base must be aligned to {size} bytes")
             apb_windows.append((base, base + size, m))
         except ValueError:
             pass
@@ -650,13 +679,18 @@ def stitch_soc_crgs(crgs: list[AnalyzedCrg], *, entry_crg_id: str = "") -> Stitc
             topo_parents_by_dst[lk.dst_crg].append(lk.src_crg)
 
     def _match_sub_crg_key(target_id: str, owner_cid: str) -> tuple[list[AnalyzedCrg], str | None]:
-        pool = [ch for ch in ordered if ch.spec.config.crg_id != owner_cid]
+        scope = crg_by_mod[owner_cid].spec.config.mount_path.strip("/")
+        pool = [ch for ch in ordered if ch.spec.config.crg_id != owner_cid and
+                (not scope or ch.spec.config.mount_scope.strip("/") == scope or
+                 ch.spec.config.mount_scope.startswith(scope + "/"))]
         for pred in (
             lambda ch: ch.spec.config.crg_id == target_id,
             lambda ch: ch.spec.config.mount_id == target_id,
             lambda ch: ch.spec.config.module_name == target_id,
         ):
             m = [ch for ch in pool if pred(ch)]
+            if len({ch.spec.config.mount_path for ch in m if ch.spec.config.mount_id == target_id}) > 1:
+                return [], f"ambiguous mount_id {target_id} under {owner_cid}. Use the full crg_id."
             if m:
                 return m, None
         m_sub = [ch for ch in pool if ch.spec.config.subsys_name.upper() == target_id.upper()]
@@ -673,7 +707,7 @@ def stitch_soc_crgs(crgs: list[AnalyzedCrg], *, entry_crg_id: str = "") -> Stitc
     def _lookup_explicit_mode(sub_modes: dict[str, str], child_c: AnalyzedCrg, owner_cid: str) -> str | None:
         cid_ch = child_c.spec.config.crg_id
         for key_cand in (cid_ch, child_c.spec.config.mount_id, child_c.spec.config.module_name):
-            if key_cand and key_cand in sub_modes:
+            if key_cand and key_cand in sub_modes and any(ch.spec.config.crg_id == cid_ch for ch in _match_sub_crg_key(key_cand, owner_cid)[0]):
                 return sub_modes[key_cand]
         sub_u = child_c.spec.config.subsys_name.upper()
         for k, v in sub_modes.items():
@@ -974,12 +1008,14 @@ def stitch_soc_crgs(crgs: list[AnalyzedCrg], *, entry_crg_id: str = "") -> Stitc
                     # Check if an already-resolved topological upstream parent explicitly maps dst_c via sub_modes
                     explicit_sub_m: str | None = None
                     explicit_owner = ""
-                    for up_cid in upstream_cids:
+                    for up_cid in sorted(upstream_cids):
                         if up_cid == cid or up_cid not in m_entries:
                             continue
                         up_rm = m_entries[up_cid]
                         em = _lookup_explicit_mode(up_rm.mode.sub_modes, dst_c, up_cid)
                         if em is not None:
+                            if explicit_sub_m is not None and explicit_sub_m != em:
+                                last_sub_errs.append(f"Conflicting sub_modes for {cid} in {mname}: {explicit_owner} vs {up_cid}")
                             explicit_sub_m = em
                             explicit_owner = up_cid
                     if explicit_sub_m is not None:
@@ -1105,8 +1141,19 @@ def stitch_soc_crgs(crgs: list[AnalyzedCrg], *, entry_crg_id: str = "") -> Stitc
         for rm in c.resolved_modes:
             mode_items.append((cid, c.spec.config.subsys_name, rm))
 
+    for c in ordered:
+        cfg = c.spec.config
+        for key in ("cdc_constraint_mode", "cdc_default_max_delay", "cdc_sync_margin", "cdc_target_flow"):
+            if entry_crg and getattr(cfg, key) != getattr(entry_crg.spec.config, key):
+                warnings.append(f"{cfg.crg_id}: mixed {key}, stitched timing uses {entry_crg.spec.config.crg_id} settings")
+        if any(src.src_type in {"LOCAL_PLL", "PLL"} for src in c.spec.clk_sources):
+            for name, table in mode_map.items():
+                rm = table.get(cfg.crg_id)
+                if rm and rm.inherited:
+                    warnings.append(f"{cfg.crg_id}: inherited {name} at {rm.mode.voltage_mv} mV, validate LOCAL_PLL and PLL frequency limits")
     return StitchedSoc(
         crgs=ordered,
+        entry_crg_id=entry_crg.spec.config.crg_id,
         crg_by_mod=crg_by_mod,
         clock_links=clock_links,
         reset_links=reset_links,

@@ -1,4 +1,4 @@
-`timescale 1ns/1ps
+`include "crg_lib_defines.svh"
 //==============================================================================
 // Module : crg_occ_stub
 // Purpose: Synthesis-safe OCC placeholder wrapper for commercial DFT tools
@@ -6,6 +6,9 @@
 //          Preserve hierarchy boundary (ungroup_ok=false) so DFT tools can
 //          replace this wrapper in-place with IJTAG/OPCG OCC macros.
 //==============================================================================
+`ifdef CRG_TECH_FPGA
+(* KEEP_HIERARCHY = "YES" *)
+`endif
 module crg_occ_stub (
     input  logic fast_clk,
     output logic clk_out

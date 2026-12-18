@@ -72,6 +72,15 @@ def _diff_sdc_clocks(
             non_breaking.append(f"sdc_clocks: added clock '{label}' ({nc.get('freq_mhz_max')} MHz)")
 
 
+def _normalized(key, value):
+    if key in {"apb_base_addr", "offset"}:
+        try:
+            return int(str(value).replace("_", ""), 0)
+        except ValueError:
+            pass
+    return str(value)
+
+
 def _diff_block_ir(old_ir: dict[str, Any], new_ir: dict[str, Any]) -> tuple[list[str], list[str]]:
     breaking: list[str] = []
     non_breaking: list[str] = []
@@ -80,9 +89,22 @@ def _diff_block_ir(old_ir: dict[str, Any], new_ir: dict[str, Any]) -> tuple[list
     ocfg = old_ir.get("config") or {}
     ncfg = new_ir.get("config") or {}
     if isinstance(ocfg, dict) and isinstance(ncfg, dict):
-        for ck in ("apb_base_addr", "apb_addr_width"):
-            if ck in ocfg and ck in ncfg and str(ocfg[ck]) != str(ncfg[ck]):
+        for ck in ("apb_base_addr", "apb_addr_width", "apb_data_width", "module_name", "hier_instance",
+                   "apb_clk_name", "apb_rst_name", "por_rst_name", "dft_occ_mode", "cdc_sync_stages",
+                   "cdc_constraint_mode", "cdc_default_max_delay", "cdc_sync_margin", "cdc_target_flow"):
+            if ck in ocfg and ck in ncfg and _normalized(ck, ocfg[ck]) != _normalized(ck, ncfg[ck]):
                 breaking.append(f"config: '{ck}' changed ({ocfg[ck]} -> {ncfg[ck]})")
+
+    for section, key in (("rst_nodes", "name"), ("cbc_bindings", "rst_node"), ("sync_div_groups", "group_name")):
+        current = {row[key]: row for row in new_ir.get(section, [])}
+        for row in old_ir.get(section, []):
+            if row != current.get(row[key]):
+                breaking.append(f"{section}: '{row[key]}' removed or changed")
+    old_sources = {r["name"]: r for r in old_ir.get("clk_sources", [])}
+    new_sources = {r["name"]: r for r in new_ir.get("clk_sources", [])}
+    for name, src in old_sources.items():
+        if name in new_sources and src.get("has_lock") != new_sources[name].get("has_lock"):
+            breaking.append(f"clk_sources: '{name}' has_lock changed")
 
     # 1. top_ports ABI
     old_ports = {str(p["name"]): p for p in (old_ir.get("top_ports") or []) if isinstance(p, dict) and "name" in p}
@@ -92,6 +114,8 @@ def _diff_block_ir(old_ir: dict[str, Any], new_ir: dict[str, Any]) -> tuple[list
             breaking.append(f"top_ports: port '{pname}' removed (was {op.get('direction')}[{op.get('width')}])")
             continue
         np = new_ports[pname]
+        if op.get("clock_domain") != np.get("clock_domain"):
+            breaking.append(f"top_ports: '{pname}' clock_domain changed")
         if str(op.get("direction")) != str(np.get("direction")):
             breaking.append(
                 f"top_ports: port '{pname}' direction changed ({op.get('direction')} -> {np.get('direction')})"
@@ -116,7 +140,7 @@ def _diff_block_ir(old_ir: dict[str, Any], new_ir: dict[str, Any]) -> tuple[list
             breaking.append(f"registers: register '{rname}' removed (was @ {oreg.get('offset')})")
             continue
         nreg = new_regs[rname]
-        if str(oreg.get("offset")) != str(nreg.get("offset")):
+        if _normalized("offset", oreg.get("offset")) != _normalized("offset", nreg.get("offset")):
             breaking.append(
                 f"registers: '{rname}' offset drifted ({oreg.get('offset')} -> {nreg.get('offset')})"
             )
@@ -169,14 +193,15 @@ def _diff_block_ir(old_ir: dict[str, Any], new_ir: dict[str, Any]) -> tuple[list
         old_pll_ovr = om.get("pll_overrides") or {}
         new_pll_ovr = nm.get("pll_overrides") or {}
         if isinstance(old_pll_ovr, dict) and isinstance(new_pll_ovr, dict):
-            for pll_k, old_pf in old_pll_ovr.items():
-                if pll_k in new_pll_ovr:
-                    of_v = float(old_pf or 0.0)
-                    nf_v = float(new_pll_ovr[pll_k] or 0.0)
-                    if nf_v > of_v + 1e-6:
-                        breaking.append(
-                            f"modes: '{mname}' PLL '{pll_k}' freq exceeded previous cap ({of_v} -> {nf_v} MHz)"
-                        )
+            for pll_k in sorted(old_pll_ovr.keys() | new_pll_ovr.keys()):
+                old_f = old_pll_ovr.get(pll_k, old_sources.get(pll_k, {}).get("freq_mhz_max"))
+                new_f = new_pll_ovr.get(pll_k, new_sources.get(pll_k, {}).get("freq_mhz_max"))
+                if old_f is None or new_f is None:
+                    breaking.append(f"modes: '{mname}' PLL '{pll_k}' override changed without nominal frequency")
+                elif float(new_f) > float(old_f) + 1e-6:
+                    breaking.append(f"modes: '{mname}' PLL '{pll_k}' freq exceeded previous cap ({old_f} -> {new_f} MHz)")
+                elif float(new_f) < float(old_f) - 1e-6:
+                    non_breaking.append(f"modes: '{mname}' PLL '{pll_k}' frequency relaxed ({old_f} -> {new_f} MHz)")
 
         old_chs = {
             str(r["channel"]): r
@@ -188,7 +213,23 @@ def _diff_block_ir(old_ir: dict[str, Any], new_ir: dict[str, Any]) -> tuple[list
             for r in (nm.get("channels") or [])
             if isinstance(r, dict) and "channel" in r
         }
+        channels = {n["name"]: n.get("channel_name") or n["name"] for n in old_ir.get("clk_nodes", [])}
+        for name in sorted(set(om.get("clk_freqs", {})) & set(nm.get("clk_freqs", {}))):
+            ch = channels.get(name, name)
+            if ch in old_off | new_off:
+                continue
+            before = om.get("clk_freqs", {}).get(name)
+            after = nm.get("clk_freqs", {}).get(name)
+            if before is None or after is None:
+                continue
+            before, after = float(before), float(after)
+            if abs(after - before) > 1e-6:
+                dest = breaking if after > before else non_breaking
+                change = "exceeded previous cap" if after > before else "relaxed"
+                dest.append(f"modes: '{mname}.{name}' freq_mhz {change} ({before} -> {after} MHz)")
         for ch, och in old_chs.items():
+            if ch in om.get("clk_freqs", {}) and ch in nm.get("clk_freqs", {}):
+                continue
             if ch not in new_chs:
                 continue
             nch = new_chs[ch]
@@ -214,7 +255,18 @@ def _diff_block_ir(old_ir: dict[str, Any], new_ir: dict[str, Any]) -> tuple[list
 def _diff_soc_full_ir(old_ir: dict[str, Any], new_ir: dict[str, Any]) -> tuple[list[str], list[str]]:
     breaking: list[str] = []
     non_breaking: list[str] = []
+    for key in ("entry_crg_id", "cdc_constraint_mode", "cdc_target_flow", "cdc_default_max_delay", "cdc_sync_margin"):
+        old = old_ir if key == "entry_crg_id" else old_ir.get("config", {})
+        new = new_ir if key == "entry_crg_id" else new_ir.get("config", {})
+        if key in old and old[key] != new.get(key):
+            breaking.append(f"stitched {key} changed ({old[key]} -> {new.get(key)})")
 
+
+    locks = {(p.get("owner_crg"), p["pll_name"]): p.get("has_lock") for p in new_ir.get("plls", [])}
+    for pll in old_ir.get("plls", []):
+        key = (pll.get("owner_crg"), pll["pll_name"])
+        if key not in locks or locks[key] != pll.get("has_lock"):
+            breaking.append(f"plls: '{key[1]}' removed or has_lock changed")
     # 1. boundary_ports
     old_bp = {
         (str(p.get("crg_id", "")), str(p.get("port", ""))): p
@@ -232,7 +284,7 @@ def _diff_soc_full_ir(old_ir: dict[str, Any], new_ir: dict[str, Any]) -> tuple[l
             breaking.append(f"boundary_ports: port '{lbl}' removed (was {op.get('direction')}[{op.get('width')}])")
             continue
         np = new_bp[k]
-        for fk in ("direction", "width", "active_polarity"):
+        for fk in ("direction", "width", "active_polarity", "clock_domain"):
             if str(op.get(fk, "")) != str(np.get(fk, "")):
                 breaking.append(f"boundary_ports: port '{lbl}' {fk} changed ({op.get(fk)} -> {np.get(fk)})")
     for k, np in new_bp.items():
@@ -255,8 +307,8 @@ def _diff_soc_full_ir(old_ir: dict[str, Any], new_ir: dict[str, Any]) -> tuple[l
             breaking.append(f"instances: CRG instance '{iname}' removed")
             continue
         ni = new_inst[iname]
-        for fk in ("apb_base_addr", "apb_addr_width", "hier_instance"):
-            if str(oi.get(fk, "")) != str(ni.get(fk, "")):
+        for fk in ("apb_base_addr", "apb_addr_width", "hier_instance", "rtl_module"):
+            if _normalized(fk, oi.get(fk, "")) != _normalized(fk, ni.get(fk, "")):
                 breaking.append(f"instances: '{iname}' {fk} changed ({oi.get(fk)} -> {ni.get(fk)})")
     for iname, ni in new_inst.items():
         if iname not in old_inst:
@@ -279,6 +331,10 @@ def _diff_soc_full_ir(old_ir: dict[str, Any], new_ir: dict[str, Any]) -> tuple[l
             breaking.append(f"cross_links: link '{lbl}' removed (was <- {ol.get('src_crg')}.{ol.get('src_signal')})")
             continue
         nl = new_xl[k]
+        if ol.get("is_shared_root") != nl.get("is_shared_root"):
+            breaking.append(f"cross_links: '{lbl}' is_shared_root changed")
+        if float(nl.get("freq_mhz_max") or 0) > float(ol.get("freq_mhz_max") or 0) + 1e-6:
+            breaking.append(f"cross_links: '{lbl}' freq_mhz_max exceeded previous cap")
         if (str(ol.get("src_crg", "")), str(ol.get("src_signal", ""))) != (
             str(nl.get("src_crg", "")),
             str(nl.get("src_signal", "")),
@@ -331,7 +387,7 @@ def _diff_soc_full_ir(old_ir: dict[str, Any], new_ir: dict[str, Any]) -> tuple[l
                         new_cf = nrm.get("clk_freqs") or {}
                         if isinstance(old_cf, dict) and isinstance(new_cf, dict):
                             for ck, old_fv in old_cf.items():
-                                if str(ck) in off_toggled:
+                                if orm.get("channel_by_node", {}).get(ck, ck) in off_toggled:
                                     continue
                                 if ck not in new_cf:
                                     breaking.append(f"mode_map: '{pmode}.{cid}.{ck}' clock removed")
@@ -347,7 +403,7 @@ def _diff_soc_full_ir(old_ir: dict[str, Any], new_ir: dict[str, Any]) -> tuple[l
                                         f"mode_map: '{pmode}.{cid}.{ck}' freq relaxed ({of_v} -> {nf_v} MHz)"
                                     )
                             for ck, new_fv in new_cf.items():
-                                if str(ck) in off_toggled:
+                                if nrm.get("channel_by_node", {}).get(ck, ck) in off_toggled:
                                     continue
                                 if ck not in old_cf:
                                     non_breaking.append(

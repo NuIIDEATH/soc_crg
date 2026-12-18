@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape as xml_esc
 
-from .gen_sdc import _SdcLineage, _compute_sdc_lineages, _resolve_mux_sta_policy
+from .gen_sdc import _generate_full_soc_func_or_mode, _SdcLineage, _compute_sdc_lineages, _resolve_mux_sta_policy
 from .graph import AnalyzedCrg, RegDef, RegField, ResolvedMode
 from .soc_stitch import StitchedSoc
 
@@ -969,7 +969,7 @@ def _render_svg(lg: LayoutGraph) -> str:
         if e.pruned and len(pts) >= 2:
             ex, ey = pts[-1]
             svg_parts.append(
-                f'<g class="edge-badge" data-src="{html_esc(e.src)}" data-dst="{html_esc(e.dst)}" pointer-events="none">'
+                f'<g class="edge-badge max-only" data-src="{html_esc(e.src)}" data-dst="{html_esc(e.dst)}" pointer-events="none">'
                 f'<circle cx="{ex - 11.0:.1f}" cy="{ey:.1f}" r="6.2" fill="#FEE2E2" stroke="#DC2626" stroke-width="1.2"/>'
                 f'<text x="{ex - 11.0:.1f}" y="{ey + 3.0:.1f}" text-anchor="middle" font-size="9.0" font-weight="800" fill="#DC2626">×</text>'
                 "</g>"
@@ -1012,7 +1012,7 @@ def _render_svg(lg: LayoutGraph) -> str:
                 if not node.is_dark:
                     card_border = "#D97706"
 
-        disp_title = node.title if len(node.title) <= 20 else node.title[:18] + "…"
+        disp_title = node.title if len(node.title) <= 20 else node.title[:10] + "…" + node.title[-9:]
         disp_sub = node.subtitle if len(node.subtitle) <= 31 else node.subtitle[:29] + "…"
         dom_attr = html_esc(",".join(node.domain_list)) if node.domain_list else ""
         gen_attr = "1" if node.clk_gen_pill else "0"
@@ -1540,6 +1540,7 @@ function selectNode(id) {{
   inspector.classList.add('open');
 }}
 function applyDvfsMode(modeName) {{
+  document.querySelectorAll('.max-only').forEach(el => el.style.display = modeName === '__MAX__' ? '' : 'none');
   document.querySelectorAll('.mchip').forEach(b => b.classList.toggle('active', b.dataset.mode === modeName));
   if (modeName === '__MAX__' || !MODES_DATA.length) {{
     document.querySelectorAll('.crg-node').forEach(el => {{
@@ -1683,7 +1684,7 @@ document.getElementById('btnCloseIns').onclick = clearHighlight;
 document.getElementById('btnDownload').onclick = () => {{
   const blob = new Blob([svgEl.outerHTML], {{ type: 'image/svg+xml;charset=utf-8' }});
   const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
-  a.download = '{html_esc(lg.title.lower().replace(" ", "_"))}.svg'; a.click();
+  a.download = {json.dumps(lg.title.lower().replace(" ", "_") + ".svg").replace("<", chr(92) + "u003c")}; a.click();
 }};
 window.addEventListener('load', fitToScreen);
 window.addEventListener('resize', fitToScreen);
@@ -2393,10 +2394,18 @@ def _build_crg_mode_node_map(
                         t = (n.sta_mux_policy or crg.spec.config.default_mux_policy).split(":", 1)[1].strip()
                         par = t if t in nz else nz[0]
                     else:
-                        par = max(nz, key=lambda p: rm.clk_freqs.get(p, 0.0))
-                    act_src = par
-                    act_parents = [parent_id_fn(par)]
-                sub = f"{_fmt_freq_short(f)} MHz ({act_src})"
+                        par = max(nz, key=lambda p: (rm.clk_freqs.get(p, 0.0),
+                                  p in crg.clk_sources_map and crg.clk_sources_map[p].src_type in {"PLL", "LOCAL_PLL"}))
+                    active = nz if pol == "EXPAND" else [par]
+                    if pol.startswith("EXPAND:"):
+                        allowed = (n.sta_mux_policy or crg.spec.config.default_mux_policy).split(":", 1)[1]
+                        active = [p for p in nz if p in {t.strip() for t in allowed.split(",")}]
+                    act_src = ", ".join(active)
+                    act_parents = [parent_id_fn(p) for p in active]
+                if not act_parents:
+                    is_off, act_src, eff_div, sub = True, "OFF", 0, "OFF (Gated)"
+                else:
+                    sub = f"{_fmt_freq_short(f)} MHz ({act_src})"
         elif n.cell_type in {"DIV", "SYNC_DIV", "CLKEN"}:
             eff_div = rm.div_overrides.get(cname, n.div_default)
             act_parents = [parent_id_fn(n.parents[0])]
@@ -2935,15 +2944,18 @@ def _build_full_soc_clock_layout(soc: StitchedSoc, active_mode_name: str | None 
     clk_link_src: dict[tuple[str, str], tuple[str, str]] = {
         (lk.dst_crg, lk.dst_signal): (lk.src_crg, lk.src_signal) for lk in soc.clock_links
     }
+    lineages_by_mod: dict[str, dict[str, list[_SdcLineage]]] = {}
+    _generate_full_soc_func_or_mode(soc, lineages_out=lineages_by_mod)
     ext_clk_nodes: dict[tuple[str, str], tuple[str, _SdcLineage]] = {}
     if soc.is_partial and soc.external_clk_ins:
-        seen_ext_k: dict[tuple[str, str], tuple[str, str]] = {}
+        seen_ext_k: dict[tuple[str, str], str] = {}
         for idx, ep in enumerate(soc.external_clk_ins):
             key = (ep.from_crg or "", ep.up_sig)
+            lineage = lineages_by_mod[ep.dst_crg][ep.dst_signal][0]
             if key not in seen_ext_k:
                 egid = f"__ext_clk_{idx}__{ep.up_sig}"
-                seen_ext_k[key] = (egid, ep.up_sig)
-                dom = ep.async_group or f"grp_{ep.up_sig}"
+                seen_ext_k[key] = egid
+                dom = lineage.async_group
                 src_lbl = f"{ep.from_crg}.{ep.up_sig}" if ep.from_crg else ep.up_sig
                 root_sources.append(
                     {
@@ -2953,7 +2965,7 @@ def _build_full_soc_clock_layout(soc: StitchedSoc, active_mode_name: str | None 
                         "badge": "EXT-IN",
                         "kind": "TOP_IN",
                         "clk_gen_pill": "PRI-CLK",
-                        "clk_gen_names": ep.up_sig,
+                        "clk_gen_names": lineage.sdc_clk_name,
                         "domain_label": dom,
                         "domain_key": dom,
                         "domain_list": [dom],
@@ -2961,43 +2973,13 @@ def _build_full_soc_clock_layout(soc: StitchedSoc, active_mode_name: str | None 
                             "Signal": ep.up_sig,
                             "External Source": src_lbl,
                             "SDC Clock Role": "create_clock (External Boundary TOP_IN)",
-                            "Active SDC Clock(s)": ep.up_sig,
+                            "Active SDC Clock(s)": lineage.sdc_clk_name,
                             "Max Frequency": f"{ep.freq_mhz_max:g} MHz",
                         },
                     }
                 )
-            egid, ecname = seen_ext_k[key]
-            ext_clk_nodes[(ep.dst_crg, ep.dst_signal)] = (
-                egid,
-                _SdcLineage(
-                    sdc_clk_name=ecname,
-                    root_source=ecname,
-                    async_group=ep.async_group or f"grp_{ep.up_sig}",
-                    freq_max=ep.freq_mhz_max,
-                ),
-            )
+            ext_clk_nodes[(ep.dst_crg, ep.dst_signal)] = (seen_ext_k[key], lineage)
 
-    lineages_by_mod: dict[str, dict[str, list[_SdcLineage]]] = {}
-    base_used_names: set[str] = {v[1].sdc_clk_name for v in ext_clk_nodes.values()}
-    used_clk_names: set[str] = set(base_used_names)
-    lin_passes = (len(soc.clock_links) + len(soc.crgs) + 2) if soc.has_bidirectional_links else 1
-    for _lp in range(lin_passes):
-        used_clk_names = set(base_used_names)
-        for c in soc.crgs:
-            mod = c.spec.config.crg_id
-            ext_lins: dict[str, list[_SdcLineage]] = {}
-            for s in c.spec.clk_sources:
-                if s.src_type == "TOP_IN" and (mod, s.name) in clk_link_src:
-                    src_mod, src_sig = clk_link_src[(mod, s.name)]
-                    if src_sig == "clk_obs_out":
-                        ext_lins[s.name] = []
-                    elif src_mod in lineages_by_mod and src_sig in lineages_by_mod[src_mod]:
-                        ext_lins[s.name] = lineages_by_mod[src_mod][src_sig]
-                elif s.src_type == "TOP_IN" and (mod, s.name) in ext_clk_nodes:
-                    ext_lins[s.name] = [ext_clk_nodes[(mod, s.name)][1]]
-            lineages_by_mod[mod] = _compute_sdc_lineages(
-                c, external_top_in_lineages=ext_lins, used_clk_names=used_clk_names
-            )
     extra_prim: list[tuple[str, str]] = []
     seen_ep_lin: set[str] = set()
     for _, lin in ext_clk_nodes.values():
@@ -3109,7 +3091,7 @@ def _build_full_soc_clock_layout(soc: StitchedSoc, active_mode_name: str | None 
                         "badge": CELL_STYLES.get(s.src_type, ("", "", "", s.src_type))[3],
                         "kind": s.src_type,
                         "clk_gen_pill": "PRI-CLK",
-                        "clk_gen_names": s.name,
+                        "clk_gen_names": lins[s.name][0].sdc_clk_name,
                         "domain_label": s.async_group,
                         "domain_key": s.async_group,
                         "domain_list": [s.async_group],
@@ -3120,7 +3102,7 @@ def _build_full_soc_clock_layout(soc: StitchedSoc, active_mode_name: str | None 
                         "meta": {
                             "Signal": s.name,
                             "SDC Clock Role": f"create_clock (Chip Root {s.src_type})",
-                            "Active SDC Clock(s)": s.name,
+                            "Active SDC Clock(s)": lins[s.name][0].sdc_clk_name,
                             "Async Domain (CRG_ASYNC_GRP)": s.async_group,
                             "Sync / Async Relation": f"Root of synchronous domain {s.async_group}; Mutually -asynchronous to all other domains",
                             "Type": f"Chip Root Source ({s.src_type})",
@@ -3189,7 +3171,7 @@ def _build_full_soc_clock_layout(soc: StitchedSoc, active_mode_name: str | None 
                 {
                     "id": obs_gid,
                     "title": "clk_obs_out",
-                    "subtitle": f"CLK_OBS (div 2^{cfg.clk_obs_div_bits - 1})",
+                    "subtitle": f"CLK_OBS (max /{1 << min(16, (1 << cfg.clk_obs_div_bits) - 1)})",
                     "badge": "OBS",
                     "kind": "CLK_OBS",
                     "subsystem": lane_prefix or cfg.subsys_name,
@@ -3305,6 +3287,12 @@ def _build_full_soc_reset_layout(soc: StitchedSoc) -> LayoutGraph:
                     }
                 )
             top_in_map[(ep.dst_crg, ep.dst_signal)] = seen_ext_r[key]
+    por_owners = {}
+    for c in sorted(soc.crgs, key=lambda c: c.spec.config.crg_role != "TOP"):
+        cid = c.spec.config.crg_id
+        for src in c.spec.rst_sources:
+            if src.src_type == "POR" and por_owners.setdefault(src.name, cid) != cid:
+                top_in_map[cid, src.name] = f"{por_owners[src.name]}__{src.name}"
     for lk in soc.reset_links:
         top_in_map[(lk.dst_crg, lk.dst_signal)] = f"{lk.src_crg}__{lk.src_signal}"
     # Transitively chase multi-level shared-root TOP_IN resets so 3+ level links never break!
@@ -3329,7 +3317,7 @@ def _build_full_soc_reset_layout(soc: StitchedSoc) -> LayoutGraph:
 
         maskable = {s.name for s in c.rst_mask_sources}
         for s in c.spec.rst_sources:
-            if s.src_type == "TOP_IN":
+            if (mod, s.name) in top_in_map or s.src_type == "TOP_IN":
                 continue
             gid = _gid(mod, s.name)
             pol = "Active-Low" if s.active_low else "Active-High"

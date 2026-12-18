@@ -32,13 +32,17 @@ Allowed top-level mapping keys:
 | `block_hier` | path | `""` | Container hierarchy inside physical block |
 | `crg_hier` | path | `""` | CRG instance name inside container |
 | `hier_instance` | path | `""` | Combined alias for `block_hier/crg_hier` |
-| `apb_base_addr` | hex/int | `"0x0000_0000"` | 4-byte aligned APB CSR base |
+| `apb_base_addr` | hex/int | `"0x0000_0000"` | APB base aligned to 2^apb_addr_width bytes |
 | `apb_addr_width` | int `8..20` | `12` | APB address width |
 | `apb_data_width` | `32` | `32` | Fixed 32-bit APB CSR data width |
 | `apb_clk_name` | identifier | `"clk_apb"` | APB CSR clock (node or source) |
 | `apb_rst_name` | identifier | `"rst_apb_n"` | APB CSR reset (`active_low=true`) |
 | `por_rst_name` | identifier | `"por_rst_n"` | Chip hard POR reset |
 | `default_rst_sync_stages` | int `>=2` | `2` | Default reset synchronizer FF stages |
+| `cdc_constraint_mode` | `layered` or `strict-async` | `layered` | Inline bounds or pure asynchronous groups |
+| `cdc_default_max_delay` | finite number ≥ 0 | `20.0` | Fallback ceiling in ns. Zero enables audit |
+| `cdc_sync_margin` | number in (0, 1] | `0.8` | Multibit handshake fraction |
+| `cdc_target_flow` | `asic` or `fpga` | `asic` | Delay option and hold handling |
 | `cdc_sync_stages` | int `2..4` | `2` | Global `crg_cdc_sync` FF stages |
 | `occ_capture_pulses` | int `1..16` | `2` | At-Speed OCC capture pulses |
 | `cbc_pre_cycles` / `cbc_hold_cycles` / `cbc_post_cycles` | int | `2` / `4` / `2` | CBC pre>=1, hold>=1, post>=0 |
@@ -61,6 +65,12 @@ Allowed top-level mapping keys:
 - Allowed keys: `name`, `src_type`, `active_low`, `from_crg`, `src_signal`, `description`
 - `src_type`: `POR` | `WDT` | `SW_GLB` | `EXT` | `DBG` | `TOP_IN`
 - `from_crg` / `src_signal`: **only** valid for `TOP_IN`.
+
+### Clock channel overrides
+
+Set `clock_tree[].async_group` only on a clock-generating stage, such as a divider or an expanded MUX with multiple active inputs. Omit it on locked MUXes, buffers, OCCs and gates.
+
+`clock_tree[].modes` maps a declared mode name to a frequency (`600` or `"600MHz"`), a division (`"/4"`), a parent (`"osc_24m"`), a parent and divisor (`"pll_sys/2"`), or a PLL override (`"pll_sys@800"` or `"pll_sys@800/2"`). The display form `"400 MHz (pll_sys/2)"` is also accepted. Quote `"OFF"` and use it only with software gating. An omitted entry uses the default operating point.
 
 ### `modes[]`
 - Allowed keys: `name` (or `mode_name`), `voltage_mv`, `sub_modes` (dict `mount_id: mode`), `description`
@@ -98,7 +108,15 @@ python3 tools/crg_gen.py --init-yaml my_crg.yaml
 
 # Machine-readable DRC check
 python3 tools/crg_gen.py my_crg.yaml --check-only --json-report
+python3 tools/crg_gen.py my_crg.yaml --cdc-constraint-mode layered --cdc-default-max-delay 20 --cdc-sync-margin 0.8 --cdc-target-flow asic --no-emit-manifest
+# Alternatives include --strict-async-groups, --cdc-strict-audit, --emit-manifest and --legacy-sdc
 
 # ABI & CSR drift audit between old and new IR
 python3 tools/crg_diff.py old_ir.yaml new_ir.yaml --fail-on-breaking
 ```
+
+### Numeric field syntax
+
+- Use `div_ratio: 3` for a fixed divider or `div_ratio: "2-8 4"` for a programmable range with reset value 4. The default is the minimum if omitted. Leave the ratio empty for `NONE`.
+- Use `reg_offset: "0x0040, bit:5"` for a 4-byte aligned offset and an enable bit. Either component may be used alone. On a row with both selection and programmable division the offset pins only the selection register.
+- In the reset tree, `bit_pos` accepts an integer from 0 to 1023 or a string such as `"bit:5"`. Both reset sources and reset nodes default to `active_low: true`.

@@ -227,27 +227,37 @@ _MC_DMHZ_COL = index_to_col(_MC_DMHZ_COL_IDX)                      # "U"
 _MC_DLBL_COL = index_to_col(_MC_DLBL_COL_IDX)                      # "V"
 
 _MODE_DD_SEC_PAIRS: tuple[tuple[int, int], ...] = (
+    (0, 2), (0, 3), (0, 4), (0, 6), (0, 8),
     (1, 2), (1, 3), (1, 4), (1, 6), (1, 8),
     (2, 2), (2, 4),
 )
-_MODE_DD_N_SLOTS = _MAX_MUX_PARENTS + len(_MODE_DD_SEC_PAIRS) + 1  # 8 primary (/dmin) + 7 secondary + 1 OFF = 16
-_MODE_DD_RAW_START = _MAX_MUX_PARENTS                              # I (8)  .. X (23)
-_MODE_DD_CNT_START = _MODE_DD_RAW_START + _MODE_DD_N_SLOTS         # Y (24) .. AN (39)
-_MODE_DD_PACK_START = _MODE_DD_CNT_START + _MODE_DD_N_SLOTS        # AO (40).. BD (55)
-_MODE_DD_CNT_END_COL = index_to_col(_MODE_DD_PACK_START - 1)       # "AN"
-_MODE_DD_PACK_START_COL = index_to_col(_MODE_DD_PACK_START)        # "AO"
+_MODE_DD_N_SLOTS = _MAX_MUX_PARENTS + len(_MODE_DD_SEC_PAIRS) + 1
+_MODE_DD_RAW_START = _MAX_MUX_PARENTS
+_MODE_DD_CNT_START = _MODE_DD_RAW_START + _MODE_DD_N_SLOTS
+_MODE_DD_PACK_START = _MODE_DD_CNT_START + _MODE_DD_N_SLOTS
+_MODE_DD_CNT_END_COL = index_to_col(_MODE_DD_PACK_START - 1)
+_MODE_DD_PACK_START_COL = index_to_col(_MODE_DD_PACK_START)
 
 _CLK_DEF_FREQ_COL = len(CLK_TREE_HEADERS)     # O (col 14): live Default Freq (MHz)
 _CLK_MODE_START_COL = _CLK_DEF_FREQ_COL + 1   # P (col 15): Mode 0..7 (P..W)
 
 
-def _eval_mode_cell_freq(raw_val: str, par_freq: float, ddef: int) -> float:
+def _eval_mode_cell_freq(raw_val: str, par_freq: float, ddef: int, parents: dict[str, float] | None = None, dmin: int = 1) -> float:
     """Mirror the `_MC` Excel formula in Python to pre-populate exact cached values."""
     s = (raw_val or "").strip()
     if not s or s.upper() in {"NA", "N/A"}:
         return par_freq / max(1, ddef)
     if s.upper() == "OFF":
         return 0.0
+    s = re.sub(r"\s*/\s*", "/", s)
+    if "/" in s and not s.startswith("/") and " " not in s:
+        source, divisor = s.split("/", 1)
+        name, _, override = source.partition("@")
+        try:
+            freq = float(override) if override else (parents or {})[name]
+            return freq / max(1, int(divisor))
+        except (ValueError, KeyError):
+            return par_freq / max(1, ddef)
     if s.startswith("/"):
         try:
             d = max(1, int(s[1:].strip()))
@@ -255,8 +265,12 @@ def _eval_mode_cell_freq(raw_val: str, par_freq: float, ddef: int) -> float:
         except ValueError:
             return par_freq / max(1, ddef)
     tok = s.split()[0]
+    name, _, override = tok.partition("@")
     try:
-        return float(tok)
+        if override or name in (parents or {}):
+            freq = float(override) if override else parents[name]
+            return freq / (1 if override and dmin <= 1 else max(1, ddef))
+        return float(tok.upper().removesuffix("MHZ"))
     except ValueError:
         return par_freq / max(1, ddef)
 
@@ -409,15 +423,21 @@ def _build_mode_calc_and_dd_sheets(
             ct_mc_col = index_to_col(_CLK_MODE_START_COL + m_i)
             calc_mc_col = index_to_col(_MC_MODE_START_COL + m_i)
             cin = f"'2_Clock_Tree'!{ct_mc_col}{r}"
-            if r == 3:
-                par_expr = f"(${_MC_DMHZ_COL}3*MAX(1,${_MC_DDEF_COL}3))"
-            else:
-                par_expr = f"IFERROR(INDEX({calc_mc_col}$3:{calc_mc_col}${r - 1},MATCH($A{r},'2_Clock_Tree'!$B$3:$B${r - 1},0)),${_MC_DMHZ_COL}{r}*MAX(1,${_MC_DDEF_COL}{r}))"
+            dd_idx = len(dd_rows) + 1 + m_i
+            parents = f"_MD!$A{dd_idx}:$H{dd_idx}"
+            par_expr = f"MAX({parents})"
+            token = f'SUBSTITUTE(SUBSTITUTE(TRIM({cin})," /","/"),"/ ","/")'
+            slash = f'FIND("/",{token}&"/")'
+            at = f'FIND("@",{token})'
+            named = (f'IFERROR(VALUE(MID({token},{at}+1,{slash}-{at}-1)),'
+                     f'INDEX({parents},1,MATCH(LEFT({token},{slash}-1),$A{r}:$H{r},0)))')
+            fallback = f'{par_expr}/MAX(1,${_MC_DDEF_COL}{r})'
             f_mm = (
-                f'IF($A{r}="",0,IF(UPPER(TRIM({cin}))="OFF",0,'
-                f'IF(TRIM({cin})="",{par_expr}/MAX(1,${_MC_DDEF_COL}{r}),'
-                f'IF(LEFT(TRIM({cin}),1)="/",{par_expr}/MAX(1,IFERROR(VALUE(MID(TRIM({cin}),2,10)),${_MC_DDEF_COL}{r})),'
-                f'IFERROR(VALUE(LEFT(TRIM({cin}),IFERROR(FIND(" ",TRIM({cin}))-1,LEN(TRIM({cin}))))),{par_expr}/MAX(1,${_MC_DDEF_COL}{r}))))))'
+                f'IF($A{r}="",0,IF({token}="",{fallback},IF(UPPER({token})="OFF",0,'
+                f'IFERROR(VALUE(SUBSTITUTE(UPPER(LEFT({token},FIND(" ",{token}&" ")-1)),"MHZ","")),'
+                f'IFERROR(IF(LEFT({token},1)="/",{par_expr},{named})/'
+                f'MAX(1,IF({slash}>LEN({token}),IF(AND(ISNUMBER({at}),${_MC_DMIN_COL}{r}<=1),1,${_MC_DDEF_COL}{r}),'
+                f'VALUE(MID({token},{slash}+1,32)))),{fallback})))))'
             )
             pf_m = [
                 float(node_mode_mhz[m_i].get(c_parents[k], c_base_f[k])) if c_parents[k] else 0.0
@@ -426,7 +446,7 @@ def _build_mode_calc_and_dd_sheets(
             c_par_mode_f.append(pf_m)
             if c_parents[0]:
                 par0_eff = pf_m[0] if not c_parents[1] else max(pf_m)
-                fm_val = _eval_mode_cell_freq(c_mode_inputs[m_i], par0_eff, c_ddef)
+                fm_val = _eval_mode_cell_freq(c_mode_inputs[m_i], par0_eff, c_ddef, dict(zip(c_parents, pf_m)), c_dmin)
                 c_row_mode_mhz[m_i] = fm_val
                 if c_cname:
                     node_mode_mhz[m_i][c_cname] = fm_val
@@ -544,8 +564,8 @@ def _build_mode_calc_and_dd_sheets(
                     else:
                         c_val = ""
                 else:
-                    f_raw = f'IF(OR({mc_ref}!$B{r}<>"",{mc_ref}!${_MC_DMAX_COL}{r}>{mc_ref}!${_MC_DMIN_COL}{r}),"OFF","")'
-                    c_val = "OFF" if (is_mux_c or is_dyn_c) else ""
+                    f_raw = f'IF(AND(LEFT(UPPER(TRIM(\'2_Clock_Tree\'!$I{r})),3)="SW_",OR({mc_ref}!$B{r}<>"",{mc_ref}!${_MC_DMAX_COL}{r}>{mc_ref}!${_MC_DMIN_COL}{r})),"OFF","")'
+                    c_val = "OFF" if is_gated_c and (is_mux_c or is_dyn_c) else ""
 
                 c_raws.append(c_val)
                 dd_cells.append(FormulaCell(f_raw, c_val))
@@ -798,6 +818,10 @@ def write_crg_excel(
         elif key_l in {"enable_clk_obs", "enable_clk_en_status", "enable_rst_status", "export_hw_status"}:
             ov_col_ov[(rnum, 1)] = 8
             ov_vals.append(DataValidationRule(sqref=f"B{rnum}:B{rnum}", options=["Y", "N"]))
+        elif key_l in {"cdc_constraint_mode", "cdc_target_flow"}:
+            options = ["layered", "strict-async"] if key_l == "cdc_constraint_mode" else ["asic", "fpga"]
+            ov_col_ov[(rnum, 1)] = 8
+            ov_vals.append(DataValidationRule(sqref=f"B{rnum}:B{rnum}", options=options))
         elif key_l in {"default_mux_policy", "default_mux_sta_policy"}:
             ov_col_ov[(rnum, 1)] = 8
             ov_vals.append(DataValidationRule(sqref=f"B{rnum}:B{rnum}", options=["LOCK_MAX", "LOCK_FIRST", "EXPAND"]))
@@ -976,7 +1000,7 @@ def write_crg_excel(
         freeze_row=0,
         row_heights=ov_heights,
         col_style_override=ov_col_ov,
-        na_cf_sqref=f"D{cs_start}:H{rs_end}",
+        na_cf_sqref=f"D{cs_start}:H{cs_end} D{rs_start}:D{rs_end}",
         cf_rules=ov_cf_rules,
     )
 

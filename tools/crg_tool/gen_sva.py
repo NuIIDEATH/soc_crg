@@ -19,7 +19,7 @@ from pathlib import Path
 
 from .script_io import write_script
 from .gen_rdl import has_cold_csr_regs
-from .gen_rtl import _effective_rst_sync_clk, _top_scan_safe_src_map
+from .gen_rtl import _apb_reset_plan, _effective_rst_sync_clk, _top_scan_safe_src_map
 from .graph import AnalyzedCrg
 
 
@@ -53,13 +53,9 @@ def generate_sva_sv(crg: AnalyzedCrg) -> str:
     else:
         apb_clk_host = apb_clk_raw
 
-    apb_rst_is_node = cfg.apb_rst_name in crg.rst_nodes_map
-    apb_rst_is_ext_src = (
-        not apb_rst_is_node
-        and cfg.apb_rst_name in crg.rst_sources_map
-        and cfg.apb_rst_name != cfg.por_rst_name
-    )
-    has_warm_apb_rst = (apb_rst_is_node or apb_rst_is_ext_src) and (cfg.apb_rst_name != cfg.por_rst_name)
+    resets = _apb_reset_plan(crg)
+    apb_rst_host = resets.apb
+    tgl_rst_host = resets.toggle
     use_cold_csr = has_cold_csr_regs(crg)
 
     div_ratio_swmod_fields = [
@@ -68,23 +64,6 @@ def generate_sva_sv(crg: AnalyzedCrg) -> str:
         for f in r.fields
         if f.kind == "DIV_RATIO" and f.swmod
     ]
-    sync_upd_fields = [
-        f
-        for r in crg.registers
-        for f in r.fields
-        if f.kind == "SYNC_DIV_UPD"
-    ]
-    need_warm_resync = bool((div_ratio_swmod_fields or sync_upd_fields) and has_warm_apb_rst)
-
-    if apb_rst_is_node:
-        apb_rst_host = cfg.apb_rst_name
-    elif apb_rst_is_ext_src:
-        apb_rst_host = "apb_rst_src_sync_n"
-    else:
-        apb_rst_host = "por_rst_apb_sync_n"
-
-    tgl_rst_host = "por_rst_apb_sync_n" if need_warm_resync else apb_rst_host
-
     mux_cold_map: dict[str, bool] = {}
     for r in crg.registers:
         for f in r.fields:
@@ -106,7 +85,7 @@ def generate_sva_sv(crg: AnalyzedCrg) -> str:
     p_apb_rst = _add_port("apb_rst_eff", apb_rst_host)
     p_por_dft = _add_port("por_rst_dft_n", "por_rst_dft_n")
     p_dft_sm = _add_port("dft_scan_mode", cfg.dft_scan_mode)
-    p_dft_rb = _add_port("dft_rst_bypass", cfg.dft_rst_bypass)
+    p_dft_rb = _add_port("dft_rst_bypass", "crg_test_rst_bypass")
 
     body_lines: list[str] = []
 
@@ -295,14 +274,15 @@ def generate_sva_sv(crg: AnalyzedCrg) -> str:
         body_lines.append("    //--------------------------------------------------------------------------")
         body_lines.append("    // 5. Cold-POR RST_CAUSE Sticky Persistence (Survives Warm Resets)")
         body_lines.append("    //--------------------------------------------------------------------------")
-        dis_rc = f"!{p_por_dft} || {p_dft_rb}"
+        p_cause_por = _add_port("cause_por_sync_n", "u_rst_cause.eff_por_rst_n")
+        dis_rc = f"!{p_cause_por} || !{p_por_dft} || {p_dft_rb}"
         p_por_flg = _add_port("rst_cause_por_flag", "rst_cause_por_flag")
         p_por_clr = _add_port("reg_rst_cause_clr_por", "reg_rst_cause_clr_por")
         body_lines.extend(
             [
                 "    property p_rst_cause_sticky_por;",
                 f"        @(posedge {p_apb_clk}) disable iff ({dis_rc})",
-                f"        ($past({p_por_dft}) && $past({p_por_flg}) && !$past({p_por_clr})) |-> {p_por_flg};",
+                f"        ($past({p_cause_por}) && $past({p_por_dft}) && $past({p_por_flg}) && !$past({p_por_clr})) |-> {p_por_flg};",
                 "    endproperty",
                 "    a_rst_cause_sticky_por: assert property (p_rst_cause_sticky_por)",
                 '        else $error("[CRG_SVA] rst_cause_por_flag cleared without reg_rst_cause_clr_por!");',
@@ -315,7 +295,7 @@ def generate_sva_sv(crg: AnalyzedCrg) -> str:
                 [
                     f"    property p_rst_cause_sticky_{rs.name};",
                     f"        @(posedge {p_apb_clk}) disable iff ({dis_rc})",
-                    f"        ($past({p_por_dft}) && $past({p_flg}) && !$past({p_clr})) |-> {p_flg};",
+                    f"        ($past({p_cause_por}) && $past({p_por_dft}) && $past({p_flg}) && !$past({p_clr})) |-> {p_flg};",
                     "    endproperty",
                     f"    a_rst_cause_sticky_{rs.name}: assert property (p_rst_cause_sticky_{rs.name})",
                     f'        else $error("[CRG_SVA] rst_cause_flag_{rs.name} cleared without reg_rst_cause_clr_{rs.name}!");',

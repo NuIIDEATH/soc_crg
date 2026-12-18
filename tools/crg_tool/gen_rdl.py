@@ -248,7 +248,7 @@ def write_rdl_files(crg: AnalyzedCrg, out_dir: Path, run_peakrdl: bool = False) 
     return written
 
 
-def generate_full_soc_rdl(soc: StitchedSoc) -> str:
+def generate_full_soc_rdl(soc: StitchedSoc, out_dir: Path | None = None, csr_dirs: dict[str, Path] | None = None) -> str:
     """Generate unified SystemRDL 2.0 (`soc_crg_top.rdl` or `<scope>_crg_top.rdl`) aggregating all CRG instances
     at their exact APB base addresses (supports N instances sharing 1 deduplicated RTL/RDL type).
     """
@@ -274,8 +274,11 @@ def generate_full_soc_rdl(soc: StitchedSoc) -> str:
         "//==============================================================================",
         "",
     ]
+    base_dir = (out_dir or Path("soc_overview/csr")).resolve()
     for m in unique_mods:
-        lines.append(f'`include "../../{m}/csr/{m}_csr.rdl"')
+        folder = (csr_dirs or {}).get(m, base_dir.parent.parent / m / "csr")
+        inc = Path(os.path.relpath(folder / f"{m}_csr.rdl", base_dir)).as_posix()
+        lines.append(f'`include "{inc}"')
     lines.extend(
         [
             "",
@@ -288,9 +291,13 @@ def generate_full_soc_rdl(soc: StitchedSoc) -> str:
             "",
         ]
     )
+    end = 0
     for c in ordered_insts:
         cfg = c.spec.config
         base_int = int(cfg.apb_base_addr.replace("_", ""), 0)
+        if base_int < end:
+            raise ValueError(f"APB Overlap at {cfg.crg_id}")
+        end = base_int + (1 << cfg.apb_addr_width)
         inst_id = cfg.crg_id
         mod_csr = f"{cfg.module_name}_csr"
         lines.append(
@@ -324,14 +331,14 @@ def generate_full_soc_peakrdl_script(top_name: str = "soc_crg_top") -> str:
     )
 
 
-def write_full_soc_rdl(soc: StitchedSoc, out_dir: Path, run_peakrdl: bool = False) -> list[Path]:
+def write_full_soc_rdl(soc: StitchedSoc, out_dir: Path, run_peakrdl: bool = False, *, csr_dirs: dict[str, Path] | None = None) -> list[Path]:
     """Write aggregated `<scope>_crg_top.rdl` (or `soc_crg_top.rdl`) and CSR script."""
     out_dir.mkdir(parents=True, exist_ok=True)
     top_name = f"{soc.scope_name}_crg_top" if soc.is_partial else "soc_crg_top"
     rdl_name = f"{top_name}.rdl"
     sh_name = f"gen_{soc.scope_name}_csr.sh" if soc.is_partial else "gen_soc_csr.sh"
     p_rdl = out_dir / rdl_name
-    p_rdl.write_text(generate_full_soc_rdl(soc), encoding="utf-8")
+    p_rdl.write_text(generate_full_soc_rdl(soc, out_dir, csr_dirs), encoding="utf-8")
 
     p_sh = out_dir / sh_name
     write_script(p_sh, generate_full_soc_peakrdl_script(top_name=top_name))

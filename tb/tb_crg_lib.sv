@@ -189,7 +189,7 @@ module tb_crg_lib;
         .DIV_W             (4),
         .MODE_ICG          (1'b0),
         .BYPASS_IN_ATSPEED (1'b0),
-        .MIN_DIVS          ({4'd4, 4'd2}),
+        .MIN_DIVS          ({4'd4, 4'd1}),
         .MAX_DIVS          ({4'd8, 4'd4}),
         .DEFAULT_DIVS      ({4'd4, 4'd2}),
         .DEFAULT_ENS       (2'b11)
@@ -213,6 +213,13 @@ module tb_crg_lib;
         .dft_rst_n      (1'b1)
     );
 
+    // Same sampling edge and implication as generated p_clk_en_stat_stop_*.
+    for (genvar ch = 0; ch < 2; ch++) begin : gen_stop_check
+        assert property (@(negedge clk_200m) disable iff (!por_rst_n)
+                         !sg50_en_stat[ch] |-> !sg50_clk[ch])
+            else $fatal(1, "SYNC_50DUTY ch%0d high while stopped", ch);
+    end
+
     // STRICT rising-edge alignment check on SYNC_50DUTY (/4 must rise on same edge as /2!)
     int sg50_align_errs = 0;
     int sg50_align_checks = 0;
@@ -231,6 +238,7 @@ module tb_crg_lib;
     // 5. DUTs: crg_cbc (CBC_ASYNC & CBC_SYNC_CLKON, 1-to-2 Multi-ICG)
     //--------------------------------------------------------------------------
     logic       cbc_rst_req_n = 1'b1;
+    logic cbc_parent_n = 1'b1;
     logic [1:0] cbc_a_en, cbc_s_en, cbc_a_en_stat, cbc_s_en_stat;
     logic       cbc_a_rst_n, cbc_a_busy, cbc_a_sw_ack;
     logic       cbc_s_rst_n, cbc_s_busy, cbc_s_sw_ack;
@@ -240,6 +248,7 @@ module tb_crg_lib;
         .HOLD_CYC    (4),
         .POST_CYC    (2),
         .SYNC_RST_IP (1'b0),
+        .HAS_HW_REQ  (1'b0),
         .NUM_CLKS    (2)
     ) u_dut_cbc_async (
         .clk_parent     (clk_100m),
@@ -256,7 +265,7 @@ module tb_crg_lib;
         .rst_out_n      (cbc_a_rst_n),
         .cbc_busy       (cbc_a_busy),
         .sw_req_ack     (cbc_a_sw_ack),
-        .parent_rst_n   (1'b1)
+        .parent_rst_n   (cbc_parent_n)
     );
 
     crg_cbc #(
@@ -349,15 +358,22 @@ module tb_crg_lib;
         .dft_rst_n      (1'b1)
     );
 
+    realtime occ_rise;
+    always @(negedge occ_clk_out) begin
+        if (occ_atspeed_mode && !occ_bypass && (realtime'($realtime) - occ_rise < 2.49))
+            $fatal(1, "Runt OCC pulse");
+    end
     int occ_cap_pulses = 0;
     bit occ_count_en   = 1'b0;
     always @(posedge occ_clk_out) begin
+        occ_rise = $realtime;
         if (occ_count_en) occ_cap_pulses++;
     end
 
     //--------------------------------------------------------------------------
     // 8. DUT: crg_rst_cause (Pure-DFF Cold-POR Sticky Latch + W1C + Narrow/Paused Pulse)
     //--------------------------------------------------------------------------
+    logic       rc_por_n = 1'b1;
     logic       rc_clk_run  = 1'b1;
     logic       rc_clk_apb;
     assign rc_clk_apb = rc_clk_run ? clk_100m : 1'b0;
@@ -371,7 +387,7 @@ module tb_crg_lib;
 
     crg_rst_cause #(.NUM_CAUSES(3)) u_dut_rst_cause (
         .clk_apb        (rc_clk_apb),
-        .por_rst_n      (por_rst_n),
+        .por_rst_n      (por_rst_n & rc_por_n),
         .dft_rst_bypass (rc_dft_byp),
         .dft_rst_n      (rc_dft_rstn),
         .cause_req_hi   (rc_req_hi),
@@ -382,6 +398,11 @@ module tb_crg_lib;
     );
 
     //--------------------------------------------------------------------------
+    assert property (@(posedge rc_clk_apb) disable iff (!u_dut_rst_cause.eff_por_rst_n)
+                     ($past(u_dut_rst_cause.eff_por_rst_n) && $past(rc_flags[0])
+                      && !$past(rc_clr_vec[0])) |-> rc_flags[0])
+        else $fatal(1, "Sticky cause lost without clear or POR");
+
     // 9. DUT: crg_clk_obs (Debug Monitor)
     //--------------------------------------------------------------------------
     logic       obs_en = 1'b0;
@@ -435,6 +456,33 @@ module tb_crg_lib;
     always @(posedge sg_icg_clk[0]) if (sg_meas_en) sg_atsp_ch0_edges++;
     always @(posedge sg50_clk[0])   if (sg_meas_en) sg50_ch0_edges++;
     always @(posedge sg50_clk[1])   if (sg_meas_en) sg50_ch1_edges++;
+
+    task automatic exercise_stop(input logic [7:0] ratios);
+        @(negedge clk_200m);
+        sg50_ratios = ratios;
+        sg50_upd_tgl = ~sg50_upd_tgl;
+        repeat (64) @(negedge clk_200m);
+        if (sg50_ack !== sg50_upd_tgl) $fatal(1, "Divider update timed out");
+        if ({u_dut_sync_50duty.div_act_q[1], u_dut_sync_50duty.div_act_q[0]} !== ratios)
+            $fatal(1, "Wrong active ratios after update");
+        for (int phase = 0; phase < 8; phase++) begin
+            repeat (phase + 1) @(posedge clk_200m);
+            #1 sg50_sw_en = 2'b00;
+            repeat (16) @(negedge clk_200m);
+            if (sg50_en_stat !== 0 || sg50_clk !== 0) $fatal(1, "Stop did not settle");
+            sg50_ch0_edges = 0;
+            sg50_ch1_edges = 0;
+            sg_meas_en = 1;
+            repeat (8) @(negedge clk_200m);
+            if (sg50_ch0_edges != 0 || sg50_ch1_edges != 0) $fatal(1, "Unexpected stopped clock edge");
+            #1 sg50_sw_en = 2'b11;
+            repeat (16) @(negedge clk_200m);
+            sg_meas_en = 0;
+            if (sg50_ch0_edges == 0 || sg50_ch1_edges == 0) $fatal(1, "Missing restart edge");
+            if (sg50_en_stat !== 2'b11) $fatal(1, "Restart did not settle");
+        end
+    endtask
+
 
     //--------------------------------------------------------------------------
     // 11. DUT: crg_pll_gate (Async-Clear Unlock + Static DFT Bypass)
@@ -493,6 +541,27 @@ module tb_crg_lib;
         .dft_rst_bypass (1'b0),
         .dft_rst_n      (1'b1)
     );
+    logic [2:0] low_act;
+    logic low_clk;
+    crg_clk_mux_n #(
+        .NUM_CLK         (3),
+        .DEAD_ACTIVE_LOW (1'b1),
+        .GLITCH_FREE     (1'b1),
+        .DFT_ATSPEED_SEL (1)
+    ) u_dut_mux3_low (
+        .clk_in       ({clk_143m, m3_clk1, clk_100m}),
+        .rst_n        (por_rst_n),
+        .sel_1hot     (m3_sel_1hot),
+        .scan_mode    (1'b0),
+        .atspeed_mode (1'b0),
+        .active_sel   (low_act),
+        .clk_out        (low_clk),
+        .clk_dead_clr   (~m3_dead_clr),
+        .dft_rst_bypass (1'b0),
+        .dft_rst_n      (1'b1)
+    );
+    always @(negedge clk_100m) if (por_rst_n && (low_act !== m3_act || low_clk !== m3_out))
+        $fatal(1, "Dead clock polarity mismatch");
 
     int m3_edges = 0;
     always @(posedge m3_out) m3_edges++;
@@ -716,6 +785,15 @@ module tb_crg_lib;
             $display("[PASS] Test 6: FW-orchestrated GF_MUX + dynamic DIV scaling (/1->/2->/3->/1) verified");
         end
 
+        cbc_rst_req_n = 1;
+        repeat (24) @(negedge clk_100m);
+        cbc_parent_n = 0;
+        repeat (16) @(negedge clk_100m);
+        if (cbc_a_rst_n !== 0 || cbc_a_en !== 0) $fatal(1, "CBC parent reset failed");
+        cbc_parent_n = 1;
+        repeat (24) @(negedge clk_100m);
+        if (!cbc_a_rst_n || cbc_a_busy || cbc_a_en !== 3) $fatal(1, "CBC parent release failed");
+
         // --- TEST 7: crg_occ Handover Guard + Shiftable 0/1 Mask + occ_bypass ---
         occ_scan_mode    = 1'b1;
         occ_atpg_mode    = 1'b1;
@@ -735,8 +813,25 @@ module tb_crg_lib;
             $display("[FAIL] Test 7a: crg_occ slow->fast handover expected 2 pulses, got %0d", occ_cap_pulses);
             err_cnt++;
         end
+        // Re-arm shift on the rising edge of the last fast pulse.
+        occ_scan_en = 1;
+        repeat (3) @(negedge clk_scan);
+        occ_scan_en = 0;
+        repeat (2) @(posedge occ_clk_out);
+        #0.1;
+        if (u_dut_occ.capture_done_q) $fatal(1, "OCC acknowledged before last fall");
+        occ_scan_en = 1;
+        @(negedge occ_clk_out);
+        if (u_dut_occ.scan_gated) $fatal(1, "Overlapping capture and shift");
+        repeat (2) @(negedge clk_scan);
         // Shift a 0 then 1 into cap_mask_q -> mask becomes 2'b01 (only 1 capture pulse!)
         occ_scan_en = 1'b1;
+        @(posedge clk_scan);
+        #1;
+        if (occ_clk_out !== 1'b1) begin
+            $display("[FAIL] Test 7a: lost first shift edge after free-running capture");
+            err_cnt++;
+        end
         @(negedge clk_scan); occ_si_in = 1'b0;
         @(posedge clk_scan);
         @(negedge clk_scan); occ_si_in = 1'b1;
@@ -823,6 +918,19 @@ module tb_crg_lib;
         end else begin
             $display("[PASS] Test 8: crg_rst_cause pure-DFF cold-POR boot, WDT, W1C & 1ns paused-clk capture verified");
         end
+        // Assert and release entirely between two APB rising edges.
+        @(posedge rc_clk_apb);
+        #2 rc_por_n = 0;
+        rc_req_hi[1] = 1;
+        #1 rc_por_n = 1;
+        #1 rc_req_hi[1] = 0;
+        @(negedge rc_clk_apb);
+        if (u_dut_rst_cause.eff_por_rst_n !== 0 || rc_flags !== 0 || rc_por_flag !== 1)
+            $fatal(1, "Short POR was not held through synchronization");
+        repeat (4) @(posedge rc_clk_apb);
+        if (!u_dut_rst_cause.eff_por_rst_n) $fatal(1, "POR release timed out");
+        repeat (6) @(posedge rc_clk_apb);
+        if (rc_flags !== 0) $fatal(1, "POR release skew set a false warm cause");
         @(posedge clk_100m); rc_clr_vec = 3'b001;
         @(posedge clk_100m); rc_clr_vec = 3'b000;
 
@@ -843,6 +951,13 @@ module tb_crg_lib;
         end else begin
             $display("[PASS] Test 9: crg_clk_obs gated silent when OFF, %0d prescaled edges when ON", obs_edges);
         end
+
+        obs_div = 3'd4;
+        #200;
+        @(posedge obs_clk_out);
+        #1 obs_en = 1'b0;
+        #150;
+        if (obs_clk_out !== 1'b0) $fatal(1, "Disabled observation clock parked high");
 
         // --- TEST 10: crg_clken_gen (ARM Synchronous Enable-Pulse Divider) ---
         clken_hi_cnt  = 0;
@@ -1058,6 +1173,10 @@ module tb_crg_lib;
             $display("[PASS] Test 14: crg_clk_div_int ZERO runt glitches across all /1 <-> /2 <-> /3 transitions");
         end
 
+        exercise_stop({4'd4, 4'd2});
+        exercise_stop({4'd6, 4'd3});
+        exercise_stop({4'd5, 4'd1});
+        if (sg50_align_errs != 0) $fatal(1, "SYNC_50DUTY alignment error");
         if (err_cnt == 0) begin
             $display("=== [ALL 14 TESTS PASSED] soc_crg Verilator Simulation 100%% Clean! ===");
         end else begin

@@ -1,4 +1,4 @@
-# SoC CRG Automation Toolchain (V2.2.1) — Developer Architecture & Extension Guide
+# SoC CRG Automation Toolchain (V2.2.2) — Developer Architecture & Extension Guide
 
 > **Target Audience**: Toolchain Maintainers, CAD/EDA Automation Engineers, and RTL/STA/DFT/CDC Architects performing foundry porting or custom extensions.
 > **Design Principles**: **100% Zero-Dependency Python** (standard library only, air-gapped EDA server ready) + **23-Module Silicon-Hardened `crg_lib`** + **Open-Source PeakRDL**.
@@ -15,16 +15,17 @@
 │   ├── crg_gen.py                 # Unified CLI (Standalone / Multi-CRG Stitch / Format Conversion / Check-Only / JSON / Contract)
 │   ├── crg_diff.py                # Block & Full-Chip IR ABI/Timing Drift Auditor (BREAKING vs NON-BREAKING)
 │   └── crg_tool/
-│       ├── __init__.py            # Package version (__version__ = "2.2.1")
+│       ├── __init__.py            # Package version (__version__ = "2.2.2")
 │       ├── xlsx_io.py             # Zero-dependency OpenXML (.xlsx) reader & styled writer (formulas, DV, CF, merges)
 │       ├── yaml_io.py             # Zero-dependency YAML 1.2 serializer & parser
-│       ├── *_template.py          # 3-Sheet XLSX builder + hidden formula engine (_MC / _MD)
+│       ├── excel_template.py          # 3-Sheet XLSX builder + hidden formula engine (_MC / _MD)
 │       ├── schema.py              # Strongly-typed IR, XLSX/YAML parsers, channel lowering, recursive [SUB_CRGS] & [INSTANCES]
 │       ├── graph.py               # Single-CRG DAG topo-sort, freq propagation, CBC/SyncDiv binding, Mode solver, CSR alloc & DRC
 │       ├── soc_stitch.py          # Multi-CRG stitching, signal-level bidirectional DAG topo-sort, clk_obs_out cascade, LCA paths, Sub Modes re-solve & global DFT/APB DRC
 │       ├── gen_rdl.py             # SystemRDL 2.0 (.rdl) & PeakRDL build script generator
 │       ├── gen_rtl.py             # SystemVerilog-2012 RTL generator (clk_tree / rst_tree / top / filelist + collect_top_ports SSOT)
-│       ├── gen_sdc.py             # Track A static func/DVFS SDC 2.1 + Track B top-level integration Tcl + clockless 6-Mode (incl. MBIST) DFT case helper
+│       ├── script_io.py           # SOURCE_DATE_EPOCH
+│       ├── gen_sdc.py             # SDC 2.2, YAML manifest, DFT Tcl
 │       ├── gen_constraints.py     # Synthesis/PnR/CTS (dont_touch), CDC/RDC, DFT scan exclusions, DFT/UPF Handoff YAML
 │       ├── gen_sva.py             # Zero-intrusive explicit-port SVA & coverage generator (dv/<mod>_sva.sv & <mod>_sva.f, +define+CRG_SVA_AUTO_BIND)
 │       ├── gen_diagram.py         # Zero-CDN interactive HTML+SVG, pure SVG & editable XML (.drawio) schematic generators
@@ -78,24 +79,31 @@ Before modifying any generator or `crg_lib` primitive, verify these **4 strict c
 | Instance / Pin Pattern | Consumers | Purpose |
 | :--- | :--- | :--- |
 | `*u_icg_cell*`, `*u_clk_buf*`, `*u_clk_inv*`, `*u_clk_and2*`, `*u_clk_or2*`, `*u_mux_cell*`, `*u_dft_rst_mux*`, `*u_rst_and*`, `*u_rst_or*` | `dont_touch.tcl` | `CRG_TECH_ASIC_STD` leaf cells MUST keep these instance names to hit `size_only` preservation. |
-| `*u_occ_macro*`, `*u_sync_cell*`, `*u_rst_sync_ff*` | `dont_touch.tcl`, `gen_sdc.py` | 2-FF MTBF sync cells and OCC macros MUST keep these names to hit `dont_touch` and the 4-level CDC `set_max_delay <ns> -datapath_only` wildcards (`u_sync_*/.../u_sync_cell/D` and `s1_q*/D`). |
+| `*u_occ_macro*`, `*u_sync_cell*`, `*u_rst_sync_ff*` | `dont_touch.tcl`, `gen_sdc.py` | Keep instance names for preservation. Resolve CDC endpoints by tracing `d_async` to the first leaf register. |
 | `u_clk_tree/u_<mux>/gen_gf_n/gen_ch[i]/u_ch_icg/en` | `gen_sdc.py`, `dont_touch.tcl` | `set_case_analysis 0` target for pruned/locked `GF_MUX` branches. |
+| `gen_sync_icg/gen_ch[i]/u_sync_icg` | `gen_sdc.py`, `gen_constraints.py` | Pulse output gate |
+| `gen_sync_50duty/gen_ch[i]/u_sync_out_icg` | `gen_sdc.py`, `gen_constraints.py` | Divided clock gate |
+| `gen_gf_n/gen_ch[i]/gen_chi_dead_mask/u_ch_dead_mask` | `gen_sdc.py`, `gen_constraints.py` | Dead clock recovery mask |
+| `gen_hw_req/u_sync_hw_req` | `gen_sdc.py`, `gen_constraints.py` | Hardware request synchronizer |
+| `gen_dynamic/u_sync_load_tgl` | `gen_sdc.py` | Dynamic CLKEN load toggle |
+| `gen_dynamic/u_sync_upd_tgl` | `gen_sdc.py` | Atomic group update toggle |
+| `gen_gf_n/dead_clr_force_n_q` | `gen_sdc.py` | Active-low recovery mask. Also check gen_ch[0]/gen_ch0_ctrl after synthesis. |
 | `u_clk_tree/u_<div >/u_div_out_mux/sel`, `u_odd_even_mux/sel` | `gen_sdc.py`, `dont_touch.tcl` | Static `/1` and even/odd `case_analysis` targets for dynamic integer dividers. |
 | `u_clk_tree/u_sync_grp_<g>/gen_sync_50duty/gen_ch[i]/u_div_mux/sel` | `gen_sdc.py`, `dont_touch.tcl` | Static `case_analysis` targets for `SYNC_50DUTY` divider group channels. |
 | `u_clk_tree/u_pll_gate_*/u_sync_{pll_lock,pll_en}/*` | `dont_touch.tcl` | CTS ignore-pin targets for pre-gate PLL lock synchronizers. |
-| `u_clk_tree/u_dft_scan_mux_*`, `u_clk_tree/u_dft_pll_bypass_*` | `gen_sdc.py`, `dont_touch.tcl` | At-Speed `-source` anchor pins for non-OCC branches and synthesis ungroup protection. |
+| `u_clk_tree/u_dft_scan_mux_*`, `u_clk_tree/u_dft_pll_bypass_*` | `gen_rtl.py`, `gen_constraints.py` | DFT clock selection and hierarchy preservation |
 | `load_pending` / `upd_pending` / `do_atomic_upd` | `gen_constraints.py` | CDC destination-domain qualifier nets. |
 
 ### 3.2 PeakRDL `hwif` & Cold/Warm Reset Contract (`gen_rdl.py` $\leftrightarrow$ `gen_rtl.py`)
 * `gen_rtl.py` conditionally emits `.hwif_in` / `.hwif_out` on `u_csr` via `has_hwif_in` / `has_hwif_out`; this must strictly match the fields emitted in `gen_rdl.py`.
 * `cold_arst_n` is declared as `activelow = true; async = true;` in SystemRDL and driven by `por_rst_apb_sync_n` in the top wrapper.
-* Every field in `ASYNC_RO_KINDS` (`PLL_LOCK`, `MUX_ACT`, `DIV_BUSY`, `SYNC_DIV_BUSY`, `CBC_BUSY`, `CLK_EN_STAT`, `RST_STAT`) is automatically synchronized into the APB domain via `crg_cdc_sync #(.SYNC_STAGES(cdc_sync_stages)) u_sync_*` (automatically matched by `*u_sync_*` in SDC/dont_touch/nonscan). Both `clk_en_stat_*` and `rst_stat_*` MUST be 1-cycle settled FF Q-pin outputs in their target clock/CBC domain.
+* Every field in `ASYNC_RO_KINDS` (`PLL_LOCK`, `MUX_ACT`, `DIV_BUSY`, `SYNC_DIV_BUSY`, `CBC_BUSY`, `CLK_EN_STAT`, `RST_STAT`) is automatically synchronized into the APB domain via `crg_cdc_sync #(.SYNC_STAGES(cdc_sync_stages)) u_sync_*` (automatically matched by `*u_sync_*` in dont_touch/nonscan). Both `clk_en_stat_*` and `rst_stat_*` MUST be 1-cycle settled FF Q-pin outputs in their target clock/CBC domain.
 
 ### 3.3 At-Speed MUX Selection Consistency (`graph.py` $\leftrightarrow$ `gen_rtl.py` $\leftrightarrow$ `gen_sdc.py`)
 * `_atspeed_sel_for_mux()` (prefers `PLL`/`LOCAL_PLL`, then highest `freq_mhz_max`) is used in `graph.py` (7b-2 DRC), `gen_rtl.py` (`DFT_ATSPEED_SEL` & `_src_has_downstream_occ`), and `gen_sdc.py` (At-Speed Capture). All three MUST remain identical.
 
 ### 3.4 Parameterized XLSX Formula Engine
-* Hidden sheets `_MC` (`A..AD`) and `_MD` (`A..BD`) are fully parameterized by `_MAX_MUX_PARENTS = 8`. To scale to 16-way MUXes in the future, update `_MAX_MUX_PARENTS` and `_MODE_DD_SEC_PAIRS` rather than hardcoding column letters.
+* Hidden sheets `_MC` (`A..AD`) and `_MD` (`A..BS, 71 columns`) are fully parameterized by `_MAX_MUX_PARENTS = 8`. To scale to 16-way MUXes in the future, update `_MAX_MUX_PARENTS` and `_MODE_DD_SEC_PAIRS` rather than hardcoding column letters.
 
 ---
 
@@ -104,7 +112,7 @@ Before modifying any generator or `crg_lib` primitive, verify these **4 strict c
 By default (no macros defined), `crg_lib` uses synthesizable behavioral SystemVerilog for simulation and linting. For ASIC tapeout synthesis/PnR:
 
 1. **Map `CRG_TECH_ASIC_STD` Leaf Cells**: Replace the neutral placeholder cells (`TECH_CLK_ICG`, `TECH_CLK_BUF`, `TECH_CLK_MUX2`, `TECH_CDC_SYNC2_ARST`, `TECH_CDC_SYNC2_ASET`, `TECH_RST_SYNC_FF`, etc.) in `crg_lib/*.sv` with your target foundry's balanced clock cells and low-MTBF non-scan synchronizers.
-2. **Never Rename Leaf Instances**: Preserve `u_icg_cell`, `u_sync_cell`, `u_rst_sync_ff`, etc., so `*_dont_touch.tcl` and `*_func.sdc` match automatically.
+2. **Never Rename Leaf Instances**: Preserve `u_icg_cell`, `u_sync_cell`, `u_rst_sync_ff`, etc., so `*_dont_touch.tcl` and `<mod>.sdc` match automatically.
 3. **Async-Set Synchronizer Integrity**: In `crg_cdc_sync.sv`, `RESET_VAL[i] == 1` MUST use a dedicated async-set synchronizer (`SDN`) with zero combinational inverters before the first flop (prevents `Ac_glitch03`).
 4. **DFT OCC Integration**:
    * **Recommended**: Keep `dft_occ_mode = PLACEHOLDER` (`crg_occ_stub`), letting the DFT flow replace it in-place.
@@ -124,8 +132,8 @@ By default (no macros defined), `crg_lib` uses synthesizable behavioral SystemVe
 * **Cross-CRG DRC**: Add to `stitch_soc_crgs()` in `soc_stitch.py`.
 
 ### 5.3 Modifying STA / CDC / DFT Constraints
-* **Track A Pure Static Func/DVFS SDC**: Edit `_emit_func_or_mode_body()` in `gen_sdc.py`. **Never** introduce `proc`, `eval`, `sizeof_collection`, or `get_attribute` in Track A, and never emit `*_scan_*.sdc` (test clocks belong to the DFT flow).
-* **Track B Integration Tcl**: Mirror changes in `_emit_integ_func_or_mode_tcl()` in `gen_sdc.py`.
+* `_portable_view()` resolves clocks and manifest data together. `_cell_delays()` uses `d_async` and first-stage cells.
+* Use `--legacy-sdc` for split-file regression.
 * **6-Mode DFT (incl. MBIST)**: Keep `gen_sdc.py` (`generate_dft_crg_case_tcl`), `gen_constraints.py` (`generate_dft_handoff_yaml`), and `gen_docs.py` (`DFT 6-Mode Pin Truth Table`) aligned.
 * **Backend/CDC/DFT Scripts**: Edit `gen_constraints.py`, always prefixing paths with `$_hp` (`[_crg_hp <crg_id>]`) so standalone and stitched flows stay identical.
 
@@ -147,5 +155,26 @@ Every change to the toolchain or `crg_lib` must pass:
    ```
 3. **EDA Signoff Checkpoints** (before major releases):
    * **Synthesis**: Verify post-synthesis `generate` hierarchy paths (`gen_gf_n/gen_ch[i]`, `gen_sync_50duty/gen_ch[i]`) match SDC pin paths.
-   * **Timing analysis**: Load Track A (`read_sdc *_func.sdc`) and Track B (`source *_top_integ.tcl`); confirm zero unconstrained endpoints and zero clock collisions.
+   * Verify standalone and nested loads with multiple masters and clock prefixes.
    * **CDC / RDC**: Confirm expected waivers for `crg_clk_mux_n` multi-bit reconvergence (`other_en_sync`, `sel_1hot_sync_ch0 & dead_clr_sync_ch0`) and `crg_rst_cause` dual POR synchronizers.
+
+
+## CDC timing regression
+
+Check `_cdc_paths()` and `_cell_delays()` against the RTL. Run `tests/test_gen_sdc.py` and inspect both hierarchy separators. For mixed synchronous and asynchronous capture, retain normal setup checks and verify the asynchronous path in a locked mode.
+
+Reset synchronizers use structural detection by default. For explicit mappings, supply `CRG_RST_SYNC_MAP` before loading the check script. Use the target version’s role names for `rst_in_n`, `rst_out_n` and `clk`. Review recognized synchronizers and stage counts before applying waivers.
+
+## Clock implementation checks
+
+Use `_compute_sdc_lineages()` for blocks and `_generate_full_soc_func_or_mode(..., lineages_out=...)` for stitched names. Review each post-MUX exclusion against its generated descendants.
+
+Keep GF_MUX channel zero running at or below the monitored branch frequency for the two-cycle loss detector. Hold the OCC mask stable until the final fast falling edge and completion have settled. A parked-low scan clock is supported.
+
+After `SYNC_50DUTY` reports disabled, the output must be low at the falling parent edge. Review half-cycle timing for four or more channels above 2 GHz. For high-speed FPGA ports, map clock AND, OR and gating logic to dedicated resources. Check buffer limits before enabling `CRG_FPGA_BUF_USE_BUFG`, `CRG_FPGA_ICG_USE_BUFGCE` or `CRG_FPGA_MUX_USE_BUFGMUX`.
+
+### Emulation and programmable clock resources
+
+Preserve the rising-to-falling half-cycle path of odd dividers and the low-phase gate enable window. If emulation uses a faster reference and clock enables, compare edge sequences for odd ratios, bypass changes and stopped inputs. The optional `CRG_FPGA_MUX_USE_BUFGMUX` maps to `BUFGCTRL` with both interlocks disabled. Use a single stage with a verified safe select transition. Avoid cascading it in the observation tree.
+
+MBIST reset reaches `crg_pll_gate` through `por_rst_dft_n`. Resume activity only after synchronized lock and gate enable have recovered. Keep fast OCC synchronizers in clock balancing. Only the scan reset synchronizer of each internal OCC may be ignored.

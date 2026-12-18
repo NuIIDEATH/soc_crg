@@ -10,6 +10,9 @@
 //==============================================================================
 `include "crg_lib_defines.svh"
 
+`ifdef CRG_TECH_FPGA
+(* KEEP_HIERARCHY = "YES" *)
+`endif
 module crg_cdc_sync #(
     parameter int WIDTH       = 1,
     parameter logic [WIDTH-1:0] RESET_VAL = '0,
@@ -66,39 +69,30 @@ module crg_cdc_sync #(
         end
     endgenerate
 `else
-    logic [WIDTH-1:0] s1_q;
-    logic [WIDTH-1:0] s2_q;
-
-    always_ff @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            s1_q <= RESET_VAL;
-            s2_q <= RESET_VAL;
-        end else begin
-            s1_q <= d_async;
-            s2_q <= s1_q;
-        end
-    end
-
-    generate
-        if (EFF_STAGES > 2) begin : gen_extra_rtl
-            logic [WIDTH-1:0] s_ext_q [0:EFF_STAGES-3];
-            always_ff @(posedge clk or negedge rst_n) begin
-                if (!rst_n) begin
-                    for (int k = 0; k < EFF_STAGES - 2; k++) begin
-                        s_ext_q[k] <= RESET_VAL;
-                    end
-                end else begin
-                    s_ext_q[0] <= s2_q;
-                    for (int k = 1; k < EFF_STAGES - 2; k++) begin
-                        s_ext_q[k] <= s_ext_q[k - 1];
-                    end
+    // Keep the first sampling element scalar even for multi-bit status buses.
+    for (genvar i = 0; i < WIDTH; i++) begin : gen_sync_bit
+`ifdef CRG_TECH_FPGA
+        (* ASYNC_REG = "TRUE", SHREG_EXTRACT = "NO" *)
+`endif
+        logic sync_ff0_q;
+`ifdef CRG_TECH_FPGA
+        (* ASYNC_REG = "TRUE", SHREG_EXTRACT = "NO" *)
+`endif
+        logic [EFF_STAGES-2:0] sync_pipe_q;
+        always_ff @(posedge clk or negedge rst_n) begin
+            if (!rst_n) begin
+                sync_ff0_q  <= RESET_VAL[i];
+                sync_pipe_q <= {(EFF_STAGES-1){RESET_VAL[i]}};
+            end else begin
+                sync_ff0_q      <= d_async[i];
+                sync_pipe_q[0] <= sync_ff0_q;
+                for (int k = 1; k < EFF_STAGES - 1; k++) begin
+                    sync_pipe_q[k] <= sync_pipe_q[k-1];
                 end
             end
-            assign q_sync = s_ext_q[EFF_STAGES - 3];
-        end else begin : gen_2stage_rtl
-            assign q_sync = s2_q;
         end
-    endgenerate
+        assign q_sync[i] = sync_pipe_q[EFF_STAGES-2];
+    end
 `endif
 
 endmodule

@@ -18,7 +18,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from .script_io import write_script
-from .gen_sdc import _SdcLineage, _compute_sdc_lineages, generate_dft_crg_case_tcl
+from .gen_sdc import _SdcLineage, _compute_sdc_lineages, _generate_full_soc_func_or_mode, generate_dft_crg_case_tcl
 from .graph import AnalyzedCrg
 from .soc_stitch import StitchedSoc
 from .yaml_io import dump_yaml
@@ -29,8 +29,12 @@ def _quasi_static_signals(crg: AnalyzedCrg) -> list[str]:
     sigs: list[str] = []
     for r in crg.registers:
         for f in r.fields:
+            if f.kind == "RST_MASK" and not any(src.name == f.target_node for src in crg.rst_mask_sources):
+                continue
             if f.kind in {"OBS_EN", "OBS_SEL", "OBS_DIV", "RST_MASK"} and f.signal_name:
                 sigs.append(f.signal_name)
+    if crg.spec.config.dft_occ_mode == "INTERNAL":
+        sigs.extend(f"u_clk_tree/u_{n.name}/cap_mask_q" for n in crg.spec.clk_nodes if n.cell_type == "OCC")
     return sigs
 
 
@@ -59,24 +63,29 @@ def _emit_hier_cfg(mod_defaults: list[tuple[str, str]]) -> list[str]:
 
 def _emit_db_lookup() -> list[str]:
     return [
-        "proc _crg_db_lookup {kind pattern {filter {}}} {",
-        "    # Generated hierarchy may be flattened or renamed by elaboration.",
+        "proc _crg_hier_patterns {pattern} {",
+        "    # Match dot-separated generate scopes and slash-separated instance paths.",
         "    set patterns [list $pattern]",
-        r"    if {[regsub {/(gen_[^/]+)/(gen_ch[^/]*)/} $pattern {/\1.\2.} dotted]} {",
-        "        set patterns [linsert $patterns 0 $dotted]",
+        "    set dotted $pattern",
+        "    foreach scope [split $pattern /] {",
+        "        if {[string match gen_* $scope]} {",
+        '            set dotted [string map [list "${scope}/" "${scope}."] $dotted]',
+        "        }",
         "    }",
-        "    if {[regsub {/(gen_[^/]+/)+} $pattern {/*} fallback]} {",
-        "        lappend patterns [string map {** *} $fallback]",
-        "    }",
-        "    foreach pat $patterns {",
+        "    if {$dotted ne $pattern} { set patterns [linsert $patterns 0 $dotted] }",
+        "    return $patterns",
+        "}",
+        "proc _crg_db_lookup {kind pattern {filter {}}} {",
+        "    set hits {}",
+        "    foreach pat [_crg_hier_patterns $pattern] {",
         '        if {$filter eq ""} {',
         "            if {[catch {get_db $kind $pat} objs]} { continue }",
         "        } else {",
         "            if {[catch {get_db $kind $pat -if $filter} objs]} { continue }",
         "        }",
-        "        if {[llength $objs]} { return $objs }",
+        "        foreach obj $objs { lappend hits $obj }",
         "    }",
-        "    return {}",
+        "    return [lsort -unique $hits]",
         "}",
     ]
 
@@ -91,17 +100,32 @@ def _emit_preserve_helpers() -> list[str]:
         '    return [expr {[info exists ::synopsys_program_name] && ($::synopsys_program_name eq "icc2_shell" || $::synopsys_program_name eq "fc_shell")}]',
         "}",
         *_emit_db_lookup(),
+        "proc _crg_mapped_insts {insts} {",
+        "    # A design can contain explicit library cells even before technology mapping.",
+        "    set state [get_db current_design .state]",
+        "    set mapped {}",
+        "    foreach inst $insts {",
+        "        set libs [get_db $inst .lib_cells]",
+        "        set base [get_db $inst .base_cell]",
+        '        if {![llength $libs] || $base eq "" || $base eq "0x0"} { continue }',
+        "        if {[regexp -nocase {generic|unmapped} $base]} { continue }",
+        '        if {[get_db $base .is_timing_defined] eq "true"} { lappend mapped $inst }',
+        "    }",
+        '    if {$state eq "mapped" && [llength $insts] && ![llength $mapped]} {',
+        '        puts stderr "CRG warning: no timing-defined cells in $insts"',
+        "    }",
+        "    return $mapped",
+        "}",
+        "proc _crg_fpga {} {",
+        '    return [expr {[info commands set_property] ne "" && [info commands get_cells] ne "" && [info commands sizeof_collection] eq ""}]',
+        "}",
         "proc _crg_apply_preserve {pattern mode} {",
+        "    if {[_crg_fpga]} { return }",
         "    if {[_crg_is_cadence_cui]} {",
         "        set insts [_crg_db_lookup insts $pattern]",
         "        # Genus permits leaf preservation only on mapped cells. Re-source after syn_map.",
         '        if {[string match -nocase *genus* [get_db program_name]]} {',
-        "            set mapped {}",
-        "            foreach inst $insts {",
-        "                set cell [get_db $inst .base_cell]",
-        '                if {$cell ne "" && $cell ne "0x0"} { lappend mapped $inst }',
-        "            }",
-        "            set insts $mapped",
+        "            set insts [_crg_mapped_insts $insts]",
         "        }",
         "        if {[llength $insts] == 0} { return }",
         '        set policy [expr {$mode eq "size_only" ? "size_ok" : "true"}]',
@@ -124,13 +148,20 @@ def _emit_preserve_helpers() -> list[str]:
         "        }",
         "    }",
         "}",
-        "proc _crg_keep_hierarchy {pattern} {",
+        "proc _crg_keep_hierarchy {pattern {stub 0}} {",
+        "    if {[_crg_fpga]} {",
+        "        foreach pat [_crg_hier_patterns $pattern] {",
+        '            set cells [get_cells -quiet -hierarchical -filter "NAME =~ $pat"]',
+        "            if {[llength $cells]} { set_property KEEP_HIERARCHY TRUE $cells }",
+        "        }",
+        "        return",
+        "    }",
         "    # Boundary & ungroup protection ONLY — NEVER apply set_dont_touch on hierarchical",
         "    # clock containers like u_clk_tree (would block CTS buffering, sizing & DRV fixing!)",
         "    if {[_crg_is_cadence_cui]} {",
         "        if {![string match -nocase *genus* [get_db program_name]]} { return }",
         "        set hinsts [_crg_db_lookup hinsts $pattern]",
-        '        set anchor [string match "*u_anchor_*" $pattern]',
+        '        set anchor [expr {$stub || [string match "*u_anchor_*" $pattern]}]',
         "        if {[llength $hinsts] == 0} {",
         '            if {$anchor} { puts stderr "CRG warning: missing clock anchor $pattern" }',
         "            return",
@@ -143,7 +174,12 @@ def _emit_preserve_helpers() -> list[str]:
         '        if {![llength $modules]} { error "CRG: no module for $pattern" }',
         "        set_db $modules .boundary_opto false",
         "        # Preserve only the pass-through anchor module, never the clock tree.",
-        "        if {$anchor} { set_db $modules .preserve true }",
+        "        if {$anchor} {",
+        '            set leaves [_crg_db_lookup insts "${pattern}/*"]',
+        "            if {![llength $leaves]} {",
+        "                set_db $modules .preserve true",
+        "            }",
+        "        }",
         "    } else {",
         '        set cells [get_cells -quiet -hier -filter "full_name =~ ${pattern} && is_hierarchical == true"]',
         "        if {[sizeof_collection $cells] == 0} { return }",
@@ -152,10 +188,18 @@ def _emit_preserve_helpers() -> list[str]:
         "    }",
         "}",
         "proc _crg_cts_ignore_clk_pins {pattern} {",
+        "    if {[_crg_fpga]} { return }",
+        '    if {[info commands create_skew_group] eq "" && [info commands create_ccopt_skew_group] ne ""} {',
+        '        set pins [get_pins -quiet -hier -filter "full_name =~ ${pattern} && is_clock_pin == true"]',
+        "        foreach_in_collection pin $pins {",
+        "            set_ccopt_property -pin [get_object_name $pin] sink_type ignore",
+        "        }",
+        "        return",
+        "    }",
         "    if {[_crg_is_cadence_cui]} {",
         '        if {[info commands create_skew_group] eq ""} { return }',
         "        set ck_pins [_crg_db_lookup pins $pattern {.is_clock == true}]",
-        "        if {[llength $ck_pins] > 0} { catch { set_db $ck_pins .cts_sink_type ignore } }",
+        "        if {[llength $ck_pins] > 0} { set_db $ck_pins .cts_sink_type ignore }",
         "    } else {",
         '        set ck_pins [get_pins -quiet -hier -filter "full_name =~ ${pattern} && is_clock_pin == true"]',
         "        if {[sizeof_collection $ck_pins] > 0} {",
@@ -164,6 +208,27 @@ def _emit_preserve_helpers() -> list[str]:
         "    }",
         "}",
         "proc _crg_create_sync_skew_group {sg_name anchor_pins} {",
+        "    if {[_crg_fpga]} { return }",
+        '    if {[info commands create_skew_group] eq "" && [info commands create_ccopt_skew_group] ne ""} {',
+        "        array set by_domain {}",
+        "        foreach p $anchor_pins {",
+        "            set pins [get_pins -quiet $p]",
+        "            if {![sizeof_collection $pins]} { continue }",
+        "            foreach_in_collection clk [get_clocks -quiet -of_objects $pins] {",
+        "                set name [get_object_name $clk]",
+        '                set i [string first "__" $name]',
+        '                set key [expr {$i < 0 ? "default" : [string range $name [expr {$i+2}] end]}]',
+        "                lappend by_domain($key) $p",
+        "            }",
+        "        }",
+        "        foreach key [array names by_domain] {",
+        "            set srcs [lsort -unique $by_domain($key)]",
+        "            if {[llength $srcs] < 2} { continue }",
+        '            set group [expr {[array size by_domain] == 1 ? $sg_name : "${sg_name}__${key}"}]',
+        "            create_ccopt_skew_group -name $group -sources $srcs",
+        "        }",
+        "        return",
+        "    }",
         "    if {[_crg_is_cadence_cui]} {",
         '        if {[info commands create_skew_group] eq ""} { return }',
         "        array set _dom_srcs {}",
@@ -183,7 +248,7 @@ def _emit_preserve_helpers() -> list[str]:
         "            set _srcs [lsort -unique $_dom_srcs($_k)]",
         "            if {[llength $_srcs] >= 2} {",
         '                set _g [expr {[llength $_keys] == 1 ? $sg_name : "${sg_name}__${_k}"}]',
-        "                catch { create_skew_group -name $_g -sources $_srcs }",
+        "                create_skew_group -name $_g -sources $_srcs",
         "            }",
         "        }",
         "    } else {",
@@ -215,10 +280,7 @@ def _emit_preserve_helpers() -> list[str]:
     ]
 
 
-def _emit_dont_touch_body(
-    crg: AnalyzedCrg,
-    sdc_lineages: dict[str, list[_SdcLineage]] | None = None,
-) -> list[str]:
+def _emit_dont_touch_body(crg: AnalyzedCrg) -> list[str]:
     mod = crg.spec.config.crg_id
     anchor_insts: list[str] = ["u_clk_tree", "u_rst_tree"]
     for cname in crg.clk_topo_order:
@@ -231,10 +293,12 @@ def _emit_dont_touch_body(
                 anchor_insts.append(f"u_clk_tree/u_{cname}/u_odd_even_mux")
             elif n.cell_type == "GF_MUX":
                 anchor_insts.append(f"u_clk_tree/u_{cname}/gen_gf_n/gen_ch*/u_ch_icg")
+                anchor_insts.append(f"u_clk_tree/u_{cname}/gen_gf_n/gen_ch*/gen_chi_dead_mask/u_ch_dead_mask")
             elif n.cell_type == "ICG" and (n.sw_ctrl or n.hw_cg) and cname not in crg.cbc_by_clk:
                 anchor_insts.append(f"u_clk_tree/u_{cname}/u_icg")
             elif n.cell_type == "OCC" and crg.spec.config.dft_occ_mode == "INTERNAL":
                 anchor_insts.append(f"u_clk_tree/u_{cname}/u_occ_fast_icg")
+                anchor_insts.append(f"u_clk_tree/u_{cname}/u_occ_scan_icg")
         if cname in crg.clk_anchor_inst:
             a_inst = crg.clk_anchor_inst[cname]
             if a_inst not in anchor_insts:
@@ -243,7 +307,10 @@ def _emit_dont_touch_body(
     extra_keep: list[str] = []
     if crg.sync_div_groups:
         extra_keep.append("u_clk_tree/u_sync_grp_*")
+        if any(g.mode_icg for g in crg.sync_div_groups):
+            extra_keep.append("u_clk_tree/u_sync_grp_*/gen_sync_icg/gen_ch*/u_sync_icg")
         if any(g.mode == "SYNC_50DUTY" for g in crg.sync_div_groups):
+            extra_keep.append("u_clk_tree/u_sync_grp_*/gen_sync_50duty/gen_ch*/u_sync_out_icg")
             extra_keep.append("u_clk_tree/u_sync_grp_*/gen_sync_50duty/gen_ch*/u_div_mux")
             extra_keep.append("u_clk_tree/u_sync_grp_*/gen_sync_50duty/gen_ch*/u_odd_even_mux")
     if crg.locked_plls:
@@ -291,7 +358,11 @@ def _emit_dont_touch_body(
         "# 3. Protect SDC clock/reset & OCC placeholder anchor boundaries against ungroup (CTS-safe: NO dont_touch!)",
         "foreach inst_rel [list \\",
     ]
+    stubs = {f"u_clk_tree/u_{n.name}" for n in crg.spec.clk_nodes
+             if n.cell_type == "OCC" and crg.spec.config.dft_occ_mode == "PLACEHOLDER"}
     for a in anchor_insts + extra_keep:
+        if a in stubs:
+            continue
         lines.append(f'    "{a}" \\')
     lines.extend(
         [
@@ -301,6 +372,20 @@ def _emit_dont_touch_body(
         ]
     )
 
+    if crg.spec.config.dft_occ_mode == "INTERNAL":
+        lines.append('_crg_apply_preserve "${_hp}u_clk_tree/*/shift_active*" dont_touch')
+    for stub in sorted(stubs):
+        lines.append(f'_crg_keep_hierarchy "${{_hp}}{stub}" 1')
+    for leaf in ("sync_ff0_q", "sync_pipe_q", "sync_pre_q", "sync_s0_q", "rst_sync_out_q"):
+        lines.append(f'_crg_apply_preserve "${{_hp}}*{leaf}_reg*" dont_touch')
+
+    lines.extend(_cts_commands(crg))
+    return lines
+
+
+def _cts_commands(crg: AnalyzedCrg) -> list[str]:
+    mod = crg.spec.config.crg_id
+    lines = [f"set _hp [_crg_hp {mod}]"]
     # 4. CTS Ignore Pins for Debug / Pre-Gate PLL / Internal CRG Control Flops
     lines.extend(
         [
@@ -311,9 +396,11 @@ def _emit_dont_touch_body(
     if crg.locked_plls:
         lines.append('_crg_cts_ignore_clk_pins "${_hp}u_clk_tree/u_pll_gate_*/u_sync_pll_lock/*"')
         lines.append('_crg_cts_ignore_clk_pins "${_hp}u_clk_tree/u_pll_gate_*/u_sync_pll_en/*"')
-    if crg.spec.config.dft_occ_mode == "INTERNAL" and any(n.cell_type == "OCC" for n in crg.spec.clk_nodes):
-        lines.append('_crg_cts_ignore_clk_pins "${_hp}u_clk_tree/*/u_sync_se/*"')
-        lines.append('_crg_cts_ignore_clk_pins "${_hp}u_clk_tree/*/u_sync_sclk/*"')
+    if crg.spec.config.dft_occ_mode == "INTERNAL":
+        for n in crg.spec.clk_nodes:
+            if n.cell_type == "OCC":
+                lines.append(f'_crg_cts_ignore_clk_pins "${{_hp}}u_clk_tree/u_{n.name}/u_sync_rst_scan/*"')
+
     if crg.spec.config.enable_clk_obs and crg.clk_obs_sources:
         lines.append('_crg_cts_ignore_clk_pins "${_hp}u_clk_tree/u_clk_obs/*"')
 
@@ -339,6 +426,15 @@ def _emit_dont_touch_body(
             lines.append(f'_crg_create_sync_skew_group {sg_name} [list {" ".join(anchor_pins)}]')
     lines.append("")
     return lines
+
+
+def _write_cts(out_dir: Path, name: str, crgs: list[AnalyzedCrg], defaults: list[tuple[str, str]]) -> Path:
+    path = out_dir / f"{name}_cts_innovus.tcl"
+    lines = _emit_hier_cfg(defaults) + _emit_preserve_helpers()
+    for crg in crgs:
+        lines.extend(_cts_commands(crg))
+    write_script(path, "\n".join(lines))
+    return path
 
 
 def generate_dont_touch_tcl(crg: AnalyzedCrg, hier_prefix: str = "") -> str:
@@ -395,11 +491,15 @@ def _emit_vc_spyglass_body(
         lines.append(f'create_static -name "${{_hp}}{sig}"')
 
     # W-2024.09 pp. 1467–1469: scope each qualifier to its own shadow payload.
-    for instance, enable, payload in _divider_enablers(crg):
-        lines.append(
-            f'configure_cdc_data_sync -des_qual "${{_hp}}{instance}/{enable}" '
-            f'-from_obj "${{_hp}}{instance}/{payload}"'
-        )
+    groups = {f"u_clk_tree/u_sync_grp_{g.group_name}": g for g in crg.sync_div_groups}
+    for instance, enable, _ in _divider_enablers(crg):
+        names = ([m.name for m in groups[instance].members if m.sw_ctrl]
+                 if instance in groups else [instance.removeprefix("u_clk_tree/u_")])
+        for name in names:
+            lines.append(
+                f'configure_cdc_data_sync -des_qual "${{_hp}}{instance}/{enable}" '
+                f'-from_obj "${{_hp}}div_tx_buf_{name}_q*"'
+            )
 
     if crg.spec.config.enable_clk_obs and crg.clk_obs_sources:
         lines.append("# Clock observation is disabled in the functional SDC.")
@@ -421,17 +521,125 @@ def _emit_vc_spyglass_body(
     return lines
 
 
+def _read_sdc(filename: str) -> list[str]:
+    # Local variable, so sourcing a second block does not inherit the first directory.
+    return [
+        'set _crg_dir [file normalize [file join [file dirname [info script]] .. sdc]]',
+        'if {[info exists CRG_SDC_DIR]} { set _crg_dir [file normalize $CRG_SDC_DIR] }',
+        f'read_sdc [file join $_crg_dir {{{filename}}}]',
+    ]
+
+
+def _vc_mux_setup(crgs: list[AnalyzedCrg]) -> list[str]:
+    gf = [(c.spec.config.crg_id, n.name) for c in crgs for n in c.spec.clk_nodes if n.cell_type == "GF_MUX"]
+    if not gf:
+        return []
+    opts = "-clock {clk_in} -select {sel_1hot}"
+    if not any(n.cell_type == "MUX" for c in crgs for n in c.spec.clk_nodes):
+        return [f"define_glitch_free_mux -module crg_clk_mux_n {opts}"]
+    # Both policies share a parameterized module. Only mark distinct elaborated variants.
+    lines = ["set _plain_refs {}", "set _gf_refs {}"]
+    for c in crgs:
+        for n in c.spec.clk_nodes:
+            if n.cell_type in {"GF_MUX", "MUX"}:
+                refs = "_gf_refs" if n.cell_type == "GF_MUX" else "_plain_refs"
+                lines.append(f'lappend {refs} [get_attribute [get_cells "[_crg_hp {c.spec.config.crg_id}]u_clk_tree/u_{n.name}"] ref_name]')
+    lines.extend(["foreach ref [lsort -unique $_gf_refs] {",
+                  "    if {[lsearch -exact $_plain_refs $ref] < 0} {",
+                  f"        define_glitch_free_mux -module $ref {opts}",
+                  '    } else { puts stderr "CRG warning: shared plain and glitch-free mux reference $ref" }',
+                  "}"])
+    return lines
+
+
+def _vc_rdc(
+    crgs: list[AnalyzedCrg], soc: StitchedSoc | None = None, hp: str = "",
+    lineage: dict[str, dict[str, list[_SdcLineage]]] | None = None,
+) -> list[str]:
+    lines = ["# RDC setup. Do not declare synchronized reset outputs as new reset roots.",
+             "set_rdc_synchronizer -sync_cell {crg_cdc_sync}"]
+    for c in crgs:
+        cfg = c.spec.config
+        cid = cfg.crg_id
+        clocks = lineage[cid] if lineage is not None else _compute_sdc_lineages(c)
+        lines.append(f"set _hp [_crg_hp {cid}]")
+        por = cfg.por_rst_name
+        if soc:
+            owner = cid
+            seen = set()
+            while (owner, por) not in seen:
+                seen.add((owner, por))
+                ext = next((ep for ep in soc.external_rst_ins if (ep.dst_crg, ep.dst_signal) == (owner, por)), None)
+                if ext:
+                    por = ext.up_sig
+                    break
+                link = next((lk for lk in soc.reset_links if (lk.dst_crg, lk.dst_signal) == (owner, por)), None)
+                if link:
+                    owner, por = link.src_crg, link.src_signal
+                    continue
+                block = soc.crg_by_mod[owner]
+                if por in block.rst_sources_map:
+                    shared = any(lk.is_shared_root and (lk.src_crg, lk.src_signal) == (owner, por)
+                                 for lk in soc.reset_links)
+                    if block.rst_sources_map[por].src_type != "POR" and not shared:
+                        por = f"{owner}_{por}"
+                    break
+                node = block.rst_nodes_map.get(por)
+                if not node or len(node.parents) != 1:
+                    por = None
+                    break
+                por = node.parents[0]
+            else:
+                por = None
+        for n in c.spec.clk_nodes:
+            if n.cell_type == "GF_MUX" and any(p in {pll.name for pll in c.locked_plls} for p in n.parents[1:]):
+                lines.append(f"# RDC review: u_clk_tree/u_{n.name}/gen_gf_n/dead_clr_force_n_q drives "
+                             "u_sync_en_rst/rst_in_n and u_ch_dead_mask/clk1 only during dead clock recovery.")
+        children = []
+        for reg in c.registers:
+            for field in reg.fields:
+                if field.kind != "SW_RST_N" or field.target_node in c.cbc_by_rst:
+                    continue
+                soft = f"{cid}_sw_{field.target_node}"
+                net = f"reg_sw_rst_n_{field.target_node}"
+                lines.append(f'create_reset -name {soft} -async -sense low [get_nets "${{_hp}}{net}"]')
+                children.append(soft)
+        for cb in c.cbc_bindings:
+            child = f"cbc_{cid}_{cb.rst_node}"
+            path = f"u_rst_tree/u_cbc_{cb.rst_node}/rst_fsm_n_q"
+            lines.append(f'create_reset -name {child} -async -sense low [get_nets "${{_hp}}{path}"]')
+            children.append(child)
+            if cb.sync_rst_ip:
+                continue
+            for clock in sorted({lin.sdc_clk_name for clk in cb.gated_clks for lin in clocks[clk]}):
+                lines.append(f"set_rdc_define_assertion_sequence -from_reset {child} -to_clock {clock}")
+        for child in children if por else ():
+            lines.append(f"set_rdc_define_assertion_sequence -from_reset {child} -to_reset {por}")
+        for idx in range(len(c.rst_cause_sources)):
+            inst = f"u_rst_cause/gen_cause_cap[{idx}].u_sync_cause_cap"
+            hierarchy = soc.rel_hier_by_crg.get(cid, "") if soc else hp
+            target = "/".join(filter(None, (hierarchy, inst)))
+            lines.append(f'# waive_violation -tag SETUP_RESET_ASSERT_MISSING -instance {{{target}}}')
+    return lines
+
+
+def _min_rst_depth(crg: AnalyzedCrg) -> int:
+    return min([crg.spec.config.default_rst_sync_stages] +
+               [rn.sync_stages for rn in crg.spec.rst_nodes if rn.rst_mode == "SYNC"])
+
+
 def _vc_setup(name: str, cdc_depth: int, reset_depth: int) -> list[str]:
     """Post-elaboration configuration. Application selection precedes design read."""
     return [
         "# Before analyze/elaborate in vc_static_shell, enable the requested applications:",
         "# set_app_var enable_cdc true",
         "# set_app_var enable_rdc true",
-        "# Source this script from constraints/ after elaboration.",
-        f"read_sdc ../sdc/{name}_vc_cdc.sdc",
+        "# After elaboration finish read_sdc, create_reset and configure_cdc_* before the first check_cdc.",
+        *_read_sdc(f"{name}_vc_cdc.sdc"),
         "# Structural detection; keep the RTL visible, including crg_cbc.",
         f"configure_cdc_nff_sync -depth {cdc_depth}",
-        f"configure_cdc_asyncrst_nff_sync -depth {reset_depth}",
+        f"configure_cdc_asyncrst_nff_sync -depth {min(4, reset_depth)}",
+        "configure_cdc_asyncrst_nff_sync -uds_modules crg_rst_sync",
         "configure_cdc_glitch -glitch_on_sync_src",
         "",
     ]
@@ -465,8 +673,10 @@ def generate_vc_spyglass_tcl(crg: AnalyzedCrg, hier_prefix: str = "") -> str:
         "",
     ]
     lines.extend(_emit_hier_cfg([(cid, default_h)]))
-    lines.extend(_vc_setup(mod, cfg.cdc_sync_stages, cfg.default_rst_sync_stages))
+    lines.extend(_vc_setup(mod, cfg.cdc_sync_stages, _min_rst_depth(crg)))
     lines.extend(_emit_vc_spyglass_body(crg, include_top_in_resets=True))
+    lines.extend(_vc_mux_setup([crg]))
+    lines.extend(_vc_rdc([crg], hp=default_h))
     lines.extend(_VC_RUN)
     return "\n".join(lines)
 
@@ -488,21 +698,22 @@ def _divider_enablers(crg: AnalyzedCrg) -> list[tuple[str, str, str]]:
 
 def _jaspergold_script(
     name: str, crgs: list[AnalyzedCrg], paths: dict[str, str], soc: StitchedSoc | None = None,
+    lineage: dict[str, dict[str, list[_SdcLineage]]] | None = None,
 ) -> str:
     # Jasper's rule thresholds are global. Match the shortest legal chain in mixed designs.
-    n_min = min(c.spec.config.cdc_sync_stages for c in crgs)
-    rst_min = min(c.spec.config.default_rst_sync_stages for c in crgs)
+    n_min = min((c.spec.config.cdc_sync_stages for c in crgs), default=2)
+    rst_min = min((_min_rst_depth(c) for c in crgs), default=2)
     filelist = f"{name}_crg_filelist.f" if soc else "crg_filelist.f"
     top = "<integration_top>" if soc or any(paths.values()) else name
     lines = [
-        "# Run from rtl/ after generating the CSR RTL. Initialize CDC BEFORE elaborate.",
+        "# Set CRG_RTL_DIR and CRG_CONSTRAINT_DIR to absolute paths. Initialize CDC BEFORE elaborate.",
         "#   clear -all",
         "#   check_cdc -init",
-        f"#   analyze -sv12 -f {filelist}",
+        f"#   analyze -sv12 -f [file join $CRG_RTL_DIR {filelist.removesuffix('.f')}_abs.f]",
         f"#   elaborate -top {top}",
-        f"#   source ../constraints/{name}_jaspergold_cdc.tcl",
+        f"#   source [file join $CRG_CONSTRAINT_DIR {name}_jaspergold_cdc.tcl]",
         "# For a hierarchical run also analyze the integration wrapper and dependencies.",
-        f'read_sdc "../sdc/{name}_func.sdc"',
+        *_read_sdc(f"{name}_vc_cdc.sdc"),
         "",
         "# Global minima across the included instances.",
         *[f"config_rtlds -rule -parameter {{{rule} = true}}" for rule in (
@@ -518,6 +729,7 @@ def _jaspergold_script(
     # A shared external POR is a root at every fanout pin. Only derived links are internal.
     internal = {(lk.dst_crg, lk.dst_signal) for lk in soc.reset_links if not lk.is_shared_root} if soc else set()
     schemes = []
+    orders = []
     for crg in crgs:
         cfg = crg.spec.config
         cid = cfg.crg_id
@@ -533,7 +745,7 @@ def _jaspergold_script(
             if (cid, src.name) not in internal:
                 pol = "low" if src.active_low else "high"
                 lines.append(f'config_rtlds -reset -async "${{_jg_hp}}{src.name}" -polarity {pol}')
-        static = _quasi_static_signals(crg)
+        static = [sig.replace("/", ".") for sig in _quasi_static_signals(crg)]
         if cfg.enable_clk_obs and crg.clk_obs_sources:
             static.extend(["u_clk_tree.u_clk_obs.obs_en", "u_clk_tree.u_clk_obs.clk_obs_out"])
         if static:
@@ -544,25 +756,45 @@ def _jaspergold_script(
                     cfg.dft_cg_en, cfg.dft_occ_bypass, cfg.dft_pll_bypass, cfg.dft_rst_bypass, cfg.dft_rst_n):
             val = int(pin == cfg.dft_rst_n)
             lines.append(f"# config_rtlds -signal -constant [list [list ${{_jg_hp}}{pin} 1'b{val}]]")
-        enablers = _divider_enablers(crg)
-        if enablers:
-            lines.append(f"set _jg_prefix({cid}) $_jg_hp")
-            for instance, enable, _ in enablers:
-                hp = f"$_jg_prefix({cid})"
-                inst = hp + instance.replace("/", ".")
-                schemes.append(
-                    "check_cdc -scheme -add sync_enabler -map [list "
-                    f'[list enable "{inst}.{enable}"] [list srcdomain "{hp}u_csr.clk"] '
-                    f'[list dstdomain "{inst}.clk_in"]]'
-                )
+        lines.append(f"set _jg_prefix({cid}) $_jg_hp")
+        roots = [src.name for src in crg.spec.rst_sources if (cid, src.name) not in internal]
+        if cfg.por_rst_name in roots:
+            for child in roots:
+                if child != cfg.por_rst_name:
+                    orders.append(f'check_cdc -reset -set_order [list "$_jg_prefix({cid}){cfg.por_rst_name}" "$_jg_prefix({cid}){child}"]')
+        clocks = lineage[cid] if lineage is not None else _compute_sdc_lineages(crg)
+        destinations = {f"u_clk_tree/u_{n.name}": n.parents[0] for n in crg.spec.clk_nodes
+                        if n.cell_type in {"DIV", "CLKEN"}}
+        destinations.update({f"u_clk_tree/u_sync_grp_{g.group_name}": g.parent_clk for g in crg.sync_div_groups})
+        for instance, enable, _ in _divider_enablers(crg):
+            inst = f"$_jg_prefix({cid})" + instance.replace("/", ".")
+            for src in clocks[cfg.apb_clk_name]:
+                for dst in clocks[destinations[instance]]:
+                    explicit = any(
+                        src.sdc_clk_name in a and dst.sdc_clk_name in b
+                        for rule in crg.spec.clock_groups if rule.relation == "ASYNC"
+                        for groups in [[{lin.sdc_clk_name for key in branch for lin in clocks.get(key, [])}
+                                        for branch in rule.groups]]
+                        for a in groups for b in groups if a is not b)
+                    if src.async_group == dst.async_group and not explicit:
+                        continue
+                    schemes.append(
+                        "check_cdc -scheme -add sync_enabler -map [list "
+                        f'[list enable "{inst}.{enable}"] [list srcdomain {src.sdc_clk_name}] '
+                        f'[list dstdomain {dst.sdc_clk_name}]]'
+                    )
         lines.append("")
     lines.extend([
         "check_cdc -clock_domain -find",
         "check_cdc -pair -find",
-        "# Set CRG_JG_BLACKBOX_SYNC only when crg_cdc_sync is a technology black box.",
-        "if {[info exists CRG_JG_BLACKBOX_SYNC] && $CRG_JG_BLACKBOX_SYNC} {",
-        "    check_cdc -scheme -add ndff -module crg_cdc_sync -map {{data d_async} {dout q_sync}}",
+        "check_cdc -scheme -add ndff -module crg_cdc_sync -map {{data d_async} {dout q_sync}}",
+        "# Default to structural reset recognition. CRG_RST_SYNC_MAP may supply validated",
+        "# roles for the functional input rst_in_n, output rst_out_n and destination clk.",
+        "# Example: set CRG_RST_SYNC_MAP {{clk clk} {reset rst_in_n} {dout rst_out_n}}",
+        "if {[info exists CRG_RST_SYNC_MAP]} {",
+        "    check_cdc -scheme -add reset -module crg_rst_sync -map $CRG_RST_SYNC_MAP",
         "}",
+        *orders,
         *schemes,
         "check_cdc -scheme -find",
         "check_cdc -reset -find",
@@ -581,21 +813,56 @@ def generate_jaspergold_cdc_tcl(crg: AnalyzedCrg, hier_prefix: str = "") -> str:
     return _jaspergold_script(cfg.module_name, [crg], {cfg.crg_id: hier_prefix})
 
 
-def _write_jg_waivers(out_dir: Path, name: str) -> list[Path]:
+def _write_jg_waivers(out_dir: Path, name: str, crgs: list[AnalyzedCrg],
+                      defaults: list[tuple[str, str]]) -> list[Path]:
+    """Emit inert, instance-scoped examples. Sourcing the file grants no waivers."""
     cdc = out_dir / f"{name}_jg_cdc_waiver.tcl"
     lint = out_dir / f"{name}_jg_superlint_waiver.tcl"
-    lines = ["# Review and narrow these design-wide tag filters before sourcing."]
-    for tags, comment in (
-        ("CNV_ST_CONV CNV_ST_BCNV CNV_ST_GLCH", "Expected reconvergence in crg_clk_mux_n"),
-        ("RDC_RS_DFRS", "Expected dual-POR reset skew in crg_rst_cause"),
-        ("CDC_PR_INAC CDC_PR_LOGC", "Expected quasi-static enable in crg_pll_gate"),
-        ("RST_RS_RIDP", "Expected reset-to-data path in crg_cbc"),
-    ):
-        lines.append(f'check_cdc -waiver -add -filter [check_cdc -filter -add -tag {{{tags}}}] -comment "{comment}"')
+    paths = dict(defaults)
+    lines = ["# Review each concrete endpoint against the unfiltered report before enabling."]
+    lint_lines = [lines[0]]
+    for c in crgs:
+        cfg = c.spec.config
+        hp = paths[cfg.crg_id].strip("/.").replace("/", ".")
+        hp = hp + "." if hp else ""
+
+        def waiver(tag: str, path: str, option: str = "-to") -> None:
+            target = hp + path
+            lines.append(f'# check_cdc -waiver -add -filter [check_cdc -filter -add -tag {tag} '
+                         f'{option} {{{target}}}] -comment "Review {cfg.crg_id} {tag}"')
+
+        for n in c.spec.clk_nodes:
+            if n.cell_type == "OCC" and cfg.dft_occ_mode == "INTERNAL":
+                lines.append("# Review capture_done_q -> u_occ_scan_icg.en only when ATPG holds scan_en low through completion.")
+                waiver("CDC_PR_LOGC", f"u_clk_tree.u_{n.name}.u_occ_scan_icg.en")
+            if n.cell_type == "GF_MUX":
+                for tag in ("CNV_ST_CONV", "CNV_ST_BCNV", "CNV_ST_GLCH"):
+                    for idx in range(len(n.parents)):
+                        waiver(tag, f"u_clk_tree.u_{n.name}.gen_gf_n.gen_ch[{idx}].en_neg_ch_q")
+                for idx, source in enumerate(n.parents[1:], 1):
+                    if source in {pll.name for pll in c.locked_plls}:
+                        root = f"u_clk_tree.u_{n.name}.gen_gf_n"
+                        lines.append(f"# Review {root}.dead_clr_force_n_q[{idx}] only under loss of lock.")
+                        waiver("RST_RS_PLGC", f"{root}.gen_ch[{idx}].gen_chi_ctrl.u_sync_en_rst.rst_in_n")
+                        waiver("CDC_PR_LOGC", f"{root}.gen_ch[{idx}].gen_chi_dead_mask.u_ch_dead_mask.clk1")
+        for pll in c.locked_plls:
+            for tag in ("CDC_PR_INAC", "CDC_PR_LOGC"):
+                waiver(tag, f"u_clk_tree.u_pll_gate_{pll.name}.u_sync_pll_en.q_sync")
+        for cb in c.cbc_bindings:
+            waiver("RST_RS_RIDP", f"u_rst_tree.u_cbc_{cb.rst_node}.rst_fsm_n_q")
+        for rn in c.spec.rst_nodes:
+            if rn.rst_mode == "SYNC" and rn.sync_clk.upper() != "ASYNC" and not rn.is_cbc:
+                waiver("RST_RS_PLGC", f"u_rst_tree.u_{rn.name}.u_dft_rst_mux.rst_out_n")
+        lines.append(f"# Review {hp}u_rst_tree.rst_stat_* -> {hp}u_sync_rst_stat_* before waiving RDC.")
+        waiver("RST_RS_FOUT", cfg.por_rst_name, "-from")
+        if c.rst_cause_sources:
+            waiver("RDC_RS_DFRS", "u_rst_cause.u_sync_por_rst.rst_out_n")
+            for idx in range(len(c.rst_cause_sources)):
+                waiver("RST_RS_RIDP", f"u_rst_cause.gen_cause_cap[{idx}].u_sync_cause_cap.rst_in_n")
+        lint_lines.append(f'# check_superlint -waiver -add -tag RST_IS_DCMB -hierarchy {hp}u_dft_por_rst_mux '
+                          '-comment "Dedicated reset bypass"')
     write_script(cdc, "\n".join(lines) + "\n")
-    write_script(lint, '# Review before sourcing in SuperLint.\n'
-                 'check_superlint -waiver -add -tag RST_IS_DCMB -hierarchy crg_dft_rst_mux '
-                 '-comment "Dedicated DFT reset bypass mux (size_only leaf cell)"\n')
+    write_script(lint, "\n".join(lint_lines) + "\n")
     return [cdc, lint]
 
 
@@ -650,7 +917,7 @@ def _collect_nonscan_leaf_pats(crg: AnalyzedCrg) -> list[str]:
     if (has_dyn_div or has_sync_upd) and (
         crg.spec.config.apb_rst_name != crg.spec.config.por_rst_name
     ):
-        pats.extend(["apb_post_rst_*", "cold_boot_done_q*"])
+        pats.extend(["apb_post_rst_*", "cold_boot_done_q*", "warm_rst_resync_pending*"])
     if crg.spec.config.enable_rst_status and any(rn.sw_ctrl for rn in crg.spec.rst_nodes):
         pats.append("u_rst_tree/rst_stat_*")
     return pats
@@ -746,6 +1013,11 @@ def generate_dft_nonscan_tcl(target: StitchedSoc | AnalyzedCrg, hier_prefix: str
             "",
         ]
     )
+    lines.extend([
+        'if {[info commands add_nonscan_models] ne ""} {',
+        '    add_nonscan_models {crg_cdc_sync crg_rst_sync}',
+        '}',
+    ])
     for c in crgs:
         cid = c.spec.config.crg_id
         lines.append(f"# --- Non-Scan Sub-Instances & Top Glue FFs: {cid} ({c.spec.config.module_name}) ---")
@@ -869,6 +1141,8 @@ def generate_upf_handoff_yaml(soc: StitchedSoc) -> str:
     for c in soc.crgs:
         cid = c.spec.config.crg_id
         vs = sorted({rm.mode.voltage_mv for rm in c.resolved_modes})
+        if not vs:
+            vs = sorted({m[cid].mode.voltage_mv for m in soc.mode_map.values() if cid in m})
         voltages_by_crg[cid] = set(vs)
         cold_regs = [r.name for r in c.registers if r.cold_reset]
         crg_domains.append(
@@ -922,6 +1196,14 @@ def generate_upf_handoff_yaml(soc: StitchedSoc) -> str:
     return "# AUTO-GENERATED BY soc_crg TOOLCHAIN — UPF POWER-DOMAIN HANDOFF MANIFEST\n" + dump_yaml(payload)
 
 
+def _write_crossing_scripts(legacy: Path, body: str) -> Path:
+    """Keep the existing entry point and provide the short CDC/RDC filename."""
+    cdc = legacy.with_name(legacy.name.removesuffix("_vc_spyglass.tcl") + "_vc_cdc.tcl")
+    for path in (legacy, cdc):
+        write_script(path, body.replace(legacy.name, path.name))
+    return cdc
+
+
 def write_constraint_files(crg: AnalyzedCrg, out_dir: Path, hier_prefix: str = "") -> list[Path]:
     """Write Synthesis/PnR/CTS dont_touch, VC SpyGlass, JasperGold, and Commercial DFT handoff files."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -935,13 +1217,15 @@ def write_constraint_files(crg: AnalyzedCrg, out_dir: Path, hier_prefix: str = "
     p_dh = out_dir / f"{mod}_dft_handoff.yaml"
 
     write_script(p_dt, generate_dont_touch_tcl(crg, hier_prefix=hier_prefix))
-    write_script(p_vc, generate_vc_spyglass_tcl(crg, hier_prefix=hier_prefix))
+    p_cdc = _write_crossing_scripts(p_vc, generate_vc_spyglass_tcl(crg, hier_prefix=hier_prefix))
     write_script(p_jg, generate_jaspergold_cdc_tcl(crg, hier_prefix=hier_prefix))
     write_script(p_ns, generate_dft_nonscan_tcl(crg, hier_prefix=hier_prefix))
     write_script(p_dc, generate_dft_crg_case_tcl(crg, hier_prefix=hier_prefix))
     p_dh.write_text(generate_dft_handoff_yaml(crg, hier_prefix=hier_prefix), encoding="utf-8")
 
-    return [p_dt, p_vc, p_jg, p_ns, p_dc, p_dh, *_write_jg_waivers(out_dir, mod)]
+    return [p_dt, p_vc, p_cdc, p_jg, p_ns, p_dc, p_dh,
+            _write_cts(out_dir, mod, [crg], [(crg.spec.config.crg_id, hier_prefix.strip("/"))]),
+            *_write_jg_waivers(out_dir, mod, [crg], [(crg.spec.config.crg_id, hier_prefix.strip("/"))])]
 
 
 def write_full_soc_constraints(soc: StitchedSoc, out_dir: Path) -> list[Path]:
@@ -965,39 +1249,13 @@ def write_full_soc_constraints(soc: StitchedSoc, out_dir: Path) -> list[Path]:
     ]
     dt_parts.extend(_emit_hier_cfg(mod_defaults))
     dt_parts.extend(_emit_preserve_helpers())
+    # Share the exact SDC clock identities across both crossing analyses, including
+    # bidirectional links, reused modules, partial boundaries and expanded muxes.
     all_lins: dict[str, dict[str, list[_SdcLineage]]] = {}
-    used_clk_names: set[str] = set()
-    ext_clk_by_dst: dict[tuple[str, str], _SdcLineage] = {}
-    if soc.is_partial and soc.external_clk_ins:
-        seen_ext_names: dict[tuple[str, str], str] = {}
-        for ep in soc.external_clk_ins:
-            key = (ep.from_crg or "", ep.up_sig)
-            if key not in seen_ext_names:
-                cname = ep.up_sig if ep.up_sig not in used_clk_names else f"ext_{ep.from_crg}_{ep.up_sig}".strip("_")
-                while cname in used_clk_names:
-                    cname = f"ext_{cname}"
-                used_clk_names.add(cname)
-                seen_ext_names[key] = cname
-            cname = seen_ext_names[key]
-            ext_clk_by_dst[(ep.dst_crg, ep.dst_signal)] = _SdcLineage(
-                sdc_clk_name=cname,
-                root_source=cname,
-                async_group=ep.async_group or f"grp_{ep.up_sig}",
-                freq_max=ep.freq_mhz_max,
-            )
+    if soc.crgs:
+        _generate_full_soc_func_or_mode(soc, lineages_out=all_lins)
     for crg in soc.crgs:
-        cid = crg.spec.config.crg_id
-        ext_map = {
-            lk.dst_signal: list(all_lins[lk.src_crg][lk.src_signal])
-            for lk in soc.clock_links
-            if lk.dst_crg == cid and lk.src_signal in all_lins.get(lk.src_crg, {})
-        }
-        for (d_cid, d_sig), lin in ext_clk_by_dst.items():
-            if d_cid == cid and d_sig not in ext_map:
-                ext_map[d_sig] = [lin]
-        lins = _compute_sdc_lineages(crg, external_top_in_lineages=ext_map, used_clk_names=used_clk_names)
-        all_lins[cid] = lins
-        dt_parts.extend(_emit_dont_touch_body(crg, sdc_lineages=lins))
+        dt_parts.extend(_emit_dont_touch_body(crg))
 
     # 2. VC SpyGlass Tcl (SINGLE unified chip-top POR / deduped external reset roots)
     vc_parts: list[str] = [
@@ -1017,7 +1275,7 @@ def write_full_soc_constraints(soc: StitchedSoc, out_dir: Path) -> list[Path]:
         mixed_stages_warn.append(f"# [WARN] Mixed cdc_sync_stages ({detail}); enforcing min={min_cdc_stages}")
     vc_parts.extend(_emit_hier_cfg(mod_defaults))
     vc_parts.extend(mixed_stages_warn)
-    min_rst_stages = min(c.spec.config.default_rst_sync_stages for c in soc.crgs)
+    min_rst_stages = min((_min_rst_depth(c) for c in soc.crgs), default=2)
     vc_parts.extend(_vc_setup(pfx, min_cdc_stages, min_rst_stages))
     if soc.is_partial and soc.external_rst_ins:
         ext_rst_groups: dict[tuple[str, str], list] = defaultdict(list)
@@ -1062,6 +1320,22 @@ def write_full_soc_constraints(soc: StitchedSoc, out_dir: Path) -> list[Path]:
             shared_rst_groups[key].append((lk.dst_crg, lk.dst_signal, dst_alow))
         shared_rst_names_by_crg[lk.dst_crg].add(lk.dst_signal)
 
+    roots = defaultdict(list)
+    for c in soc.crgs:
+        for rs in c.spec.rst_sources:
+            if rs.src_type == "POR":
+                roots[rs.name].append((c.spec.config.crg_id, rs.name, rs.active_low))
+    for name, pins in roots.items():
+        if len(pins) < 2:
+            continue
+        if len({pin[2] for pin in pins}) != 1:
+            raise ValueError(f"Conflicting POR polarity for {name}")
+        key = next((k for k in shared_rst_groups if k[1] == name), (pins[0][0], name))
+        for pin in pins:
+            if pin not in shared_rst_groups[key]:
+                shared_rst_groups[key].append(pin)
+            shared_rst_names_by_crg[pin[0]].add(name)
+
     if shared_rst_groups:
         vc_parts.append("# --- Shared-Root Broadcast Resets (parallel fanout across TOP + Sub-CRGs) ---")
         for (_, up_sig), entries in shared_rst_groups.items():
@@ -1088,10 +1362,12 @@ def write_full_soc_constraints(soc: StitchedSoc, out_dir: Path) -> list[Path]:
             )
         )
 
+    vc_parts.extend(_vc_mux_setup(soc.crgs))
+    vc_parts.extend(_vc_rdc(soc.crgs, soc, lineage=all_lins))
     vc_parts.extend(_VC_RUN)
 
     # 3. JasperGold CDC/RDC Tcl
-    jg_script = _jaspergold_script(pfx, soc.crgs, dict(mod_defaults), soc)
+    jg_script = _jaspergold_script(pfx, soc.crgs, dict(mod_defaults), soc, all_lins)
 
     p_dt = out_dir / f"{pfx}_dont_touch.tcl"
     p_vc = out_dir / f"{pfx}_vc_spyglass.tcl"
@@ -1102,10 +1378,11 @@ def write_full_soc_constraints(soc: StitchedSoc, out_dir: Path) -> list[Path]:
     p_upf = out_dir / f"{pfx}_upf_handoff.yaml"
 
     write_script(p_dt, "\n".join(dt_parts) + "\n")
-    write_script(p_vc, "\n".join(vc_parts) + "\n")
+    p_cdc = _write_crossing_scripts(p_vc, "\n".join(vc_parts) + "\n")
     write_script(p_jg, jg_script)
     write_script(p_ns, generate_dft_nonscan_tcl(soc))
     write_script(p_dc, generate_dft_crg_case_tcl(soc))
     p_dh.write_text(generate_dft_handoff_yaml(soc), encoding="utf-8")
     p_upf.write_text(generate_upf_handoff_yaml(soc), encoding="utf-8")
-    return [p_dt, p_vc, p_jg, p_ns, p_dc, p_dh, p_upf, *_write_jg_waivers(out_dir, pfx)]
+    return [p_dt, p_vc, p_cdc, p_jg, p_ns, p_dc, p_dh, p_upf,
+            _write_cts(out_dir, pfx, soc.crgs, mod_defaults), *_write_jg_waivers(out_dir, pfx, soc.crgs, mod_defaults)]
