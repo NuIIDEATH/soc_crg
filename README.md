@@ -1,7 +1,7 @@
 # SoC CRG Automation Toolchain (v2.2.2)
 
 Production-grade Clock & Reset Generator (CRG) automation toolchain for hierarchical SoCs.
-The core generator uses the Python 3.10+ standard library. It produces SystemVerilog RTL, SystemRDL 2.0 register definitions, SDC 2.2 constraints, integration Tcl, CDC/RDC and DFT scripts, and interactive diagrams. Optional PeakRDL plugins generate CSR RTL, register models, C headers, HTML and IP-XACT.
+The generator uses Python 3.10+ with [`soc_csr_gen`](https://github.com/NuIIDEATH/soc_csr_gen) (`csr-gen`) for SystemRDL 2.0 emission and in-process PeakRDL compilation. It produces SystemVerilog RTL, SystemRDL 2.0 register definitions, APB3 CSR RTL + `*_hwif.rpt`, UVM RAL, C headers, single-file offline interactive CSR HTML, IP-XACT, SDC 2.2 constraints, integration Tcl, CDC/RDC and DFT scripts, and interactive diagrams.
 
 ## 3-Sheet XLSX & YAML SSOT Specification
 
@@ -27,8 +27,10 @@ Clock and reset topologies stay cleanly decoupled (supporting 1:1, 1:N, N:1, and
 - **Cross-Hierarchy DVFS Solver (Scheme A Re-Solve & Upstream-OFF Closure)**:
   - Propagates upstream `TOP_IN` frequencies and upstream `OFF` gates across 3+ CRG levels in topological order (synthesizing `inherited` pass-through modes for intermediate CRGs without `[MODES]`), automatically re-solving downstream `div_overrides` / `mux_locks` in `soc_stitch.py` while keeping standalone per-block `resolved_modes` completely unpolluted.
   - Emits `[WARN]` on divider/mux re-solves and unmapped orphan sub-CRG modes; fails loudly on unachievable explicit targets over upstream-gated clocks.
-- **PeakRDL-regblock Native SystemRDL 2.0 CSRs & Settled Status Pairs**:
-  - Lock-free atomic W1S/W1C `_SET` / `_CLR` strobes (`singlepulse` -> `hwset`/`hwclr`), cold-POR `cold_arst_n` separation (`activelow = true; async = true;`), pinned `reg_offset`, per-block `csr/gen_csr.sh`, full-chip aggregated `soc_overview/csr/soc_crg_top.rdl`, and automatic `--run-peakrdl` invocation (auto-detecting `PATH` or local `.venv/bin/peakrdl`).
+- **`soc_csr_gen` + PeakRDL-regblock Native SystemRDL 2.0 CSRs & Settled Status Pairs**:
+  - Delegates SystemRDL 2.0 emission (`csr_gen.models.BlockIR` + `csr_gen.emitter.emit_block_rdl`), styled CSR Block/Map Excel export (`csr/<mod>_csr.xlsx`, `soc_overview/csr/soc_crg_top.xlsx`), and in-process PeakRDL compilation (`--run-peakrdl`: `apb3-flat` / `apb4-flat` / `axi4-lite-flat` RTL + `*_hwif.rpt`, UVM RAL, C headers, single-file offline interactive HTML via `csr_gen.offline_html`, and IP-XACT) directly to [`soc_csr_gen`](https://github.com/NuIIDEATH/soc_csr_gen).
+  - Supports optional `apb_base_addr` (omit to delegate global base addresses to an upper-level `soc_csr_gen` SoC Map sheet while keeping block-internal register offsets auto-allocated / ECO-pinnable).
+  - Lock-free atomic W1S/W1C `_SET` / `_CLR` strobes (`singlepulse` -> `hwset`/`hwclr`), cold-POR `cold_arst_n` separation (`activelow; async;`), pinned `reg_offset`, standalone `csr/gen_csr.sh` fallback, and full-chip aggregated `soc_overview/csr/soc_crg_top.rdl`.
   - **Paired Settled Status Registers (default `Y`)**: `CLK_EN_STATUS_<SUBSYS>` (`enable_clk_en_status`) & `RST_STATUS_<SUBSYS>` (`enable_rst_status`) sample a 1-cycle settled FF Q-pin in the target clock/CBC domain and synchronize via `crg_cdc_sync` (`cdc_sync_stages=2..4`) into APB — matching `CLK_EN_<SUBSYS>` / `SW_RST_<SUBSYS>` bit-for-bit (including ECO `bit:N` locks) so polling `== 0` guarantees zero subsequent clock edges before power-down/ISO and `== 1` confirms reset deassertion.
   - **Signal-Level Bidirectional DAG & HW Integration**: Signal-level DAG stitching supports bidirectional Top $\leftrightarrow$ PHY/Sub-CRG clocks/resets (e.g. PHY-recovered clocks returning to Top CRG) and `clk_obs_out` cascading, plus optional `export_hw_status` (PMU/GIC hardware status pins) and cross-CRG DFT port consistency DRC.
 - **Single-file timing constraints**
@@ -45,22 +47,24 @@ Clock and reset topologies stay cleanly decoupled (supporting 1:1, 1:N, N:1, and
 ## Quick Start
 
 ```bash
-# 0. Optional: install PeakRDL plugins into local .venv (Python 3.12 recommended)
-uv sync
+# 0. Install soc_csr_gen (PeakRDL wrapper & plugins) into local .venv (Python 3.12 recommended)
+uv sync && source .venv/bin/activate
+# Optional formal checks with system-installed sby, yosys and z3
+# uv sync --group formal && source .venv/bin/activate
 
 # 1. Optional: regenerate both flat and hierarchical examples (overwrites example specs)
-python3 examples/create_example_soc.py
+python examples/create_example_soc.py
 
 # Load one hierarchical entry to deploy two CPU clusters, NPU and peripherals under TOP.
-python3 tools/crg_gen.py examples/hierarchical/top_crg.xlsx -o output/demo-xlsx
-# YAML alternative
-python3 tools/crg_gen.py examples/hierarchical/top_crg.yaml -o output/demo-yaml
+python tools/crg_gen.py examples/hierarchical/top_crg.xlsx -o output/demo-xlsx
+# YAML alternative (or run without activating via `uv run python ...`)
+python tools/crg_gen.py examples/hierarchical/top_crg.yaml -o output/demo-yaml
 
 # 2. Subsystem Owner: standalone subsystem generation (add --run-peakrdl to invoke PeakRDL)
-python3 tools/crg_gen.py examples/subsys_npu_crg.xlsx -o output/standalone_npu --run-peakrdl
+python tools/crg_gen.py examples/subsys_npu_crg.xlsx -o output/standalone_npu --run-peakrdl
 
 # 3. Top Owner: full-chip stitched generation (per-block deliverables + soc_overview/)
-python3 tools/crg_gen.py \
+python tools/crg_gen.py \
   examples/top_crg.xlsx \
   examples/subsys_cpu_crg.xlsx \
   examples/subsys_npu_crg.xlsx \
@@ -102,6 +106,8 @@ A normal build exports both YAML and XLSX for each distinct source file. Look in
 Use `--no-export-specs` to skip both defaults. `--check-only` also skips them. Explicit `--export-yaml <dir>` and `--export-xlsx <dir>` select independent destinations and still work with either flag. Automatic exports skip input paths. Choose separate explicit directories to avoid overwriting originals. Keep YAML for fields without workbook columns.
 
 ## Regression and integration
+
+See [automated verification](docs/VERIFICATION.md) for the artifact checker, reproducible matrix, stress simulation and formal assumptions.
 
 Load the same SDC once per timing view. The default `layered` policy combines asynchronous groups, a 20 ns ceiling and tighter endpoint budgets. Use `--cdc-strict-audit` to expose uncovered paths or `--strict-async-groups` for external timing ownership. Structural checks use `*_vc_cdc.sdc`. See the [user guide](docs/USER_GUIDE_EN.md) for flow selection and verification.
 

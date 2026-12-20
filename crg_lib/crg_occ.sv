@@ -200,6 +200,21 @@ module crg_occ #(
         .clk_out (scan_gated)
     );
 
+`ifdef CRG_FORMAL
+    // The scan controller holds capture mode through synchronizer latency
+    // and the last falling edge, including when scan_clk is parked low.
+    reg [5:0] low_age = 0;
+    always @($global_clock) begin
+        if (!rst_n || shift_active) low_age <= 0;
+        else if (low_age < 32) low_age <= low_age + 1;
+        if (rst_n && $rose(shift_active) && $past(rst_n))
+            assume (low_age >= 24);
+    end
+    always @($global_clock) if (rst_n) begin
+        assert (!(fast_gated && scan_gated));
+        cover (fast_gated);
+    end
+`endif
     crg_clk_or2 u_occ_or (
         .clk0    (fast_gated),
         .clk1    (scan_gated),

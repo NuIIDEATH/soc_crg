@@ -12,7 +12,7 @@
 //       If the selected channel `i > 0` stops/unlocks (`clk_dead_clr[i] == 1`),
 //       channel `i` immediately gates OFF AND channel 0 (always-alive refclk)
 //       automatically takes over glitch-free — ZERO permanent chip deadlock!
-//     - Synchronizes ONLY the other (NUM_CLK-1) channel enables per branch.
+//     - Reference domain grants one channel at a time with return acknowledgement.
 //     - Dedicated `crg_clk_or2` tree (GF_MUX) & `crg_dft_clk_mux` tree (MUX).
 //==============================================================================
 `include "crg_lib_defines.svh"
@@ -55,6 +55,11 @@ module crg_clk_mux_n #(
             );
 
             logic [NUM_CLK-1:0] en_neg;
+            logic [NUM_CLK-1:0] grant_q;
+            logic [NUM_CLK-1:1] grant_ack;
+`ifdef CRG_FORMAL
+            always @($global_clock) if (rst_n) assert ($onehot0(grant_q));
+`endif
             logic [NUM_CLK-1:0] clk_gated;
             logic [NUM_CLK-1:0] dead_clr_force_n_q;
 
@@ -130,7 +135,33 @@ module crg_clk_mux_n #(
                     /* verilator lint_on UNUSEDSIGNAL */
 
                     assign fallback_to_ch0 = (|(sel_1hot_sync_ch0 & dead_clr_sync_ch0));
-                    assign sel_match_sync  = sel_1hot_sync_ch0[0] | fallback_to_ch0;
+                    // Serialize requests on the live reference clock. A remote grant
+                    // must be observed ON and then OFF before another can issue, or
+                    // explicitly cleared via clk_dead_clr (dead_clr_force_n_q[i]=0)
+                    // which simultaneously masks clk_gated[i] and resets channel i FFs.
+                    logic [NUM_CLK-1:0] wanted;
+                    // Forced asynchronous clear can leave a stale ON token in
+                    // the return synchronizer. Drain it before reusing the grant.
+                    logic [SYNC_STAGES-1:0] drain_q;
+                    always_ff @(posedge clk_in[0] or negedge rst_ch_n) begin
+                        if (!rst_ch_n) drain_q <= '0;
+                        else if (|(grant_q & ~dead_clr_force_n_q)) drain_q <= '1;
+                        else drain_q <= drain_q >> 1;
+                    end
+                    assign wanted = fallback_to_ch0 ? NUM_CLK'(1) : sel_1hot_sync_ch0;
+                    always_ff @(posedge clk_in[0] or negedge rst_ch_n) begin
+                        if (!rst_ch_n) grant_q <= NUM_CLK'(1);
+                        else if (grant_q == '0) begin
+                            if (!(|drain_q) && !other_active && !en_neg[0] && $onehot(wanted))
+                                grant_q <= wanted;
+                        end else if (|(grant_q & ~dead_clr_force_n_q)) begin
+                            grant_q <= '0;
+                        end else if (grant_q != wanted &&
+                                     (grant_q[0] || |(grant_q[NUM_CLK-1:1] & other_en_sync))) begin
+                            grant_q <= '0;
+                        end
+                    end
+                    assign sel_match_sync = grant_q[0];
                 end else begin : gen_chi_ctrl
                     logic dead_clr_sync_i, raw_dead_clr_sync_i;
                     logic rst_chi_comb_n;
@@ -157,8 +188,8 @@ module crg_clk_mux_n #(
                         .RESET_VAL   (1'b0)
                     ) u_sync_sel_match (
                         .clk     (clk_in[i]),
-                        .rst_n   (rst_ch_n),
-                        .d_async (sel_1hot[i]),
+                        .rst_n   (en_rst_n),
+                        .d_async (grant_q[i]),
                         .q_sync  (sel_bit_sync_i)
                     );
 
@@ -174,18 +205,30 @@ module crg_clk_mux_n #(
                     );
                     assign dead_clr_sync_i = DEAD_ACTIVE_LOW ? ~raw_dead_clr_sync_i : raw_dead_clr_sync_i;
 
+                    // A disappearing local dead indication must not acknowledge
+                    // withdrawal while an old synchronized request can re-enable.
+                    logic grant_ack_q;
+                    assign grant_ack[i] = grant_ack_q;
+                    always_ff @(negedge clk_in[i] or negedge en_rst_n) begin
+                        if (!en_rst_n) grant_ack_q <= 1'b0;
+                        else grant_ack_q <= sel_bit_sync_i;
+                    end
                     assign sel_match_sync = sel_bit_sync_i & (~dead_clr_sync_i);
                 end
 
                 // Pack only the (NUM_CLK - 1) other channels (zero dead self-sync FFs)
-                always_comb begin
-                    int dst_idx;
-                    other_en_async = '0;
-                    dst_idx = 0;
-                    for (int k = 0; k < NUM_CLK; k++) begin
-                        if (k != i) begin
-                            other_en_async[dst_idx] = en_neg[k];
-                            dst_idx = dst_idx + 1;
+                if (i == 0) begin : gen_ack_feedback
+                    assign other_en_async = grant_ack;
+                end else begin : gen_peer_feedback
+                    always_comb begin
+                        int dst_idx;
+                        other_en_async = '0;
+                        dst_idx = 0;
+                        for (int k = 0; k < NUM_CLK; k++) begin
+                            if (k != i) begin
+                                other_en_async[dst_idx] = en_neg[k];
+                                dst_idx = dst_idx + 1;
+                            end
                         end
                     end
                 end

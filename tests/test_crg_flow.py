@@ -623,7 +623,7 @@ class TestSocCrgFullSuite(unittest.TestCase):
 
             # Verify pinned offset 0x0040 on ECO-stable channel name CLK_SEL_CLK_CPU_BUS & SYNC_50DUTY group
             cpu_rdl = (out_dir / "cpu_subsys_crg" / "csr" / "cpu_subsys_crg_csr.rdl").read_text(encoding="utf-8")
-            self.assertIn("CLK_SEL_CLK_CPU_BUS @ 0x0040;", cpu_rdl)
+            self.assertRegex(cpu_rdl, r"CLK_SEL_CLK_CPU_BUS @ 0x0*40;")
             self.assertIn("SYNC_DIV_CTRL_CPU_FAB", cpu_rdl)
             self.assertIn("singlepulse = true;", cpu_rdl)
             cpu_clk_sv = (out_dir / "cpu_subsys_crg" / "rtl" / "cpu_subsys_crg_clk_tree.sv").read_text(encoding="utf-8")
@@ -8820,6 +8820,1013 @@ reset_tree:
                     if ("%Warning-" in ln or "%Error" in ln) and "_csr" not in ln and "Exiting due to" not in ln
                 ]
                 self.assertEqual(non_csr_warns, [], f"SVA Cat 8-10 Verilator lint failed:\n{sva_lint.stderr}")
+
+    def test_soc_csr_gen_integration(self) -> None:
+        """Verify crg_to_csr_block_ir + in-process soc_csr_gen offline HTML & hwif report."""
+        from csr_gen.models import BlockIR, SignalNode
+        from crg_tool.gen_rdl import crg_to_csr_block_ir
+
+        examples_dir = _REPO_ROOT / "examples"
+        top_crg = analyze_crg(load_crg_spec(examples_dir / "top_crg.xlsx"))
+        block = crg_to_csr_block_ir(top_crg)
+        self.assertIsInstance(block, BlockIR)
+        self.assertEqual(block.name, "top_crg_csr")
+        self.assertEqual(block.reset_name, "")
+        self.assertTrue(
+            any(isinstance(c, SignalNode) and c.name == "cold_arst_n" for c in block.children),
+            "Expected cold_arst_n SignalNode in top_crg BlockIR",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "top_only"
+            rc = generate([str(examples_dir / "top_crg.xlsx"), "-o", str(out_dir), "--run-peakrdl"])
+            self.assertEqual(rc, 0)
+            hwif_rpt = out_dir / "rtl" / "top_crg_csr_hwif.rpt"
+            self.assertTrue(hwif_rpt.exists(), "Expected soc_csr_gen PeakRDL hwif report")
+            csr_xlsx = out_dir / "csr" / "top_crg_csr.xlsx"
+            self.assertTrue(csr_xlsx.exists(), "Expected CSR Block Excel workbook")
+            self.assertTrue(zipfile.is_zipfile(csr_xlsx))
+            html_idx = out_dir / "docs" / "csr_html" / "index.html"
+            self.assertTrue(html_idx.exists())
+            html_txt = html_idx.read_text(encoding="utf-8")
+            self.assertIn("top_crg_csr", html_txt)
+            # Single-file offline HTML bundle from csr_gen.offline_html (no loose json/js fetch needed)
+            self.assertGreater(len(html_txt), 50_000)
+
+    def test_csr_cpuif_apb4_axil_and_soc_managed_base(self) -> None:
+        """Verify apb4-flat, axi4-lite-flat (with Verilator -Wall + SVA), and optional SoC-managed apb_base_addr."""
+        verilator = shutil.which("verilator")
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            for cpuif, expected_ports in (
+                ("apb4-flat", ("s_apb_pprot", "s_apb_pstrb", "s_apb_psel")),
+                ("axi4-lite-flat", ("s_axil_awvalid", "s_axil_wstrb", "s_axil_bresp", "s_axil_rresp")),
+            ):
+                spec_d = {
+                    "schema_version": "2.0",
+                    "config": {
+                        "module_name": f"bus_{cpuif.replace('-', '_')}_crg",
+                        "crg_role": "TOP",
+                        "subsys_name": "SYS",
+                        "csr_cpuif": cpuif,
+                        "apb_addr_width": 12,
+                        "apb_clk_name": "clk_apb",
+                        "apb_rst_name": "rst_apb_n",
+                        "por_rst_name": "por_rst_n",
+                    },
+                    "clk_sources": [
+                        {"name": "osc_24m", "src_type": "OSC", "freq_mhz_max": 24.0, "async_group": "dom_osc"},
+                    ],
+                    "rst_sources": [
+                        {"name": "por_rst_n", "src_type": "POR", "active_low": True},
+                    ],
+                    "clock_tree": [
+                        {"subsystem": "SYS", "clk_name": "clk_apb", "clk_src": "osc_24m", "div_type": "NONE", "icg_mode": "FIXED_ON", "export_port": False},
+                        {"subsystem": "SYS", "clk_name": "clk_ip", "clk_src": "osc_24m", "div_type": "INT", "div_ratio": "1-4 2", "icg_mode": "SW_ON", "export_port": True},
+                    ],
+                    "reset_tree": [
+                        {"subsystem": "SYS", "rst_name": "rst_apb_n", "rst_src": "por_rst_n", "sync_clk": "clk_apb", "rst_mode": "SYNC", "sw_rst": "NONE", "export_port": False},
+                        {"subsystem": "SYS", "rst_name": "rst_ip_n", "rst_src": "por_rst_n", "sync_clk": "clk_ip", "rst_mode": "SYNC", "sw_rst": "SW_REL", "export_port": True},
+                    ],
+                }
+                yml_p = tdir / f"{cpuif}.yaml"
+                yml_p.write_text(dump_yaml(spec_d), encoding="utf-8")
+                out_d = tdir / f"out_{cpuif}"
+                rc = generate([str(yml_p), "-o", str(out_d), "--run-peakrdl"])
+                self.assertEqual(rc, 0)
+                mod = spec_d["config"]["module_name"]
+                top_sv = (out_d / "rtl" / f"{mod}.sv").read_text(encoding="utf-8")
+                for port in expected_ports:
+                    self.assertIn(port, top_sv)
+                self.assertTrue((out_d / "csr" / f"{mod}_csr.xlsx").exists())
+                if verilator:
+                    lint = subprocess.run(
+                        [
+                            verilator, "--lint-only", "-Wall", "+define+CRG_SVA_AUTO_BIND",
+                            "-F", str(out_d / "rtl" / "crg_filelist.f"),
+                            "-F", str(out_d / "dv" / f"{mod}_sva.f"),
+                            "--top-module", mod,
+                        ],
+                        capture_output=True, text=True, check=False,
+                    )
+                    non_csr_warns = [
+                        ln for ln in (lint.stdout + "\n" + lint.stderr).splitlines()
+                        if ("%Warning-" in ln or "%Error" in ln) and "_csr" not in ln and "Exiting due to" not in ln
+                    ]
+                    self.assertEqual(non_csr_warns, [], f"{cpuif} Verilator lint failed:\n{lint.stderr}")
+
+            # Two stitched CRGs with omitted apb_base_addr -> zero overlap error + auto-placed Map Excel
+            top_d = {
+                "schema_version": "2.0",
+                "config": {
+                    "module_name": "soc_nobase_top_crg",
+                    "crg_role": "TOP",
+                    "subsys_name": "TOP",
+                    "apb_addr_width": 12,
+                    "apb_clk_name": "clk_apb",
+                    "apb_rst_name": "rst_apb_n",
+                    "por_rst_name": "por_rst_n",
+                },
+                "clk_sources": [{"name": "osc_24m", "src_type": "OSC", "freq_mhz_max": 24.0, "async_group": "dom_osc"}],
+                "rst_sources": [{"name": "por_rst_n", "src_type": "POR", "active_low": True}],
+                "clock_tree": [
+                    {"subsystem": "TOP", "clk_name": "clk_apb", "clk_src": "osc_24m", "div_type": "NONE", "icg_mode": "FIXED_ON", "export_port": True},
+                ],
+                "reset_tree": [
+                    {"subsystem": "TOP", "rst_name": "rst_apb_n", "rst_src": "por_rst_n", "sync_clk": "clk_apb", "rst_mode": "SYNC", "sw_rst": "NONE", "export_port": True},
+                ],
+            }
+            sub_d = {
+                "schema_version": "2.0",
+                "config": {
+                    "module_name": "soc_nobase_sub_crg",
+                    "crg_role": "SUBSYS",
+                    "subsys_name": "SUB",
+                    "csr_cpuif": "axi4-lite-flat",
+                    "apb_addr_width": 12,
+                    "apb_clk_name": "clk_sub_apb",
+                    "apb_rst_name": "rst_sub_apb_n",
+                    "por_rst_name": "por_rst_n",
+                },
+                "clk_sources": [{"name": "clk_apb", "src_type": "TOP_IN", "freq_mhz_max": 24.0, "async_group": "dom_osc", "from_crg": "soc_nobase_top_crg"}],
+                "rst_sources": [
+                    {"name": "por_rst_n", "src_type": "POR", "active_low": True},
+                    {"name": "rst_apb_n", "src_type": "TOP_IN", "active_low": True, "from_crg": "soc_nobase_top_crg"},
+                ],
+                "clock_tree": [
+                    {"subsystem": "SUB", "clk_name": "clk_sub_apb", "clk_src": "clk_apb", "div_type": "NONE", "icg_mode": "FIXED_ON", "export_port": False},
+                    {"subsystem": "SUB", "clk_name": "clk_sub_ip", "clk_src": "clk_apb", "div_type": "NONE", "icg_mode": "SW_ON", "export_port": True},
+                ],
+                "reset_tree": [
+                    {"subsystem": "SUB", "rst_name": "rst_sub_apb_n", "rst_src": "rst_apb_n", "sync_clk": "clk_sub_apb", "rst_mode": "SYNC", "sw_rst": "NONE", "export_port": False},
+                ],
+            }
+            p_top = tdir / "nobase_top.yaml"
+            p_sub = tdir / "nobase_sub.yaml"
+            p_top.write_text(dump_yaml(top_d), encoding="utf-8")
+            p_sub.write_text(dump_yaml(sub_d), encoding="utf-8")
+            out_soc = tdir / "out_nobase_soc"
+            rc = generate([str(p_top), str(p_sub), "-o", str(out_soc), "--run-peakrdl"])
+            self.assertEqual(rc, 0)
+            map_xlsx = out_soc / "soc_overview" / "csr" / "soc_crg_top.xlsx"
+            self.assertTrue(map_xlsx.exists(), "Expected soc_crg_top.xlsx Map Excel")
+            self.assertTrue(zipfile.is_zipfile(map_xlsx))
+            soc_rdl = (out_soc / "soc_overview" / "csr" / "soc_crg_top.rdl").read_text(encoding="utf-8")
+            self.assertIn("@ 0x00000000;", soc_rdl)
+            self.assertIn("@ 0x00001000;", soc_rdl)
+
+    def test_audit_2026_12_20_regressions(self) -> None:
+        """Lock down all 10 findings from AUDIT_2026-12-20.md (P0-01..02, P1-03..07, P2-08..10)."""
+        import openpyxl
+        import crg_diff
+        import verify_artifacts
+
+        verilator = shutil.which("verilator")
+        hier_dir = _REPO_ROOT / "examples" / "hierarchical"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+
+            # --- P0-01: AXI4-Lite back-to-back partial-byte write + SET/CLR + staggered AW/W + bready backpressure ---
+            cpu_src = load_yaml((hier_dir / "subsys_cpu_crg.yaml").read_text(encoding="utf-8"))
+            cpu_src["config"]["csr_cpuif"] = "axi4-lite-flat"
+            cpu_src["clock_tree"].extend([
+                {"subsystem": "CPU", "clk_name": "clk_zzz0", "clk_src": "clk_cpu_bus", "icg_mode": "SW_ON", "export_port": True},
+                {"subsystem": "CPU", "clk_name": "clk_zzz1", "clk_src": "clk_cpu_bus", "icg_mode": "SW_OFF", "export_port": True},
+                {"subsystem": "CPU", "clk_name": "clk_zzz2", "clk_src": "clk_cpu_bus", "icg_mode": "SW_OFF", "export_port": True},
+            ])
+            wide_yaml = tdir / "wide_axil.yaml"
+            wide_yaml.write_text(dump_yaml(cpu_src), encoding="utf-8")
+            wide_out = tdir / "wide_out"
+            self.assertEqual(generate([str(wide_yaml), "-o", str(wide_out), "--run-peakrdl"]), 0)
+
+            # P2-10: AXI4-Lite spec markdown must NOT label port table as APB3
+            spec_md = (wide_out / "docs" / "cpu_subsys_crg_spec.md").read_text(encoding="utf-8")
+            self.assertIn("### AXI4-Lite CSR Slave", spec_md)
+            self.assertNotIn("### APB3 CSR Slave", spec_md)
+            self.assertNotIn("PeakRDL APB3 Slave", spec_md)
+
+            if verilator:
+                tb_axil = tdir / "tb_p0_01.sv"
+                tb_axil.write_text(
+                    "`timescale 1ns/1ps\n"
+                    "module tb_p0_01;\n"
+                    "  logic clk=0, rst_n=0;\n"
+                    "  always #5 clk = ~clk;\n"
+                    "  logic awvalid=0, wvalid=0, bready=1, arvalid=0, rready=1;\n"
+                    "  logic [11:0] awaddr=0, araddr=0;\n"
+                    "  logic [31:0] wdata=0;\n"
+                    "  logic [3:0] wstrb=0;\n"
+                    "  wire awready, wready, bvalid, arready, rvalid, apb_clk;\n"
+                    "  wire [1:0] bresp, rresp;\n"
+                    "  wire [31:0] rdata;\n"
+                    "  cpu_subsys_crg dut (\n"
+                    "    .osc_24m_buf(clk), .clk_sys_root(clk), .clk_sys_div4(clk), .pll_cpu(clk), .pll_cpu_lock(1'b1),\n"
+                    "    .por_rst_n(rst_n), .rst_sys_warm_n(rst_n), .dft_scan_clk(clk), .clk_cpu_apb(apb_clk),\n"
+                    "    .dft_scan_mode(1'b0), .dft_atpg_mode(1'b0), .dft_atspeed_mode(1'b0),\n"
+                    "    .dft_scan_en(1'b0), .dft_cg_en(1'b0), .dft_occ_bypass(1'b0),\n"
+                    "    .dft_pll_bypass(1'b0), .dft_rst_bypass(1'b0), .dft_rst_n(1'b1),\n"
+                    "    .s_axil_awready(awready), .s_axil_awvalid(awvalid), .s_axil_awaddr(awaddr), .s_axil_awprot(3'b0),\n"
+                    "    .s_axil_wready(wready), .s_axil_wvalid(wvalid), .s_axil_wdata(wdata), .s_axil_wstrb(wstrb),\n"
+                    "    .s_axil_bready(bready), .s_axil_bvalid(bvalid), .s_axil_bresp(bresp),\n"
+                    "    .s_axil_arready(arready), .s_axil_arvalid(arvalid), .s_axil_araddr(araddr), .s_axil_arprot(3'b0),\n"
+                    "    .s_axil_rready(rready), .s_axil_rvalid(rvalid), .s_axil_rdata(rdata), .s_axil_rresp(rresp)\n"
+                    "  );\n"
+                    "  task automatic axil_write(input logic [11:0] a, input logic [31:0] d, input logic [3:0] s, input int stag, input int bstall);\n"
+                    "    bit aw_done, w_done;\n"
+                    "    aw_done = 0; w_done = 0;\n"
+                    "    @(negedge apb_clk);\n"
+                    "    bready = (bstall == 0);\n"
+                    "    awaddr = a; wdata = d; wstrb = s;\n"
+                    "    awvalid = (stag >= 0);\n"
+                    "    wvalid  = (stag <= 0);\n"
+                    "    while (!(aw_done && w_done)) begin\n"
+                    "      @(posedge apb_clk);\n"
+                    "      if (awvalid && awready) aw_done = 1;\n"
+                    "      if (wvalid  && wready)  w_done  = 1;\n"
+                    "      @(negedge apb_clk);\n"
+                    "      if (aw_done) awvalid = 0;\n"
+                    "      if (w_done)  wvalid  = 0;\n"
+                    "      if (stag > 0 && aw_done && !w_done) wvalid  = 1;\n"
+                    "      if (stag < 0 && w_done  && !aw_done) awvalid = 1;\n"
+                    "    end\n"
+                    "    if (bstall > 0) begin repeat (bstall) @(posedge apb_clk); @(negedge apb_clk); bready = 1; end\n"
+                    "    do @(posedge apb_clk); while (!bvalid);\n"
+                    "    assert (bresp == 2'b00);\n"
+                    "    @(negedge apb_clk); bready = 1;\n"
+                    "  endtask\n"
+                    "  task automatic axil_read(input logic [11:0] a, output logic [31:0] q);\n"
+                    "    @(negedge apb_clk); araddr = a; arvalid = 1;\n"
+                    "    do @(posedge apb_clk); while (!arready);\n"
+                    "    @(negedge apb_clk); arvalid = 0;\n"
+                    "    do @(posedge apb_clk); while (!rvalid);\n"
+                    "    assert (rresp == 2'b00);\n"
+                    "    q = rdata;\n"
+                    "  endtask\n"
+                    "  logic [31:0] rd;\n"
+                    "  initial begin #50000; $fatal(1, \"P0-01 TIMEOUT awv=%b awr=%b wv=%b wr=%b bv=%b br=%b arv=%b arr=%b rv=%b busy=%b aws=%b ws=%b\", awvalid, awready, wvalid, wready, bvalid, bready, arvalid, arready, rvalid, dut.axil_wr_busy_q, dut.axil_wr_aw_seen_q, dut.axil_wr_w_seen_q); end\n"
+                    "  initial begin\n"
+                    "    rst_n = 0; repeat (12) @(posedge clk); @(negedge clk); rst_n = 1; repeat (8) @(posedge apb_clk);\n"
+                    "    // Test 1: back-to-back CLR byte0 + direct write byte1 (bit8=1, bit0=0)\n"
+                    "    @(negedge apb_clk); awaddr = 12'h010; wdata = 32'h0000_0101; wstrb = 4'b0001; awvalid = 1; wvalid = 1;\n"
+                    "    do @(posedge apb_clk); while (!(awready && wready));\n"
+                    "    @(negedge apb_clk); awaddr = 12'h008; wdata = 32'h0000_0101; wstrb = 4'b0010; awvalid = 1; wvalid = 1;\n"
+                    "    do @(posedge apb_clk); while (!(awready && wready));\n"
+                    "    @(negedge apb_clk); awvalid = 0; wvalid = 0;\n"
+                    "    axil_read(12'h008, rd);\n"
+                    "    if ({rd[8], rd[0]} !== 2'b10) $fatal(1, \"P0-01 CLR+byte1 failed: rd=%h\", rd);\n"
+                    "    // Test 2: staggered AW-before-W SET byte0 + bready stall, then W-before-AW direct write byte1=0\n"
+                    "    axil_write(12'h00C, 32'h0000_0001, 4'b0001, 1, 2);\n"
+                    "    axil_write(12'h008, 32'h0000_0000, 4'b0010, -1, 1);\n"
+                    "    axil_read(12'h008, rd);\n"
+                    "    if ({rd[8], rd[0]} !== 2'b01) $fatal(1, \"P0-01 SET+stagger failed: rd=%h\", rd);\n"
+                    "    $display(\"P0_01_PASS\");\n"
+                    "    $finish;\n"
+                    "  end\n"
+                    "endmodule\n",
+                    encoding="utf-8",
+                )
+                vlt_cfg = tdir / "csr.vlt"
+                vlt_cfg.write_text(
+                    '`verilator_config\nlint_off -rule MULTIDRIVEN -file "*_csr.sv"\n'
+                    'lint_off -rule UNUSEDSIGNAL -file "*_csr.sv"\n'
+                    'lint_off -rule UNUSEDPARAM -file "*_csr_pkg.sv"\n'
+                    'lint_off -rule PINMISSING -file "*tb_p0_01.sv"\n',
+                    encoding="utf-8",
+                )
+                bld = subprocess.run(
+                    [
+                        verilator, "--binary", "--timing", "--assert",
+                        "--top-module", "tb_p0_01", "--Mdir", str(tdir / "obj_p0_01"),
+                        str(vlt_cfg), "-f", str(wide_out / "rtl" / "crg_filelist_abs.f"), str(tb_axil),
+                    ],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(bld.returncode, 0, f"P0-01 build failed:\n{bld.stderr}")
+                sim = subprocess.run([str(tdir / "obj_p0_01" / "Vtb_p0_01")], capture_output=True, text=True, check=False)
+                self.assertEqual(sim.returncode, 0, f"P0-01 sim failed:\n{sim.stdout}\n{sim.stderr}")
+                self.assertIn("P0_01_PASS", sim.stdout)
+
+                # --- P0-02 / R2-01: GF_MUX dead-branch fallback across ALL 5 phase pairs (stuck LOW/HIGH, before/during/after ack) + resume ---
+                tb_mux = tdir / "tb_p0_02.sv"
+                tb_mux.write_text(
+                    "`timescale 1ps/1ps\n"
+                    "module tb_p0_02;\n"
+                    "  bit refclk, remote, halted, rst_n;\n"
+                    "  bit [1:0] sel = 2'b01;\n"
+                    "  wire [1:0] a2, a3;\n"
+                    "  wire o2, o3;\n"
+                    "  always #500 refclk = !refclk;\n"
+                    "  initial #100 forever #700 if (!halted) remote = !remote;\n"
+                    "  // Active-low clk_dead_clr[1] = ~halted (models PLL lock or SW/HW clock-gate enable)\n"
+                    "  wire [1:0] dead_n = {~halted, 1'b1};\n"
+                    "  crg_clk_mux_n #(.NUM_CLK(2), .SYNC_STAGES(2), .DEAD_ACTIVE_LOW(1)) m2 (\n"
+                    "    .clk_in({remote, refclk}), .rst_n(rst_n), .sel_1hot(sel), .clk_dead_clr(dead_n),\n"
+                    "    .scan_mode(1'b0), .atspeed_mode(1'b0), .dft_rst_bypass(1'b0), .dft_rst_n(1'b1),\n"
+                    "    .active_sel(a2), .clk_out(o2));\n"
+                    "  crg_clk_mux_n #(.NUM_CLK(2), .SYNC_STAGES(3), .DEAD_ACTIVE_LOW(1)) m3 (\n"
+                    "    .clk_in({remote, refclk}), .rst_n(rst_n), .sel_1hot(sel), .clk_dead_clr(dead_n),\n"
+                    "    .scan_mode(1'b0), .atspeed_mode(1'b0), .dft_rst_bypass(1'b0), .dft_rst_n(1'b1),\n"
+                    "    .active_sel(a3), .clk_out(o3));\n"
+                    "  always @(a2 or a3) if (rst_n) begin\n"
+                    "    assert ($onehot0(a2)) else $fatal(1, \"a2 not onehot0: %b\", a2);\n"
+                    "    assert ($onehot0(a3)) else $fatal(1, \"a3 not onehot0: %b\", a3);\n"
+                    "  end\n"
+                    "  int e2, e3;\n"
+                    "  always @(posedge o2) e2++;\n"
+                    "  always @(posedge o3) e3++;\n"
+                    "  int stops[5] = '{27010, 28010, 34410, 34410, 35110};\n"
+                    "  int backs[5] = '{31610, 31610, 31610, 41000, 41000};\n"
+                    "  initial begin\n"
+                    "    for (int idx = 0; idx < 5; idx++) begin\n"
+                    "      rst_n = 0; sel = 2'b01; halted = 0; #7001; rst_n = 1;\n"
+                    "      fork\n"
+                    "        begin #21109; sel = 2'b10; end\n"
+                    "        begin #(stops[idx] - 7001); halted = 1; end\n"
+                    "        begin #(backs[idx] - 7001); sel = 2'b01; end\n"
+                    "      join\n"
+                    "      #20000; e2 = 0; e3 = 0; #100000;\n"
+                    "      if (a2 !== 2'b01 || a3 !== 2'b01 || e2 < 95 || e3 < 95)\n"
+                    "        $fatal(1, \"R2-01 fallback failed idx=%0d a2=%b a3=%b e2=%0d e3=%0d\", idx, a2, a3, e2, e3);\n"
+                    "      // Resume remote while sel==01: old grant must NEVER re-activate\n"
+                    "      halted = 0; #20000; e2 = 0; e3 = 0; #100000;\n"
+                    "      if (a2 !== 2'b01 || a3 !== 2'b01 || e2 < 95 || e3 < 95)\n"
+                    "        $fatal(1, \"R2-01 resume failed idx=%0d a2=%b a3=%b e2=%0d e3=%0d\", idx, a2, a3, e2, e3);\n"
+                    "    end\n"
+                    "    $display(\"P0_02_PASS\");\n"
+                    "    $finish;\n"
+                    "  end\n"
+                    "endmodule\n",
+                    encoding="utf-8",
+                )
+                lib_svs = sorted(str(p) for p in (_REPO_ROOT / "crg_lib").glob("*.sv"))
+                bld2 = subprocess.run(
+                    [
+                        verilator, "--binary", "--timing", "--no-sched-zero-delay", "--assert",
+                        "--top-module", "tb_p0_02", "--Mdir", str(tdir / "obj_p0_02"),
+                        f"-I{_REPO_ROOT / 'crg_lib'}", *lib_svs, str(tb_mux),
+                    ],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(bld2.returncode, 0, f"P0-02 build failed:\n{bld2.stderr}")
+                sim2 = subprocess.run([str(tdir / "obj_p0_02" / "Vtb_p0_02")], capture_output=True, text=True, check=False)
+                self.assertEqual(sim2.returncode, 0, f"P0-02 sim failed:\n{sim2.stdout}\n{sim2.stderr}")
+                self.assertIn("P0_02_PASS", sim2.stdout)
+
+            # --- P1-03: Duplicate module_name with mismatched csr_cpuif must fail in either order ---
+            p103_dir = tdir / "p103"
+            shutil.copytree(hier_dir, p103_dir)
+            cpu_axil = load_yaml((p103_dir / "subsys_cpu_crg.yaml").read_text(encoding="utf-8"))
+            cpu_axil["config"]["csr_cpuif"] = "axi4-lite-flat"
+            (p103_dir / "subsys_cpu_crg_axil.yaml").write_text(dump_yaml(cpu_axil), encoding="utf-8")
+            top_h = load_yaml((p103_dir / "top_crg.yaml").read_text(encoding="utf-8"))
+            for swap in (False, True):
+                top_copy = load_yaml(dump_yaml(top_h))
+                for m in top_copy["sub_crgs"]:
+                    if m["mount_id"] == ("cpu_cluster0" if swap else "cpu_cluster1"):
+                        m["spec_file"] = "subsys_cpu_crg_axil.yaml"
+                p_top = p103_dir / f"top_swap_{int(swap)}.yaml"
+                p_top.write_text(dump_yaml(top_copy), encoding="utf-8")
+                rc = generate([str(p_top), "--check-only"])
+                self.assertNotEqual(rc, 0, f"P1-03 failed to reject mixed csr_cpuif (swap={swap})")
+
+            # --- P1-04: Hierarchical mount with omitted apb_base_addr & apb_offset must NOT false-overlap ---
+            p104_dir = tdir / "p104"
+            shutil.copytree(hier_dir, p104_dir)
+            for yf in p104_dir.glob("*.yaml"):
+                d = load_yaml(yf.read_text(encoding="utf-8"))
+                d.get("config", {}).pop("apb_base_addr", None)
+                for m in d.get("sub_crgs", []) or []:
+                    m.pop("apb_offset", None)
+                yf.write_text(dump_yaml(d), encoding="utf-8")
+            out_104 = tdir / "out_104"
+            self.assertEqual(generate([str(p104_dir / "top_crg.yaml"), "-o", str(out_104)]), 0)
+            # Round-trip preservation: exported YAML & XLSX keep apb_offset omitted
+            exp_top = load_yaml((out_104 / "soc_overview" / "specs" / "top_crg.yaml").read_text(encoding="utf-8"))
+            self.assertNotIn("apb_base_addr", exp_top["config"])
+            for m in exp_top["sub_crgs"]:
+                self.assertNotIn("apb_offset", m)
+
+            # --- P1-05: soc_crg_top.xlsx WindowSize must match full 1 << apb_addr_width ---
+            wb = openpyxl.load_workbook(out_104 / "soc_overview" / "csr" / "soc_crg_top.xlsx")
+            ws = wb.active
+            rows = list(ws.iter_rows(values_only=True))
+            hdr_i = next(i for i, r in enumerate(rows) if r and "WindowSize" in r)
+            hdr = rows[hdr_i]
+            wi = hdr.index("WindowSize")
+            di = hdr.index("Desc")
+            data_rows = [r for r in rows[hdr_i + 1 :] if r and r[0] == "SUBMAP"]
+            self.assertEqual(len(data_rows), 5)
+            for r in data_rows:
+                self.assertEqual(r[wi], "0x1000", f"Expected full 0x1000 window, got {r}")
+                self.assertIn("reg_span=", str(r[di]))
+
+            # --- P1-06: crg_diff detects csr_cpuif change as BREAKING, aliases equal, ownership change reported ---
+            ir_apb3 = load_yaml((wide_out / "docs" / "cpu_subsys_crg_ir.yaml").read_text(encoding="utf-8"))
+            ir_apb3["config"]["csr_cpuif"] = "apb3-flat"
+            ir_apb4 = load_yaml((wide_out / "docs" / "cpu_subsys_crg_ir.yaml").read_text(encoding="utf-8"))
+            ir_apb4["config"]["csr_cpuif"] = "apb4-flat"
+            brk, _ = crg_diff.diff_ir_dicts(ir_apb3, ir_apb4)
+            self.assertTrue(any("csr_cpuif" in b for b in brk), brk)
+            ir_axil_alias = load_yaml((wide_out / "docs" / "cpu_subsys_crg_ir.yaml").read_text(encoding="utf-8"))
+            ir_axil_alias["config"]["csr_cpuif"] = "axil"
+            brk_al, _ = crg_diff.diff_ir_dicts(
+                load_yaml((wide_out / "docs" / "cpu_subsys_crg_ir.yaml").read_text(encoding="utf-8")),
+                ir_axil_alias,
+            )
+            self.assertFalse(any("csr_cpuif" in b for b in brk_al), brk_al)
+            ir_own = load_yaml((wide_out / "docs" / "cpu_subsys_crg_ir.yaml").read_text(encoding="utf-8"))
+            ir_own["config"]["apb_base_addr_explicit"] = False
+            brk_own, _ = crg_diff.diff_ir_dicts(
+                load_yaml((wide_out / "docs" / "cpu_subsys_crg_ir.yaml").read_text(encoding="utf-8")),
+                ir_own,
+            )
+            self.assertTrue(any("ownership changed" in x for x in brk_own), brk_own)
+
+            # --- P1-07 & P2-08: verify_artifacts catches stale CSR RTL and broken _crg_apply_preserve ---
+            if verilator:
+                # Fresh wide_out passes verify_artifacts
+                verify_artifacts.verify(wide_out)
+                # P2-08: corrupt _crg_apply_preserve wildcard -> must fail
+                dt_p = wide_out / "constraints" / "cpu_subsys_crg_dont_touch.tcl"
+                orig_dt = dt_p.read_text(encoding="utf-8")
+                dt_p.write_text(orig_dt.replace("*sync_ff0_q_reg*", "*NONEXISTENT_FF*"), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    verify_artifacts.verify(wide_out)
+                dt_p.write_text(orig_dt, encoding="utf-8")
+                # P1-07: change reg_offset & regenerate WITHOUT --run-peakrdl -> stale CSR RTL must fail
+                for cn in cpu_src["clock_tree"]:
+                    if cn["clk_name"] == "clk_cpu_bus":
+                        cn["reg_offset"] = "0x0060"
+                wide_yaml.write_text(dump_yaml(cpu_src), encoding="utf-8")
+                self.assertEqual(generate([str(wide_yaml), "-o", str(wide_out)]), 0)
+                with self.assertRaises(ValueError):
+                    verify_artifacts.verify(wide_out)
+
+    def test_audit_2026_12_20_r2_regressions(self) -> None:
+        """Lock down all 7 findings from AUDIT_2026-12-20_R2.md (R2-01..07)."""
+        import io
+        import json
+        import os
+        from contextlib import redirect_stdout
+        import verify_artifacts
+
+        verilator = shutil.which("verilator")
+        hier_dir = _REPO_ROOT / "examples" / "hierarchical"
+        cpu_yaml = hier_dir / "subsys_cpu_crg.yaml"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+
+            # --- R2-01 (RTL wiring): SW_OFF ICG feeding GF_MUX non-zero branch wires reg_en into clk_dead_clr ---
+            mux_src = load_yaml(cpu_yaml.read_text(encoding="utf-8"))
+            mux_src["clock_tree"].append(
+                {"subsystem": "CPU", "clk_name": "clk_gate_branch", "clk_src": "clk_sys_div4", "icg_mode": "SW_OFF", "export_port": False}
+            )
+            mux_src["clock_tree"].append(
+                {"subsystem": "CPU", "clk_name": "clk_mux_gated_in", "clk_src": "osc_24m_buf,clk_gate_branch", "mux_type": "GF_MUX", "export_port": True}
+            )
+            p_mux_y = tdir / "mux_gated.yaml"
+            p_mux_y.write_text(dump_yaml(mux_src), encoding="utf-8")
+            out_mux = tdir / "out_mux"
+            self.assertEqual(generate([str(p_mux_y), "-o", str(out_mux)]), 0)
+            clk_sv = (out_mux / "rtl" / "cpu_subsys_crg_clk_tree.sv").read_text(encoding="utf-8")
+            self.assertIn(".clk_dead_clr   ({ clk_en_stat_clk_gate_branch, 1'b1 })", clk_sv)
+
+            # --- R2-02: Swapping actual cpu_subsys_crg_csr.sv bytes must fail verify_artifacts ---
+            if verilator:
+                out_old = tdir / "old"
+                out_new = tdir / "new"
+                self.assertEqual(generate([str(cpu_yaml), "-o", str(out_old), "--run-peakrdl"]), 0)
+                moved = cpu_yaml.read_text(encoding="utf-8").replace('reg_offset: "0x0040"', 'reg_offset: "0x0060"')
+                p_move = tdir / "move.yaml"
+                p_move.write_text(moved, encoding="utf-8")
+                self.assertEqual(generate([str(p_move), "-o", str(out_new), "--run-peakrdl"]), 0)
+                verify_artifacts.verify(out_new)
+                shutil.copyfile(out_old / "rtl" / "cpu_subsys_crg_csr.sv", out_new / "rtl" / "cpu_subsys_crg_csr.sv")
+                with self.assertRaises(ValueError):
+                    verify_artifacts.verify(out_new)
+
+                # --- R2-07: Moving identical spec to another path must NOT trigger stale CSR false positive ---
+                p_copy = tdir / "copy_elsewhere.yaml"
+                shutil.copyfile(cpu_yaml, p_copy)
+                self.assertEqual(generate([str(p_copy), "-o", str(out_old)]), 0)
+                verify_artifacts.verify(out_old)
+                rdl_txt = (out_old / "csr" / "cpu_subsys_crg_csr.rdl").read_text(encoding="utf-8")
+                self.assertNotIn(str(tdir), rdl_txt)
+
+                # --- R2-06: Standalone bash csr/gen_csr.sh must pass verify_artifacts ---
+                out_sh = tdir / "sh_path"
+                self.assertEqual(generate([str(cpu_yaml), "-o", str(out_sh)]), 0)
+                sh_env = dict(os.environ)
+                venv_bin = str(Path(sys.executable).parent)
+                sh_env["PATH"] = f"{venv_bin}{os.pathsep}{sh_env.get('PATH', '')}"
+                sh_run = subprocess.run(["bash", str(out_sh / "csr" / "gen_csr.sh")], env=sh_env, capture_output=True, text=True, check=False)
+                self.assertEqual(sh_run.returncode, 0, sh_run.stderr)
+                verify_artifacts.verify(out_sh)
+
+            # --- R2-04: SystemRDL keyword 'r' rejected in --check-only --json-report with valid JSON ---
+            r_src = load_yaml(cpu_yaml.read_text(encoding="utf-8"))
+            r_src["clock_tree"].append(
+                {"subsystem": "CPU", "clk_name": "r", "clk_src": "clk_cpu_bus", "icg_mode": "SW_ON", "export_port": True}
+            )
+            p_r = tdir / "r.yaml"
+            p_r.write_text(dump_yaml(r_src), encoding="utf-8")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_r = generate([str(p_r), "--check-only", "--json-report"])
+            self.assertEqual(rc_r, 1)
+            rep_r = json.loads(buf.getvalue())
+            self.assertEqual(rep_r["status"], "error")
+            self.assertTrue(any("reserved" in e for e in rep_r["errors"]), rep_r["errors"])
+
+            # --- R2-03 & R2-05: SoC-managed bases guard volatile pointers + overview filelist deletion caught ---
+            soc_src = tdir / "soc_src"
+            shutil.copytree(hier_dir, soc_src)
+            for yf in soc_src.glob("*.yaml"):
+                d = load_yaml(yf.read_text(encoding="utf-8"))
+                d.get("config", {}).pop("apb_base_addr", None)
+                for m in d.get("sub_crgs", []) or []:
+                    m.pop("apb_offset", None)
+                yf.write_text(dump_yaml(d), encoding="utf-8")
+            out_soc = tdir / "out_soc"
+            self.assertEqual(generate([str(soc_src / "top_crg.yaml"), "-o", str(out_soc), "--run-peakrdl"]), 0)
+            hdr_txt = (out_soc / "soc_overview" / "docs" / "soc_crg_top_regs.h").read_text(encoding="utf-8")
+            self.assertIn("#ifdef CRG_USE_PLACEHOLDER_BASES", hdr_txt)
+            # Outside the #ifdef guard, there must be NO unconditional volatile instance macro
+            before_guard = hdr_txt.split("#ifdef CRG_USE_PLACEHOLDER_BASES", 1)[0]
+            self.assertNotIn("(*(volatile ", before_guard)
+            soc_sh = (out_soc / "soc_overview" / "csr" / "gen_soc_csr.sh").read_text(encoding="utf-8")
+            self.assertNotIn("--instantiate", soc_sh)
+            if verilator:
+                verify_artifacts.verify(out_soc)
+                for fl_p in (out_soc / "soc_overview" / "rtl").glob("*.f"):
+                    lines_fl = [ln for ln in fl_p.read_text(encoding="utf-8").splitlines() if not ln.endswith("/cpu_subsys_crg.sv")]
+                    fl_p.write_text("\n".join(lines_fl) + "\n", encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    verify_artifacts.verify(out_soc)
+
+    def test_audit_2026_12_20_r3_regressions(self) -> None:
+        """Lock down all 7 findings from AUDIT_2026-12-20_R3.md (R3-01..07)."""
+        import io
+        import json
+        import os
+        from contextlib import redirect_stdout
+        import verify_artifacts
+
+        verilator = shutil.which("verilator")
+        gcc = shutil.which("gcc")
+        hier_dir = _REPO_ROOT / "examples" / "hierarchical"
+        cpu_yaml = hier_dir / "subsys_cpu_crg.yaml"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+
+            # --- R3-02: PAD without has_lock feeding GF_MUX non-zero branch MUST fail DRC ---
+            bad_pad_d = {
+                "config": {
+                    "module_name": "demo_crg", "crg_role": "TOP", "subsys_name": "SYS",
+                    "apb_clk_name": "refclk", "apb_rst_name": "por_rst_n", "por_rst_name": "por_rst_n",
+                },
+                "clk_sources": [
+                    {"name": "refclk", "src_type": "OSC", "freq_mhz_max": 1000, "async_group": "dom_ref"},
+                    {"name": "slowclk", "src_type": "PAD", "freq_mhz_max": 100, "async_group": "dom_remote"},
+                ],
+                "rst_sources": [{"name": "por_rst_n", "src_type": "POR", "active_low": True}],
+                "clock_tree": [
+                    {"subsystem": "SYS", "clk_name": "clk_gate", "clk_src": "slowclk", "icg_mode": "SW_ON", "export_port": True},
+                    {"subsystem": "SYS", "clk_name": "clk_out", "clk_src": "refclk,slowclk,clk_gate", "mux_type": "GF_MUX", "export_port": True},
+                ],
+                "reset_tree": [],
+            }
+            p_bad_pad = tdir / "bad_pad.yaml"
+            p_bad_pad.write_text(dump_yaml(bad_pad_d), encoding="utf-8")
+            self.assertNotEqual(generate([str(p_bad_pad), "--check-only"]), 0)
+
+            # --- R3-01 & R3-02 (with has_lock=True on PAD) & R3-03 (separate APB busclk SDC CDC) ---
+            for mode in ("sw", "hw"):
+                ok_d = load_yaml(dump_yaml(bad_pad_d))
+                ok_d["clk_sources"][1]["has_lock"] = True
+                if mode == "hw":
+                    ok_d["clock_tree"][0]["icg_mode"] = "SW_OFF_HW"
+                p_ok = tdir / f"ok_{mode}.yaml"
+                p_ok.write_text(dump_yaml(ok_d), encoding="utf-8")
+                out_m = tdir / f"out_{mode}"
+                self.assertEqual(generate([str(p_ok), "-o", str(out_m), "--run-peakrdl"]), 0)
+
+                if verilator:
+                    tb_p = tdir / f"phase_tb_{mode}.sv"
+                    tb_p.write_text(
+                        "`timescale 1ps/1ps\n"
+                        "module phase_tb;\n"
+                        "  bit refclk, slowclk, halt, rst_n, psel, pen, hw = 1;\n"
+                        "  bit [11:0] addr; bit [31:0] data;\n"
+                        "  wire ready, err, gated, outclk; wire [31:0] rd;\n"
+                        "  int phase, cnt; time rise, shortest = 10000;\n"
+                        "  always #500 refclk = !refclk;\n"
+                        "  initial begin\n"
+                        "    if (!$value$plusargs(\"phase=%d\", phase)) phase = 400;\n"
+                        "    #(phase); forever #5000 if (!halt) slowclk = !slowclk;\n"
+                        "  end\n"
+                        "  demo_crg dut(.refclk, .slowclk, .slowclk_lock(~halt), .por_rst_n(rst_n),\n"
+                        + ("    .hw_clk_req_clk_gate(hw),\n" if mode == "hw" else "")
+                        + "    .dft_scan_clk(0), .dft_scan_mode(0), .dft_atpg_mode(0), .dft_atspeed_mode(0),\n"
+                        "    .dft_scan_en(0), .dft_cg_en(0), .dft_occ_bypass(0), .dft_pll_bypass(0),\n"
+                        "    .dft_rst_bypass(0), .dft_rst_n(1), .s_apb_psel(psel), .s_apb_penable(pen),\n"
+                        "    .s_apb_pwrite(1), .s_apb_paddr(addr), .s_apb_pwdata(data), .s_apb_pready(ready),\n"
+                        "    .s_apb_pslverr(err), .s_apb_prdata(rd), .clk_gate(gated), .clk_out(outclk));\n"
+                        "  task automatic wr(input bit [11:0] a, input bit [31:0] d);\n"
+                        "    addr=a; data=d; psel=1; #1000 pen=1;\n"
+                        "    @(posedge refclk); assert(ready && !err);\n"
+                        "    @(negedge refclk); pen=0; psel=0;\n"
+                        "  endtask\n"
+                        "  always @(posedge outclk) begin rise = $time; cnt++; end\n"
+                        "  always @(negedge outclk) if ($time > 190000 && $time < 240000)\n"
+                        "    if ($time - rise < shortest) shortest = $time - rise;\n"
+                        "  initial begin\n"
+                        "    #10000 rst_n = 1;\n"
+                        "    if ($test$plusargs(\"pad\")) begin\n"
+                        "      #110000 halt = 1; #10000 wr(24, 1); #50000 wr(24, 0);\n"
+                        "      #50000 cnt = 0; #100000;\n"
+                        "      if (dut.mux_active_sel_clk_out !== 3'b001 || cnt < 95)\n"
+                        "        $fatal(1, \"PAD halt failed active=%b edges=%0d\", dut.mux_active_sel_clk_out, cnt);\n"
+                        "      halt = 0; #100000 cnt = 0; #100000;\n"
+                        "      if (dut.mux_active_sel_clk_out !== 3'b001 || cnt < 95)\n"
+                        "        $fatal(1, \"PAD resume failed active=%b edges=%0d\", dut.mux_active_sel_clk_out, cnt);\n"
+                        "    end else begin\n"
+                        "      #20000 wr(24, 2); #168000 assert(dut.mux_active_sel_clk_out == 3'b100);\n"
+                        + ("      #2100 hw = 0;\n" if mode == "hw" else "      wr(8, 0);\n")
+                        + "      #80000;\n"
+                        "      if (shortest < 500) $fatal(1, \"R3-01 runt pulse mode=" + mode + " phase=%0d min_high=%0t\", phase, shortest);\n"
+                        "    end\n"
+                        "    $finish;\n"
+                        "  end\n"
+                        "endmodule\n",
+                        encoding="utf-8",
+                    )
+                    bld = subprocess.run(
+                        [
+                            verilator, "--binary", "--timing", "--assert", "--no-sched-zero-delay",
+                            "-Wno-MULTIDRIVEN", "-Wno-UNUSEDSIGNAL", "-Wno-UNUSEDPARAM",
+                            "--top-module", "phase_tb", "--Mdir", str(tdir / f"bld_{mode}"),
+                            "-f", str(out_m / "rtl" / "crg_filelist_abs.f"), str(tb_p),
+                        ],
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(bld.returncode, 0, f"R3-01 build ({mode}) failed:\n{bld.stderr}")
+                    for ph in (100, 200, 300, 400, 490, 600, 800):
+                        sim = subprocess.run([str(tdir / f"bld_{mode}" / "Vphase_tb"), f"+phase={ph}"], capture_output=True, text=True, check=False)
+                        self.assertEqual(sim.returncode, 0, f"R3-01 sim ({mode}, phase={ph}) failed:\n{sim.stdout}\n{sim.stderr}")
+                    if mode == "sw":
+                        sim_p = subprocess.run([str(tdir / f"bld_{mode}" / "Vphase_tb"), "+pad"], capture_output=True, text=True, check=False)
+                        self.assertEqual(sim_p.returncode, 0, f"R3-02 pad sim failed:\n{sim_p.stdout}\n{sim_p.stderr}")
+
+            # --- R3-03: Separate 120 MHz busclk APB domain + gated branch -> SDC constrains u_sync_dead_ch0 ---
+            r303_d = load_yaml(dump_yaml(bad_pad_d))
+            r303_d["clk_sources"][1]["has_lock"] = True
+            r303_d["clk_sources"].append({"name": "busclk", "src_type": "OSC", "freq_mhz_max": 120, "async_group": "dom_bus"})
+            r303_d["config"]["apb_clk_name"] = "busclk"
+            p_303 = tdir / "r303.yaml"
+            p_303.write_text(dump_yaml(r303_d), encoding="utf-8")
+            out_303 = tdir / "out_303"
+            self.assertEqual(generate([str(p_303), "-o", str(out_303), "--run-peakrdl"]), 0)
+            sdc_303 = (out_303 / "sdc" / "demo_crg.sdc").read_text(encoding="utf-8")
+            self.assertIn("u_sync_dead_ch0", sdc_303)
+            if verilator:
+                verify_artifacts.verify(out_303)
+
+            # --- R3-04, R3-05, R3-06: Mixed explicit/delegated C header (in-proc & gen_soc_csr.sh) + filelist redirect ---
+            soc_dir = tdir / "soc_mix"
+            shutil.copytree(hier_dir, soc_dir)
+            top_mix = load_yaml((soc_dir / "top_crg.yaml").read_text(encoding="utf-8"))
+            for m in top_mix["sub_crgs"]:
+                if m["mount_id"] == "cpu_cluster0":
+                    m["mount_id"] = "cpu"
+                elif m["mount_id"] == "cpu_cluster1":
+                    m["mount_id"] = "CPU"
+                elif m["mount_id"] in {"npu", "peri"}:
+                    m.pop("apb_offset", None)
+            (soc_dir / "top_crg.yaml").write_text(dump_yaml(top_mix), encoding="utf-8")
+            for sub_name in ("subsys_npu_crg.yaml", "subsys_peri_crg.yaml"):
+                sd = load_yaml((soc_dir / sub_name).read_text(encoding="utf-8"))
+                sd["config"].pop("apb_base_addr", None)
+                (soc_dir / sub_name).write_text(dump_yaml(sd), encoding="utf-8")
+            out_mix = tdir / "out_mix"
+            self.assertEqual(generate([str(soc_dir / "top_crg.yaml"), "-o", str(out_mix), "--run-peakrdl"]), 0)
+
+            hdr_inproc = (out_mix / "soc_overview" / "docs" / "soc_crg_top_regs.h").read_text(encoding="utf-8")
+            self.assertIn("#define top_crg (*(volatile top_crg_csr_t *)0x40000000UL)", hdr_inproc)
+            self.assertIn("#define cpu (*(volatile cpu_subsys_crg_csr_t *)0x40010000UL)", hdr_inproc)
+            self.assertIn("#define CPU (*(volatile cpu_subsys_crg_csr_t *)0x40011000UL)", hdr_inproc)
+            before_g = hdr_inproc.split("#ifdef CRG_USE_PLACEHOLDER_BASES", 1)[0]
+            self.assertNotIn("#define npu ", before_g)
+            self.assertNotIn("#define peri ", before_g)
+
+            if gcc:
+                c_probe = tdir / "probe_hdr.c"
+                c_probe.write_text(
+                    '#include "soc_crg_top_regs.h"\n'
+                    "uint32_t f(void) { return top_crg.CRG_INFO + cpu.CRG_INFO + CPU.CRG_INFO; }\n",
+                    encoding="utf-8",
+                )
+                c_res = subprocess.run(
+                    [gcc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsyntax-only",
+                     f"-I{out_mix / 'soc_overview' / 'docs'}", str(c_probe)],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(c_res.returncode, 0, f"R3-05/06 in-proc C11 compile failed:\n{c_res.stderr}")
+                # Rebuild via standalone gen_soc_csr.sh -> SAME C11 firmware must still compile!
+                sh_env = dict(os.environ)
+                sh_env["PATH"] = f"{Path(sys.executable).parent}{os.pathsep}{sh_env.get('PATH', '')}"
+                sh_run = subprocess.run(
+                    ["bash", str(out_mix / "soc_overview" / "csr" / "gen_soc_csr.sh")],
+                    env=sh_env, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(sh_run.returncode, 0, sh_run.stderr)
+                c_res2 = subprocess.run(
+                    [gcc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsyntax-only",
+                     f"-I{out_mix / 'soc_overview' / 'docs'}", str(c_probe)],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(c_res2.returncode, 0, f"R3-05 gen_soc_csr.sh C11 compile failed:\n{c_res2.stderr}")
+
+            # R3-04: Redirecting overview filelist to a modified copy of cpu_subsys_crg_csr.sv must fail verify_artifacts
+            if verilator:
+                verify_artifacts.verify(out_mix)
+                alt_dir = tdir / "alt_csr"
+                alt_dir.mkdir()
+                orig_csr = (out_mix / "cpu_subsys_crg" / "rtl" / "cpu_subsys_crg_csr.sv").read_text(encoding="utf-8")
+                alt_csr = alt_dir / "cpu_subsys_crg_csr.sv"
+                alt_csr.write_text(orig_csr + "\n// tampered decode\n", encoding="utf-8")
+                for fl_p in (out_mix / "soc_overview" / "rtl").glob("*.f"):
+                    new_lines = [
+                        (str(alt_csr) if ln.endswith("/cpu_subsys_crg_csr.sv") else ln)
+                        for ln in fl_p.read_text(encoding="utf-8").splitlines()
+                    ]
+                    fl_p.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    verify_artifacts.verify(out_mix)
+
+            # --- R3-07: All 10 SystemRDL keywords rejected in --check-only --json-report ---
+            for kw in ("wr", "rw1", "w1", "bothedge", "level", "nonsticky", "abstract", "componentwidth", "alternate", "within"):
+                kd = load_yaml(cpu_yaml.read_text(encoding="utf-8"))
+                kd["clock_tree"].append(
+                    {"subsystem": "CPU", "clk_name": kw, "clk_src": "clk_cpu_bus", "icg_mode": "SW_ON", "export_port": True}
+                )
+                kp = tdir / f"kw_{kw}.yaml"
+                kp.write_text(dump_yaml(kd), encoding="utf-8")
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc_k = generate([str(kp), "--check-only", "--json-report"])
+                self.assertEqual(rc_k, 1, f"R3-07 failed to reject keyword '{kw}'")
+                rep_k = json.loads(buf.getvalue())
+                self.assertEqual(rep_k["status"], "error")
+
+    def test_audit_2026_12_20_r4_regressions(self) -> None:
+        """Lock down all 7 findings from AUDIT_2026-12-20_R4.md (R4-01..07)."""
+        import io
+        import json
+        from contextlib import redirect_stdout
+        import crg_diff
+        import verify_artifacts
+
+        verilator = shutil.which("verilator")
+        hier_dir = _REPO_ROOT / "examples" / "hierarchical"
+
+        base_d = {
+            "config": {
+                "module_name": "demo_crg", "crg_role": "TOP", "subsys_name": "SYS",
+                "apb_clk_name": "refclk", "apb_rst_name": "por_rst_n", "por_rst_name": "por_rst_n",
+            },
+            "clk_sources": [
+                {"name": "refclk", "src_type": "OSC", "freq_mhz_max": 1000, "async_group": "dom_ref"},
+                {"name": "slowclk", "src_type": "PAD", "has_lock": True, "freq_mhz_max": 50, "async_group": "dom_remote"},
+            ],
+            "rst_sources": [{"name": "por_rst_n", "src_type": "POR", "active_low": True}],
+            "clock_tree": [
+                {"subsystem": "SYS", "clk_name": "clk_gate", "clk_src": "slowclk", "icg_mode": "SW_ON", "export_port": True},
+                {"subsystem": "SYS", "clk_name": "clk_out", "clk_src": "refclk,slowclk,clk_gate", "mux_type": "GF_MUX", "export_port": True},
+            ],
+            "reset_tree": [],
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+
+            # --- R4-01a: CBC-gated clock into GF_MUX uses 1-cycle settled clk_en_stat (ZERO truncated high pulse!) ---
+            cbc_d = load_yaml(dump_yaml(base_d))
+            cbc_d["reset_tree"] = [
+                {"subsystem": "SYS", "rst_name": "rst_gate_n", "rst_src": "por_rst_n", "sync_clk": "clk_gate", "rst_mode": "CBC_ASYNC", "sw_rst": "SW_REL", "export_port": True}
+            ]
+            p_cbc = tdir / "cbc.yaml"
+            p_cbc.write_text(dump_yaml(cbc_d), encoding="utf-8")
+            out_cbc = tdir / "out_cbc"
+            self.assertEqual(generate([str(p_cbc), "-o", str(out_cbc), "--run-peakrdl"]), 0)
+            if verilator:
+                verify_artifacts.verify(out_cbc)
+                tb_cbc = tdir / "tb_cbc.sv"
+                tb_cbc.write_text(
+                    "`timescale 1ps/1ps\n"
+                    "module tb_cbc;\n"
+                    "  bit refclk, slowclk, rst_n, psel, pen;\n"
+                    "  bit [11:0] addr; bit [31:0] data;\n"
+                    "  wire ready, err, gated, outclk, rst_g; wire [31:0] rd;\n"
+                    "  int phase; time rise;\n"
+                    "  always #500 refclk = !refclk;\n"
+                    "  initial begin if (!$value$plusargs(\"phase=%d\", phase)) phase = 400; #(phase); forever #10000 slowclk = !slowclk; end\n"
+                    "  demo_crg dut(.refclk, .slowclk, .slowclk_lock(1'b1), .por_rst_n(rst_n),\n"
+                    "    .dft_scan_clk(0), .dft_scan_mode(0), .dft_atpg_mode(0), .dft_atspeed_mode(0),\n"
+                    "    .dft_scan_en(0), .dft_cg_en(0), .dft_occ_bypass(0), .dft_pll_bypass(0),\n"
+                    "    .dft_rst_bypass(0), .dft_rst_n(1), .s_apb_psel(psel), .s_apb_penable(pen),\n"
+                    "    .s_apb_pwrite(1), .s_apb_paddr(addr), .s_apb_pwdata(data), .s_apb_pready(ready),\n"
+                    "    .s_apb_pslverr(err), .s_apb_prdata(rd), .clk_gate(gated), .clk_out(outclk), .rst_gate_n(rst_g));\n"
+                    "  task automatic wr(input bit [11:0] a, input bit [31:0] d);\n"
+                    "    addr=a; data=d; psel=1; #1000 pen=1;\n"
+                    "    @(posedge refclk); assert(ready && !err);\n"
+                    "    @(negedge refclk); pen=0; psel=0;\n"
+                    "  endtask\n"
+                    "  always @(posedge outclk) rise = $time;\n"
+                    "  always @(negedge outclk) if ($time > 990000 && gated && ($time - rise) != 500)\n"
+                    "    $fatal(1, \"R4-01a CBC truncated high pulse phase=%0d width=%0t gated=%b\", phase, $time - rise, gated);\n"
+                    "  initial begin\n"
+                    "    #10000 rst_n = 1; #20000 wr(24, 2); #968000 assert(dut.mux_active_sel_clk_out == 3'b100);\n"
+                    "    wr(8, 0); #80000 $finish;\n"
+                    "  end\n"
+                    "endmodule\n",
+                    encoding="utf-8",
+                )
+                bld = subprocess.run(
+                    [
+                        verilator, "--binary", "--timing", "--assert", "--no-sched-zero-delay",
+                        "-Wno-MULTIDRIVEN", "-Wno-UNUSEDSIGNAL", "-Wno-UNUSEDPARAM",
+                        "--top-module", "tb_cbc", "--Mdir", str(tdir / "bld_cbc"),
+                        "-f", str(out_cbc / "rtl" / "crg_filelist_abs.f"), str(tb_cbc),
+                    ],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(bld.returncode, 0, f"R4-01a CBC build failed:\n{bld.stderr}")
+                for ph in (100, 200, 300, 400, 490, 600, 800):
+                    sim = subprocess.run([str(tdir / "bld_cbc" / "Vtb_cbc"), f"+phase={ph}"], capture_output=True, text=True, check=False)
+                    self.assertEqual(sim.returncode, 0, f"R4-01a CBC sim failed (phase={ph}):\n{sim.stdout}\n{sim.stderr}")
+
+            # --- R4-01b: Gate -> DIV -> GF_MUX must be REJECTED by DRC ---
+            div_d = load_yaml(dump_yaml(base_d))
+            div_d["clock_tree"] = [
+                {"subsystem": "SYS", "clk_name": "clk_root", "clk_src": "slowclk", "icg_mode": "SW_ON", "export_port": True},
+                {"subsystem": "SYS", "clk_name": "clk_gate", "clk_src": "clk_root", "div_type": "INT", "div_ratio": "4", "export_port": True},
+                {"subsystem": "SYS", "clk_name": "clk_out", "clk_src": "refclk,slowclk,clk_gate", "mux_type": "GF_MUX", "export_port": True},
+            ]
+            p_div = tdir / "div_behind_gate.yaml"
+            p_div.write_text(dump_yaml(div_d), encoding="utf-8")
+            self.assertNotEqual(generate([str(p_div), "--check-only"]), 0)
+
+            # --- R4-02: PAD -> static MUX -> GF_MUX (unlocked rejected; locked propagates & recovers!) ---
+            nested_bad = load_yaml(dump_yaml(base_d))
+            nested_bad["clk_sources"][1]["has_lock"] = False
+            nested_bad["clock_tree"] = [
+                {"subsystem": "SYS", "clk_name": "clk_gate", "clk_src": "slowclk,refclk", "mux_type": "MUX", "export_port": True},
+                {"subsystem": "SYS", "clk_name": "clk_out", "clk_src": "refclk,clk_gate", "mux_type": "GF_MUX", "export_port": True},
+            ]
+            p_nbad = tdir / "nested_bad.yaml"
+            p_nbad.write_text(dump_yaml(nested_bad), encoding="utf-8")
+            self.assertNotEqual(generate([str(p_nbad), "--check-only"]), 0)
+
+            nested_ok = load_yaml(dump_yaml(nested_bad))
+            nested_ok["clk_sources"][1]["has_lock"] = True
+            p_nok = tdir / "nested_ok.yaml"
+            p_nok.write_text(dump_yaml(nested_ok), encoding="utf-8")
+            out_nok = tdir / "out_nok"
+            self.assertEqual(generate([str(p_nok), "-o", str(out_nok), "--run-peakrdl"]), 0)
+            if verilator:
+                verify_artifacts.verify(out_nok)
+                tb_nest = tdir / "tb_nest.sv"
+                tb_nest.write_text(
+                    "`timescale 1ps/1ps\n"
+                    "module tb_nest;\n"
+                    "  bit refclk, slowclk, halt, rst_n, psel, pen;\n"
+                    "  bit [11:0] addr; bit [31:0] data;\n"
+                    "  wire ready, err, gated, outclk; wire [31:0] rd;\n"
+                    "  int cnt;\n"
+                    "  always #500 refclk = !refclk;\n"
+                    "  initial begin #400; forever #5000 if (!halt) slowclk = !slowclk; end\n"
+                    "  demo_crg dut(.refclk, .slowclk, .slowclk_lock(~halt), .por_rst_n(rst_n),\n"
+                    "    .dft_scan_clk(0), .dft_scan_mode(0), .dft_atpg_mode(0), .dft_atspeed_mode(0),\n"
+                    "    .dft_scan_en(0), .dft_cg_en(0), .dft_occ_bypass(0), .dft_pll_bypass(0),\n"
+                    "    .dft_rst_bypass(0), .dft_rst_n(1), .s_apb_psel(psel), .s_apb_penable(pen),\n"
+                    "    .s_apb_pwrite(1), .s_apb_paddr(addr), .s_apb_pwdata(data), .s_apb_pready(ready),\n"
+                    "    .s_apb_pslverr(err), .s_apb_prdata(rd), .clk_gate(gated), .clk_out(outclk));\n"
+                    "  task automatic wr(input bit [11:0] a, input bit [31:0] d);\n"
+                    "    addr=a; data=d; psel=1; #1000 pen=1;\n"
+                    "    @(posedge refclk); assert(ready && !err);\n"
+                    "    @(negedge refclk); pen=0; psel=0;\n"
+                    "  endtask\n"
+                    "  always @(posedge outclk) cnt++;\n"
+                    "  initial begin\n"
+                    "    #10000 rst_n = 1; #50000;\n"
+                    "    // Case 1: slowclk selected on static MUX (sel=0), halts -> GF_MUX recovers to ch0!\n"
+                    "    halt = 1; #10000 wr(16, 1); #50000 wr(16, 0); #50000 cnt = 0; #100000;\n"
+                    "    if (dut.mux_active_sel_clk_out !== 2'b01 || dut.mux_switch_busy_clk_out !== 1'b0 || cnt < 95)\n"
+                    "      $fatal(1, \"R4-02 nested halt failed active=%b busy=%b cnt=%0d\", dut.mux_active_sel_clk_out, dut.mux_switch_busy_clk_out, cnt);\n"
+                    "    // Case 2: slowclk recovers -> stays on ch0\n"
+                    "    halt = 0; #50000 cnt = 0; #100000;\n"
+                    "    if (dut.mux_active_sel_clk_out !== 2'b01 || cnt < 95)\n"
+                    "      $fatal(1, \"R4-02 nested resume failed active=%b cnt=%0d\", dut.mux_active_sel_clk_out, cnt);\n"
+                    "    // Case 3: switch static MUX to refclk (sel=1 @ addr 8), select branch 1 on GF_MUX, halt unselected slowclk -> NO false fallback!\n"
+                    "    wr(8, 1); #20000 wr(16, 1); #50000 assert(dut.mux_active_sel_clk_out == 2'b10);\n"
+                    "    halt = 1; #50000 cnt = 0; #100000;\n"
+                    "    if (dut.mux_active_sel_clk_out !== 2'b10 || cnt < 95)\n"
+                    "      $fatal(1, \"R4-02 unselected PAD halt caused false fallback active=%b cnt=%0d\", dut.mux_active_sel_clk_out, cnt);\n"
+                    "    $finish;\n"
+                    "  end\n"
+                    "endmodule\n",
+                    encoding="utf-8",
+                )
+                bld_n = subprocess.run(
+                    [
+                        verilator, "--binary", "--timing", "--assert", "--no-sched-zero-delay",
+                        "-Wno-MULTIDRIVEN", "-Wno-UNUSEDSIGNAL", "-Wno-UNUSEDPARAM",
+                        "--top-module", "tb_nest", "--Mdir", str(tdir / "bld_nest"),
+                        "-f", str(out_nok / "rtl" / "crg_filelist_abs.f"), str(tb_nest),
+                    ],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(bld_n.returncode, 0, f"R4-02 build failed:\n{bld_n.stderr}")
+                sim_n = subprocess.run([str(tdir / "bld_nest" / "Vtb_nest")], capture_output=True, text=True, check=False)
+                self.assertEqual(sim_n.returncode, 0, f"R4-02 sim failed:\n{sim_n.stdout}\n{sim_n.stderr}")
+
+            # --- R4-03 & R4-04: Swapped CPU offsets stale overview header caught + explicit->delegated BREAKING ---
+            sp_dir = tdir / "spec_r403"
+            shutil.copytree(hier_dir, sp_dir)
+            top_p = sp_dir / "top_crg.yaml"
+            out_r403 = tdir / "out_r403"
+            self.assertEqual(generate([str(top_p), "-o", str(out_r403), "--run-peakrdl"]), 0)
+            if verilator:
+                verify_artifacts.verify(out_r403)
+                # Swap cpu_cluster0 and cpu_cluster1 offsets and regenerate WITHOUT --run-peakrdl -> MUST FAIL!
+                t_txt = top_p.read_text(encoding="utf-8")
+                t_txt = t_txt.replace("0x4001_0000", "SWAP0").replace("0x4001_1000", "0x4001_0000").replace("SWAP0", "0x4001_1000")
+                top_p.write_text(t_txt, encoding="utf-8")
+                self.assertEqual(generate([str(top_p), "-o", str(out_r403)]), 0)
+                with self.assertRaises(ValueError):
+                    verify_artifacts.verify(out_r403)
+                # Rebuilding with --run-peakrdl restores consistency
+                self.assertEqual(generate([str(top_p), "-o", str(out_r403), "--run-peakrdl"]), 0)
+                verify_artifacts.verify(out_r403)
+
+            # R4-04: explicit -> SoC-managed is BREAKING (removes C macro), reverse is NON-BREAKING
+            soc_ir_exp = load_yaml((out_r403 / "soc_overview" / "docs" / "soc_full_ir.yaml").read_text(encoding="utf-8"))
+            soc_ir_del = load_yaml((out_r403 / "soc_overview" / "docs" / "soc_full_ir.yaml").read_text(encoding="utf-8"))
+            for it in soc_ir_del["instances"]:
+                if it["instance_name"] == "peri":
+                    it["apb_base_addr_explicit"] = False
+            brk_r404, _ = crg_diff.diff_ir_dicts(soc_ir_exp, soc_ir_del)
+            self.assertTrue(any("peri" in x and "ownership changed" in x for x in brk_r404), brk_r404)
+            brk_rev, nbrk_rev = crg_diff.diff_ir_dicts(soc_ir_del, soc_ir_exp)
+            self.assertFalse(any("peri" in x for x in brk_rev), brk_rev)
+            self.assertTrue(any("peri" in x and "ownership changed" in x for x in nbrk_rev), nbrk_rev)
+
+            # --- R4-05: PAD hw_pll_lock_<pad> collision rejected when export_hw_status=True ---
+            col_d = load_yaml(dump_yaml(base_d))
+            col_d["config"]["export_hw_status"] = True
+            col_d["clock_tree"][0]["clk_name"] = "hw_pll_lock_slowclk"
+            col_d["clock_tree"][1]["clk_src"] = "refclk,slowclk,hw_pll_lock_slowclk"
+            p_col = tdir / "pad_col.yaml"
+            p_col.write_text(dump_yaml(col_d), encoding="utf-8")
+            self.assertNotEqual(generate([str(p_col), "--check-only"]), 0)
+            # Legal when export_hw_status=False
+            col_d["config"]["export_hw_status"] = False
+            p_col_ok = tdir / "pad_col_ok.yaml"
+            p_col_ok.write_text(dump_yaml(col_d), encoding="utf-8")
+            self.assertEqual(generate([str(p_col_ok), "--check-only"]), 0)
+
+            # --- R4-06: SystemVerilog reserved keywords rejected in --check-only --json-report ---
+            for kw in ("buf", "tri", "force", "release", "wait_order"):
+                kd = load_yaml(dump_yaml(base_d))
+                kd["clock_tree"][0]["clk_name"] = kw
+                kd["clock_tree"][1]["clk_src"] = f"refclk,slowclk,{kw}"
+                kp = tdir / f"svkw_{kw}.yaml"
+                kp.write_text(dump_yaml(kd), encoding="utf-8")
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc_k = generate([str(kp), "--check-only", "--json-report"])
+                self.assertEqual(rc_k, 1, f"R4-06 failed to reject SV keyword '{kw}'")
+                self.assertEqual(json.loads(buf.getvalue())["status"], "error")
+            # Near-match valid name passes
+            ok_near = load_yaml(dump_yaml(base_d))
+            ok_near["clock_tree"][0]["clk_name"] = "clk_buf0"
+            ok_near["clock_tree"][1]["clk_src"] = "refclk,slowclk,clk_buf0"
+            p_near = tdir / "svkw_ok.yaml"
+            p_near.write_text(dump_yaml(ok_near), encoding="utf-8")
+            self.assertEqual(generate([str(p_near), "--check-only"]), 0)
+
+            # --- R4-07: Exported Excel conditional format for Lock Gate allows PAD ---
+            out_xl = tdir / "out_xl"
+            p_base = tdir / "base_xl.yaml"
+            p_base.write_text(dump_yaml(base_d), encoding="utf-8")
+            self.assertEqual(generate([str(p_base), "-o", str(out_xl)]), 0)
+            with zipfile.ZipFile(out_xl / "specs" / "demo_crg.xlsx") as zf:
+                sh1 = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+            self.assertIn('&lt;&gt;"PAD"', sh1)
 
 
 if __name__ == "__main__":

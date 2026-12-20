@@ -857,7 +857,7 @@ def write_crg_excel(
         DataValidationRule(sqref=f"B{r_cs_hdr}:B{r_cs_hdr}", prompt_title="Source Type", prompt="OSC: crystal\nPLL / LOCAL_PLL: on-chip PLL\nTOP_IN: from upstream CRG\nPAD: ext pin | SCAN: DFT clk"),
         DataValidationRule(sqref=f"F{r_cs_hdr}:F{r_cs_hdr}", prompt_title="Provider CRG", prompt="Upstream CRG module/instance\n(e.g. top_crg).\nDisabled (gray) unless TOP_IN."),
         DataValidationRule(sqref=f"G{r_cs_hdr}:G{r_cs_hdr}", prompt_title="Ref Clock", prompt="PLL reference clock name.\nDisabled (gray) unless\nType is PLL or LOCAL_PLL."),
-        DataValidationRule(sqref=f"H{r_cs_hdr}:H{r_cs_hdr}", prompt_title="PLL Lock Gate", prompt="Y: gate PLL until pll_lock=1\nN: no lock gate\nDisabled (gray) unless PLL."),
+        DataValidationRule(sqref=f"H{r_cs_hdr}:H{r_cs_hdr}", prompt_title="Lock / Clock-Valid Gate", prompt="Y: gate source until <src>_lock=1\nN: no lock gate\nValid for PLL, LOCAL_PLL, or PAD."),
         DataValidationRule(sqref=f"I{r_cs_hdr}:I{r_cs_hdr}", prompt_title="Source Pin", prompt="Optional create_clock anchor:\nBlank: default Port or CRG pin\ni_clk: top port | u_pll/OUT: pin\nCRG_PIN: force CRG boundary pin"),
     ])
     cs_start = len(ov_rows) + 1
@@ -889,7 +889,7 @@ def write_crg_excel(
         ov_cf_rules.append(ConditionalFormatRule(sqref=sq_cs, formula=f'AND({cond_cs},{tl_cs}<>"",UPPER(TRIM({tl_cs}))<>"N/A",UPPER(TRIM({tl_cs}))<>"NA")', dxf_id=1, priority=ov_cf_prio, stop_if_true=True))
         ov_cf_rules.append(ConditionalFormatRule(sqref=sq_cs, formula=cond_cs, dxf_id=2, priority=ov_cf_prio + 1, stop_if_true=False))
         ov_cf_prio += 2
-    cond_h_cs = f'OR($A{cs_start}="",AND(UPPER(TRIM($B{cs_start}))<>"PLL",UPPER(TRIM($B{cs_start}))<>"LOCAL_PLL"))'
+    cond_h_cs = f'OR($A{cs_start}="",AND(UPPER(TRIM($B{cs_start}))<>"PLL",UPPER(TRIM($B{cs_start}))<>"LOCAL_PLL",UPPER(TRIM($B{cs_start}))<>"PAD"))'
     ov_cf_rules.append(ConditionalFormatRule(sqref=f"H{cs_start}:H{cs_end}", formula=f'AND({cond_h_cs},H{cs_start}<>"",UPPER(TRIM(H{cs_start}))<>"N/A",UPPER(TRIM(H{cs_start}))<>"NA")', dxf_id=1, priority=ov_cf_prio, stop_if_true=True))
     ov_cf_rules.append(ConditionalFormatRule(sqref=f"H{cs_start}:H{cs_end}", formula=cond_h_cs, dxf_id=2, priority=ov_cf_prio + 1, stop_if_true=False))
     ov_cf_prio += 2

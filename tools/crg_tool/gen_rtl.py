@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .script_io import write_script
-from .graph import AnalyzedCrg, RegField, SyncDivGroupBinding
+from .graph import AnalyzedCrg, RegField, SyncDivGroupBinding, gf_mux_dead_clr_expr
 from .gen_rdl import has_cold_csr_regs
 from .soc_stitch import StitchedSoc
 
@@ -303,10 +303,22 @@ def _atspeed_sel_for_mux(crg: AnalyzedCrg, parents: list[str]) -> int:
     return best_idx
 
 
+def _mux_dead_stat_nodes(crg: AnalyzedCrg) -> set[str]:
+    """Collect all clock nodes whose 1-cycle settled `clk_en_stat_<node>` feeds a GF_MUX `clk_dead_clr`."""
+    nodes: set[str] = set()
+    for mn in crg.spec.clk_nodes:
+        if mn.cell_type == "GF_MUX":
+            for mp in mn.parents[1:]:
+                _, _, stats = gf_mux_dead_clr_expr(crg, mp)
+                nodes |= stats
+    return nodes
+
+
 def _emit_sync_div_group_inst(
     grp: SyncDivGroupBinding,
     crg: AnalyzedCrg,
     p_net_fn,
+    mux_dead_stat_nodes: set[str] | None = None,
 ) -> list[str]:
     cfg = crg.spec.config
     nch = len(grp.members)
@@ -388,9 +400,13 @@ def _emit_sync_div_group_inst(
             "    );",
         ]
     )
-    if has_any_stat:
+    mux_dead_set = mux_dead_stat_nodes or set()
+    if has_any_stat or any(m.name in mux_dead_set for m in grp.members):
         for idx, m in enumerate(grp.members):
-            if m.icg_sw_ctrl:
+            if has_any_stat and m.icg_sw_ctrl:
+                lines.append(f"    assign clk_en_stat_{m.name} = {stat_bus}[{idx}];")
+            elif m.name in mux_dead_set:
+                lines.append(f"    logic clk_en_stat_{m.name};")
                 lines.append(f"    assign clk_en_stat_{m.name} = {stat_bus}[{idx}];")
     # Explicit flat, non-generate SDC anchor buffers (immune to synthesis generate-block renaming)
     for idx, m in enumerate(grp.members):
@@ -435,7 +451,7 @@ def generate_clk_tree_sv(crg: AnalyzedCrg) -> str:
     unlocked_pll_names = {s.name for s in unlocked_plls}
     scan_bypass_srcs = [
         s for s in crg.spec.clk_sources
-        if s.src_type in {"OSC", "PAD"} and s.name != cfg.dft_scan_clk and not _ref_only(crg, s)
+        if s.src_type in {"OSC", "PAD"} and not s.has_lock and s.name != cfg.dft_scan_clk and not _ref_only(crg, s)
     ]
     scan_bypass_names = {s.name for s in scan_bypass_srcs}
     rst_safe_src_map = _top_scan_safe_src_map(crg)
@@ -478,9 +494,16 @@ def generate_clk_tree_sv(crg: AnalyzedCrg) -> str:
         else:
             ports.append(f"    input  logic [{w-1:2d}:0] {sig}")
 
+    mux_dead_stat_nodes = _mux_dead_stat_nodes(crg)
+    mux_dead_cbc_clks = [
+        gclk for cb in crg.cbc_bindings for gclk in cb.gated_clks
+        if gclk in mux_dead_stat_nodes
+    ]
     for cb in crg.cbc_bindings:
         for w_en in cb.clk_en_wires:
             ports.append(f"    input  logic        {w_en}")
+    for gclk in mux_dead_cbc_clks:
+        ports.append(f"    input  logic        clk_en_stat_{gclk}")
 
     for sig, w in stat_outs:
         if w == 1:
@@ -721,7 +744,7 @@ def generate_clk_tree_sv(crg: AnalyzedCrg) -> str:
             grp, _ = crg.sync_div_by_clk[cname]
             if grp.group_name not in emitted_sync_grps:
                 emitted_sync_grps.add(grp.group_name)
-                lines.extend(_emit_sync_div_group_inst(grp, crg, _p_net))
+                lines.extend(_emit_sync_div_group_inst(grp, crg, _p_net, mux_dead_stat_nodes))
                 lines.append("")
             continue
 
@@ -801,14 +824,18 @@ def generate_clk_tree_sv(crg: AnalyzedCrg) -> str:
                 se_icg_expr = cfg.dft_scan_en if node.dft_bypass else "1'b0"
                 cg_icg_expr = cfg.dft_cg_en if node.dft_bypass else "1'b0"
                 ack_wire = f"hw_clk_ack_{pub}" if node.hw_clk_ack else f"unused_clk_active_{cname}"
+                need_stat_port = cfg.enable_clk_en_status and node.sw_ctrl
+                need_stat_local = (cname in mux_dead_stat_nodes) and not need_stat_port
                 stat_wire = (
                     f"clk_en_stat_{cname}"
-                    if (cfg.enable_clk_en_status and node.sw_ctrl)
+                    if (need_stat_port or need_stat_local)
                     else f"unused_clk_en_stat_{cname}"
                 )
                 if not node.hw_clk_ack:
                     lines.append(f"    /* verilator lint_off UNUSEDSIGNAL */ logic {ack_wire}; /* verilator lint_on UNUSEDSIGNAL */")
-                if not (cfg.enable_clk_en_status and node.sw_ctrl):
+                if need_stat_local:
+                    lines.append(f"    logic {stat_wire};")
+                elif not need_stat_port:
                     lines.append(f"    /* verilator lint_off UNUSEDSIGNAL */ logic {stat_wire}; /* verilator lint_on UNUSEDSIGNAL */")
                 lines.extend(
                     [
@@ -1002,7 +1029,7 @@ def generate_clk_tree_sv(crg: AnalyzedCrg) -> str:
                 )
             act_sig = f"mux_active_sel_{cname}" if has_st else f"unused_act_{cname}"
             dead_clr_terms = [
-                (f"pll_lock_sync_{p}" if (idx > 0 and p in locked_names) else "1'b1")
+                (gf_mux_dead_clr_expr(crg, p)[0] if idx > 0 else "1'b1")
                 for idx, p in enumerate(node.parents)
             ]
             dead_clr_vec = "{ " + ", ".join(reversed(dead_clr_terms)) + " }"
@@ -1105,14 +1132,14 @@ def generate_rst_tree_sv(crg: AnalyzedCrg) -> str:
         ports.append(f"    input  logic {f.signal_name}")
     for hw in hw_req_wires:
         ports.append(f"    input  logic {hw}")
+    mux_dead_stat_rst = _mux_dead_stat_nodes(crg)
     for cb in crg.cbc_bindings:
         for w_en in cb.clk_en_wires:
             ports.append(f"    output logic {w_en}")
-        if cfg.enable_clk_en_status:
-            for gclk in cb.gated_clks:
-                gn = crg.clk_nodes_map.get(gclk)
-                if gn is not None and gn.sw_ctrl:
-                    ports.append(f"    output logic clk_en_stat_{gclk}")
+        for gclk in cb.gated_clks:
+            gn = crg.clk_nodes_map.get(gclk)
+            if (cfg.enable_clk_en_status and gn is not None and gn.sw_ctrl) or gclk in mux_dead_stat_rst:
+                ports.append(f"    output logic clk_en_stat_{gclk}")
         ports.append(f"    output logic {cb.busy_wire}")
         ports.append(f"    output logic cbc_sw_ack_{cb.rst_node}")
     for rname in rst_outs:
@@ -1247,7 +1274,7 @@ def generate_rst_tree_sv(crg: AnalyzedCrg) -> str:
             cbc_stat_elems: list[str] = []
             for gclk in cb.gated_clks:
                 gn = crg.clk_nodes_map.get(gclk)
-                if cfg.enable_clk_en_status and gn is not None and gn.sw_ctrl:
+                if (cfg.enable_clk_en_status and gn is not None and gn.sw_ctrl) or gclk in mux_dead_stat_rst:
                     cbc_stat_elems.append(f"clk_en_stat_{gclk}")
                 else:
                     dw_u = f"unused_cbc_en_stat_{rname}_{gclk}"
@@ -1566,19 +1593,53 @@ def collect_top_ports(crg: AnalyzedCrg) -> list[TopPortSpec]:
                 )
             )
 
-    # 5. APB3 CSR Slave
+    # 5. CSR Slave Bus (APB3 / APB4 / AXI4-Lite)
     apb_dom = cfg.apb_clk_name
-    apb_ctx = f"clock `{cfg.apb_clk_name}`, reset `{cfg.apb_rst_name}`, base `{cfg.apb_base_addr}`"
-    apb_defs = [
-        ("s_apb_psel", "input", 1, "Active-High", f"APB3 slave select ({apb_ctx})."),
-        ("s_apb_penable", "input", 1, "Active-High", f"APB3 enable phase strobe ({apb_ctx})."),
-        ("s_apb_pwrite", "input", 1, "Active-High", f"APB3 direction: 1=Write, 0=Read ({apb_ctx})."),
-        ("s_apb_paddr", "input", aw, "Bus", f"APB3 byte address [{aw-1}:0] (from CONFIG.apb_addr_width={aw}); accesses above CSR_ADDR_W return s_apb_pslverr=1."),
-        ("s_apb_pwdata", "input", dw, "Bus", f"APB3 write data [{dw-1}:0] (from CONFIG.apb_data_width={dw})."),
-        ("s_apb_pready", "output", 1, "Active-High", f"APB3 transfer ready ({apb_ctx})."),
-        ("s_apb_prdata", "output", dw, "Bus", f"APB3 read data [{dw-1}:0]; returns 0 on out-of-range access."),
-        ("s_apb_pslverr", "output", 1, "Active-High", "APB3 slave error: asserted on unmapped/bad-rw register or upper-address > CSR_ADDR_W OOB access."),
-    ]
+    base_note = f"base `{cfg.apb_base_addr}`" if cfg.apb_base_addr_explicit else "base SoC-managed"
+    apb_ctx = f"clock `{cfg.apb_clk_name}`, reset `{cfg.apb_rst_name}`, {base_note}"
+    strb_w = dw // 8
+    if cfg.csr_cpuif == "axi4-lite-flat":
+        apb_defs = [
+            ("s_axil_awready", "output", 1, "Active-High", f"AXI4-Lite write address ready ({apb_ctx})."),
+            ("s_axil_awvalid", "input", 1, "Active-High", f"AXI4-Lite write address valid ({apb_ctx})."),
+            ("s_axil_awaddr", "input", aw, "Bus", f"AXI4-Lite write byte address [{aw-1}:0] (from CONFIG.apb_addr_width={aw})."),
+            ("s_axil_awprot", "input", 3, "Bus", f"AXI4-Lite write protection attributes ({apb_ctx})."),
+            ("s_axil_wready", "output", 1, "Active-High", f"AXI4-Lite write data ready ({apb_ctx})."),
+            ("s_axil_wvalid", "input", 1, "Active-High", f"AXI4-Lite write data valid ({apb_ctx})."),
+            ("s_axil_wdata", "input", dw, "Bus", f"AXI4-Lite write data [{dw-1}:0] (from CONFIG.apb_data_width={dw})."),
+            ("s_axil_wstrb", "input", strb_w, "Bus", f"AXI4-Lite write byte strobes [{strb_w-1}:0]."),
+            ("s_axil_bready", "input", 1, "Active-High", f"AXI4-Lite write response ready ({apb_ctx})."),
+            ("s_axil_bvalid", "output", 1, "Active-High", f"AXI4-Lite write response valid ({apb_ctx})."),
+            ("s_axil_bresp", "output", 2, "Bus", "AXI4-Lite write response (OKAY=2'b00, SLVERR=2'b10 on unmapped/bad-rw access)."),
+            ("s_axil_arready", "output", 1, "Active-High", f"AXI4-Lite read address ready ({apb_ctx})."),
+            ("s_axil_arvalid", "input", 1, "Active-High", f"AXI4-Lite read address valid ({apb_ctx})."),
+            ("s_axil_araddr", "input", aw, "Bus", f"AXI4-Lite read byte address [{aw-1}:0] (from CONFIG.apb_addr_width={aw})."),
+            ("s_axil_arprot", "input", 3, "Bus", f"AXI4-Lite read protection attributes ({apb_ctx})."),
+            ("s_axil_rready", "input", 1, "Active-High", f"AXI4-Lite read data ready ({apb_ctx})."),
+            ("s_axil_rvalid", "output", 1, "Active-High", f"AXI4-Lite read data valid ({apb_ctx})."),
+            ("s_axil_rdata", "output", dw, "Bus", f"AXI4-Lite read data [{dw-1}:0]."),
+            ("s_axil_rresp", "output", 2, "Bus", "AXI4-Lite read response (OKAY=2'b00, SLVERR=2'b10 on unmapped/bad-rw access)."),
+        ]
+    else:
+        bus_lbl = "APB4" if cfg.csr_cpuif == "apb4-flat" else "APB3"
+        apb_defs = [
+            ("s_apb_psel", "input", 1, "Active-High", f"{bus_lbl} slave select ({apb_ctx})."),
+            ("s_apb_penable", "input", 1, "Active-High", f"{bus_lbl} enable phase strobe ({apb_ctx})."),
+            ("s_apb_pwrite", "input", 1, "Active-High", f"{bus_lbl} direction: 1=Write, 0=Read ({apb_ctx})."),
+            ("s_apb_paddr", "input", aw, "Bus", f"{bus_lbl} byte address [{aw-1}:0] (from CONFIG.apb_addr_width={aw}); accesses above CSR_ADDR_W return s_apb_pslverr=1."),
+            ("s_apb_pwdata", "input", dw, "Bus", f"{bus_lbl} write data [{dw-1}:0] (from CONFIG.apb_data_width={dw})."),
+        ]
+        if cfg.csr_cpuif == "apb4-flat":
+            apb_defs.extend([
+                ("s_apb_pprot", "input", 3, "Bus", f"APB4 protection attributes ({apb_ctx})."),
+                ("s_apb_pstrb", "input", strb_w, "Bus", f"APB4 write byte strobes [{strb_w-1}:0]."),
+            ])
+        apb_defs.extend([
+            ("s_apb_pready", "output", 1, "Active-High", f"{bus_lbl} transfer ready ({apb_ctx})."),
+            ("s_apb_prdata", "output", dw, "Bus", f"{bus_lbl} read data [{dw-1}:0]; returns 0 on out-of-range access."),
+            ("s_apb_pslverr", "output", 1, "Active-High", f"{bus_lbl} slave error: asserted on unmapped/bad-rw register or upper-address > CSR_ADDR_W OOB access."),
+        ])
+    bus_lbl = {"axi4-lite-flat": "AXI4-Lite", "apb4-flat": "APB4"}.get(cfg.csr_cpuif, "APB3")
     for pname, pdir, pw, pol, usage in apb_defs:
         ports.append(
             TopPortSpec(
@@ -1588,7 +1649,7 @@ def collect_top_ports(crg: AnalyzedCrg) -> list[TopPortSpec]:
                 category="APB",
                 clock_domain=apb_dom,
                 active_polarity=pol,
-                origin="1_Overview[CONFIG].apb_* (PeakRDL APB3 Slave)",
+                origin=f"1_Overview[CONFIG].apb_* / csr_cpuif (PeakRDL {bus_lbl} Slave)",
                 usage=usage,
             )
         )
@@ -1720,6 +1781,14 @@ def collect_top_ports(crg: AnalyzedCrg) -> list[TopPortSpec]:
                     )
                 )
 
+    seen_p: dict[str, TopPortSpec] = {}
+    for p in ports:
+        if p.name in seen_p:
+            raise ValueError(
+                f"{cfg.module_name}: duplicate top-level port '{p.name}' "
+                f"({seen_p[p.name].category} vs {p.category})"
+            )
+        seen_p[p.name] = p
     return ports
 
 
@@ -1834,7 +1903,11 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
         ");",
         "",
         "    // PeakRDL-generated CSR Hardware Interface Structs & Exact Address Width",
-        f"    localparam int CSR_ADDR_W = {mod_csr}_pkg::{mod_csr.upper()}_MIN_ADDR_WIDTH;",
+        *(
+            [f"    localparam int CSR_ADDR_W = {mod_csr}_pkg::{mod_csr.upper()}_MIN_ADDR_WIDTH;"]
+            if cfg.csr_cpuif != "axi4-lite-flat"
+            else []
+        ),
         *hwif_decls,
         "",
         "    // Internal nets",
@@ -2322,51 +2395,133 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
             if not f.is_ro and f.signal_name:
                 lines.append(f"    assign {f.signal_name} = {f.hwif_expr};")
 
-    csr_ports = [
-        f"        .clk           ({apb_clk_eff}),",
-        f"        .arst_n        ({apb_rst_eff}),",
-        "        .s_apb_psel    (csr_psel),",
-        "        .s_apb_penable (s_apb_penable),",
-        "        .s_apb_pwrite  (s_apb_pwrite),",
-        "        .s_apb_paddr   (s_apb_paddr[CSR_ADDR_W-1:0]),",
-        "        .s_apb_pwdata  (s_apb_pwdata),",
-        "        .s_apb_pready  (csr_pready),",
-        "        .s_apb_prdata  (csr_prdata),",
-        "        .s_apb_pslverr (csr_pslverr)",
-    ]
-    if has_hwif_in:
-        csr_ports[-1] += ","
-        csr_ports.append("        .hwif_in       (hwif_in)")
-    if has_hwif_out:
-        csr_ports[-1] += ","
-        csr_ports.append("        .hwif_out      (hwif_out)")
-
-    lines.extend(
-        [
-            "",
-            "    // APB upper-address out-of-bounds guard (prevents 16x/32x register aliasing in 4KB aperture!)",
-            "    logic        apb_addr_oob;",
-            "    logic        csr_psel;",
-            "    logic        csr_pready;",
-            f"    logic [{dw-1:2d}:0] csr_prdata;",
-            "    logic        csr_pslverr;",
-            "    generate",
-            f"        if ({aw} > CSR_ADDR_W) begin : gen_apb_oob_chk",
-            f"            assign apb_addr_oob = |s_apb_paddr[{aw-1}:CSR_ADDR_W];",
-            "        end else begin : gen_apb_no_oob",
-            "            assign apb_addr_oob = 1'b0;",
-            "        end",
-            "    endgenerate",
-            "    assign csr_psel      = s_apb_psel & (~apb_addr_oob);",
-            "    assign s_apb_pready  = apb_addr_oob ? 1'b1 : csr_pready;",
-            "    assign s_apb_prdata  = apb_addr_oob ? '0   : csr_prdata;",
-            "    assign s_apb_pslverr = apb_addr_oob ? (s_apb_psel & s_apb_penable) : csr_pslverr;",
-            "",
-            f"    {mod_csr} u_csr (",
-            *csr_ports,
-            "    );",
+    if cfg.csr_cpuif == "axi4-lite-flat":
+        csr_ports = [
+            f"        .clk            ({apb_clk_eff}),",
+            f"        .arst_n         ({apb_rst_eff}),",
+            "        .s_axil_awready (csr_awready),",
+            "        .s_axil_awvalid (csr_awvalid),",
+            "        .s_axil_awaddr  (s_axil_awaddr),",
+            "        .s_axil_awprot  (s_axil_awprot),",
+            "        .s_axil_wready  (csr_wready),",
+            "        .s_axil_wvalid  (csr_wvalid),",
+            "        .s_axil_wdata   (s_axil_wdata),",
+            "        .s_axil_wstrb   (s_axil_wstrb),",
+            "        .s_axil_bready  (s_axil_bready),",
+            "        .s_axil_bvalid  (s_axil_bvalid),",
+            "        .s_axil_bresp   (s_axil_bresp),",
+            "        .s_axil_arready (csr_arready),",
+            "        .s_axil_arvalid (csr_arvalid),",
+            "        .s_axil_araddr  (s_axil_araddr),",
+            "        .s_axil_arprot  (s_axil_arprot),",
+            "        .s_axil_rready  (s_axil_rready),",
+            "        .s_axil_rvalid  (s_axil_rvalid),",
+            "        .s_axil_rdata   (s_axil_rdata),",
+            "        .s_axil_rresp   (s_axil_rresp)",
         ]
-    )
+        if has_hwif_in:
+            csr_ports[-1] += ","
+            csr_ports.append("        .hwif_in        (hwif_in)")
+        if has_hwif_out:
+            csr_ports[-1] += ","
+            csr_ports.append("        .hwif_out       (hwif_out)")
+
+        lines.extend(
+            [
+                "",
+                f"    // AXI4-Lite full-window ({aw}-bit) CSR decode & SLVERR handled natively by PeakRDL-regblock.",
+                "    // Serialize writes until B-handshake completes so singlepulse _SET/_CLR (hwset/hwclr)",
+                "    // strobes cannot collide with adjacent-cycle partial-byte writes or read-after-write.",
+                "    logic axil_wr_aw_seen_q, axil_wr_w_seen_q, axil_wr_busy_q;",
+                "    logic csr_awready, csr_awvalid, csr_wready, csr_wvalid, csr_arready, csr_arvalid;",
+                "    logic axil_aw_hs, axil_w_hs, axil_wr_fire;",
+                "    assign csr_awvalid    = s_axil_awvalid & (~axil_wr_busy_q) & (~axil_wr_aw_seen_q);",
+                "    assign s_axil_awready = csr_awready    & (~axil_wr_busy_q) & (~axil_wr_aw_seen_q);",
+                "    assign csr_wvalid     = s_axil_wvalid  & (~axil_wr_busy_q) & (~axil_wr_w_seen_q);",
+                "    assign s_axil_wready  = csr_wready     & (~axil_wr_busy_q) & (~axil_wr_w_seen_q);",
+                "    assign csr_arvalid    = s_axil_arvalid & (~axil_wr_busy_q);",
+                "    assign s_axil_arready = csr_arready    & (~axil_wr_busy_q);",
+                "    assign axil_aw_hs     = csr_awvalid & csr_awready;",
+                "    assign axil_w_hs      = csr_wvalid  & csr_wready;",
+                "    assign axil_wr_fire   = (axil_wr_aw_seen_q | axil_aw_hs) & (axil_wr_w_seen_q | axil_w_hs);",
+                f"    always_ff @(posedge {apb_clk_eff} or negedge {apb_rst_eff}) begin",
+                f"        if (!{apb_rst_eff}) begin",
+                "            axil_wr_aw_seen_q <= 1'b0;",
+                "            axil_wr_w_seen_q  <= 1'b0;",
+                "            axil_wr_busy_q    <= 1'b0;",
+                "        end else begin",
+                "            if (axil_wr_fire) begin",
+                "                axil_wr_aw_seen_q <= 1'b0;",
+                "                axil_wr_w_seen_q  <= 1'b0;",
+                "                axil_wr_busy_q    <= 1'b1;",
+                "            end else begin",
+                "                if (axil_aw_hs) axil_wr_aw_seen_q <= 1'b1;",
+                "                if (axil_w_hs)  axil_wr_w_seen_q  <= 1'b1;",
+                "                if (s_axil_bvalid && s_axil_bready) axil_wr_busy_q <= 1'b0;",
+                "            end",
+                "        end",
+                "    end",
+                f"    {mod_csr} u_csr (",
+                *csr_ports,
+                "    );",
+            ]
+        )
+    else:
+        csr_ports = [
+            f"        .clk           ({apb_clk_eff}),",
+            f"        .arst_n        ({apb_rst_eff}),",
+            "        .s_apb_psel    (csr_psel),",
+            "        .s_apb_penable (s_apb_penable),",
+            "        .s_apb_pwrite  (s_apb_pwrite),",
+            *(
+                ["        .s_apb_pprot   (s_apb_pprot),"]
+                if cfg.csr_cpuif == "apb4-flat"
+                else []
+            ),
+            "        .s_apb_paddr   (s_apb_paddr[CSR_ADDR_W-1:0]),",
+            "        .s_apb_pwdata  (s_apb_pwdata),",
+            *(
+                ["        .s_apb_pstrb   (s_apb_pstrb),"]
+                if cfg.csr_cpuif == "apb4-flat"
+                else []
+            ),
+            "        .s_apb_pready  (csr_pready),",
+            "        .s_apb_prdata  (csr_prdata),",
+            "        .s_apb_pslverr (csr_pslverr)",
+        ]
+        if has_hwif_in:
+            csr_ports[-1] += ","
+            csr_ports.append("        .hwif_in       (hwif_in)")
+        if has_hwif_out:
+            csr_ports[-1] += ","
+            csr_ports.append("        .hwif_out      (hwif_out)")
+
+        lines.extend(
+            [
+                "",
+                "    // APB upper-address out-of-bounds guard (prevents 16x/32x register aliasing in 4KB aperture!)",
+                "    logic        apb_addr_oob;",
+                "    logic        csr_psel;",
+                "    logic        csr_pready;",
+                f"    logic [{dw-1:2d}:0] csr_prdata;",
+                "    logic        csr_pslverr;",
+                "    generate",
+                f"        if ({aw} > CSR_ADDR_W) begin : gen_apb_oob_chk",
+                f"            assign apb_addr_oob = |s_apb_paddr[{aw-1}:CSR_ADDR_W];",
+                "        end else begin : gen_apb_no_oob",
+                "            assign apb_addr_oob = 1'b0;",
+                "        end",
+                "    endgenerate",
+                "    assign csr_psel      = s_apb_psel & (~apb_addr_oob);",
+                "    assign s_apb_pready  = apb_addr_oob ? 1'b1 : csr_pready;",
+                "    assign s_apb_prdata  = apb_addr_oob ? '0   : csr_prdata;",
+                "    assign s_apb_pslverr = apb_addr_oob ? (s_apb_psel & s_apb_penable) : csr_pslverr;",
+                "",
+                f"    {mod_csr} u_csr (",
+                *csr_ports,
+                "    );",
+            ]
+        )
 
     # 3) Clock Tree (with ATPG-controllable POR async-reset bypass mux & consistent DFT reset bypass)
     clk_conns: list[tuple[str, str]] = []
@@ -2405,9 +2560,16 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
     div_tx_buf_map_eff = locals().get("div_tx_buf_map", {})
     for sig, _ in ctrl_ins:
         clk_conns.append((sig, div_tx_buf_map_eff.get(sig, sig)))
+    mux_dead_cbc_top = [
+        gclk for cb in crg.cbc_bindings for gclk in cb.gated_clks
+        if gclk in _mux_dead_stat_nodes(crg)
+    ]
     for cb in crg.cbc_bindings:
         for w_en in cb.clk_en_wires:
             clk_conns.append((w_en, w_en))
+    for gclk in mux_dead_cbc_top:
+        _decl(f"clk_en_stat_{gclk}", 1)
+        clk_conns.append((f"clk_en_stat_{gclk}", f"clk_en_stat_{gclk}"))
     for sig, _ in stat_outs:
         clk_conns.append((sig, sig))
     for cname in clk_tree_outs:
@@ -2448,14 +2610,14 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
         rst_conns.append((f.signal_name, f.signal_name))
     for hw in rst_hw_reqs:
         rst_conns.append((hw, hw))
+    mux_dead_cbc_set = set(mux_dead_cbc_top)
     for cb in crg.cbc_bindings:
         for w_en in cb.clk_en_wires:
             rst_conns.append((w_en, w_en))
-        if cfg.enable_clk_en_status:
-            for gclk in cb.gated_clks:
-                gn = crg.clk_nodes_map.get(gclk)
-                if gn is not None and gn.sw_ctrl:
-                    rst_conns.append((f"clk_en_stat_{gclk}", f"clk_en_stat_{gclk}"))
+        for gclk in cb.gated_clks:
+            gn = crg.clk_nodes_map.get(gclk)
+            if (cfg.enable_clk_en_status and gn is not None and gn.sw_ctrl) or gclk in mux_dead_cbc_set:
+                rst_conns.append((f"clk_en_stat_{gclk}", f"clk_en_stat_{gclk}"))
         rst_conns.append((cb.busy_wire, cb.busy_wire))
         rst_conns.append((f"cbc_sw_ack_{cb.rst_node}", f"cbc_sw_ack_{cb.rst_node}"))
     for rname in rst_tree_outs:

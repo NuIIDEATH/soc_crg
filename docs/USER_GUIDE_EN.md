@@ -1,7 +1,7 @@
 # SoC CRG Automation Toolchain (V2.2.2) — User Guide
 
 > **Target Audience**: SoC Architects, RTL/DV Engineers, Synthesis/PnR/STA Backend Engineers, DFT Engineers, CDC/RDC Signoff Engineers, and Embedded Firmware (FW) Engineers.
-> **Core Architecture**: Zero-dependency Python Toolchain + 23-Module Silicon-Hardened `crg_lib` Primitive Library + Open-Source PeakRDL (SystemRDL 2.0).
+> **Core Architecture**: Python Toolchain + [`soc_csr_gen`](https://github.com/NuIIDEATH/soc_csr_gen) (SystemRDL 2.0 & In-Process PeakRDL Backend) + 23-Module Silicon-Hardened `crg_lib` Primitive Library.
 
 ---
 
@@ -12,7 +12,7 @@ Using a **3-Sheet workbook (`.xlsx`)** or **Git-friendly YAML (`.yaml`/`.yml`)**
 | Directory | Key Deliverables | Target Team & Purpose |
 | :--- | :--- | :--- |
 | `specs/` | `<mod>.yaml`, `<mod>.xlsx` | Parsed source snapshots under the output root for one block or inside the full or partial overview directory for stitched designs. |
-| `csr/` | `<mod>_csr.rdl`, `gen_csr.sh`, `soc_crg_top.rdl` | **RTL / DV / FW**: SystemRDL 2.0 CSR definitions (atomic `_SET`/`_CLR` triplets + cold/warm reset separation). Run PeakRDL to generate APB3 RTL, UVM RAL, C Headers, HTML docs, and IP-XACT. |
+| `csr/` | `<mod>_csr.rdl`, `<mod>_csr.xlsx`, `gen_csr.sh`, `soc_crg_top.rdl`, `soc_crg_top.xlsx` | **RTL / DV / FW**: SystemRDL 2.0 & styled CSR Block/Map Excel workbooks emitted via `soc_csr_gen` (supporting `apb3-flat`/`apb4-flat`/`axi4-lite-flat`, optional SoC-managed base addresses, atomic `_SET`/`_CLR`, and cold/warm reset separation). In-process PeakRDL generates RTL, `*_hwif.rpt`, UVM RAL, C Headers, single-file offline HTML docs, and IP-XACT. |
 | `rtl/` | `<mod>.sv`, `<mod>_clk_tree.sv`, `<mod>_rst_tree.sv`, `crg_filelist.f`, `crg_filelist_abs.f` | **RTL / DV / Synthesis**: Synthesizable SystemVerilog-2012 RTL featuring 1-bit toggle CDC handshakes, 4-mode CBC sequencers, phase-aligned divider groups, and DFT bypasses. |
 | `sdc/` | `<mod>.sdc`, `<mod>_sdc_manifest.yaml`, `<mod>_vc_cdc.sdc` | Timing, integration metadata and structural analysis |
 | `constraints/` | `<mod>_dont_touch.tcl`, `<mod>_dft_nonscan.tcl`, `<mod>_dft_crg_case.tcl`, `<mod>_dft_handoff.yaml`, `<mod>_upf_handoff.yaml`, crossing checks and waiver templates | Protect hierarchy and clock anchors, configure CDC/RDC checks, and hand off DFT modes and power domains. |
@@ -41,7 +41,7 @@ python3 tools/crg_gen.py <spec1.xlsx|yaml> [spec2.xlsx|yaml ...] [OPTIONS]
 | `--export-specs` / `--no-export-specs` | On | Export both formats after validation. Check-only mode skips automatic exports. | Explicit format directories still apply with either opt-out. |
 | `--export-yaml <DIR>` | `specs/` | Exports root and recursively loaded child specs before temporary CLI overrides as clean, Git-diff-friendly `.yaml` SSOT files into `<DIR>`. | Edit the workbook for visual convenience, then export YAML to commit into Git for code review. |
 | `--export-xlsx <DIR>` | `specs/` | Recursively exports root and mounted source specs without CLI overrides into formatted 3-Sheet `.xlsx` workbooks with native dropdowns, conditional gray-out, and hidden `_MC`/`_MD` formula engines. | Regenerate polished worksheets from YAML SSOT for cross-team architecture reviews. |
-| `--run-peakrdl` | Off | Automatically invokes `peakrdl` (`csr/gen_csr.sh`) after generating `.rdl` files to produce `*_csr_pkg.sv`, `*_csr.sv`, UVM RAL, C headers, and HTML CSR docs. | Enable in CI or local RTL/DV builds once PeakRDL is installed (`pip install peakrdl peakrdl-regblock peakrdl-uvm peakrdl-cheader peakrdl-html`). |
+| `--run-peakrdl` | Off | Invokes PeakRDL in-process via `soc_csr_gen` after generating `.rdl` files to produce `*_csr_pkg.sv`, `*_csr.sv`, `*_csr_hwif.rpt`, UVM RAL, C headers, single-file offline HTML CSR docs, and IP-XACT. | Enable in CI or local RTL/DV builds after `uv sync` installs `soc_csr_gen`. |
 | `--mux-policy` | `""` | Overrides MUX STA policy: `LOCK_MAX` / `LOCK_FIRST` / `EXPAND` overrides `CONFIG.default_mux_policy` for blank MUX rows; `FORCE_*` overrides **all** MUX rows. | Use `FORCE_LOCK_MAX` for fast early-stage synthesis/STA closure; use `EXPAND` (default) for signoff. |
 | `--check-only` | Off | Runs full single-block and cross-CRG DRC validation without writing files unless a format-specific export directory is supplied. Exits with code `0` on pass, `1` on error. | Ideal for Git pre-commit hooks and CI pull-request gates. |
 | `--json-report` | Off | Emits pure structured JSON (`{"status","errors","warnings"}`) to `stdout` (diagnostic logs go to `stderr`). | Machine-readable feedback for LLM Agents / CI pipelines. |
@@ -82,7 +82,7 @@ Each explicit export directory overrides only that format. A snapshot reflects t
   * `enable_clk_en_status` / `enable_rst_status`: `Y` *(Default)* auto-generates paired 4-byte RO `CLK_EN_STATUS_<SUBSYS>` and `RST_STATUS_<SUBSYS>` registers immediately after each `CLK_EN_<SUBSYS>` / `SW_RST_<SUBSYS>` triplet with 1:1 bit/field/ECO-lock parity (1-cycle settled FF Q-pin in target clock/CBC domain + `crg_cdc_sync` into APB; `RST_STATUS` always reports `1=Deasserted/Running, 0=In Reset`).
   * `export_hw_status`: `Y` *(Default `N`)* exports PMU/GIC hardware status pins (`hw_pll_lock_*`, `hw_cbc_busy_*`, `hw_rst_cause_*`) at the CRG top level.
 * **`[CLK_SOURCES]`**: Root clock inputs (`OSC`, `PLL`, `LOCAL_PLL`, `TOP_IN`, `PAD`, `SCAN`).
-  * `Lock Gate` (`Y`/`N`): For `PLL`/`LOCAL_PLL`, `Y` inserts `crg_pll_gate` (lock-synchronized gating + dead-clock fallback); `N` inserts a lightweight `u_dft_pll_bypass_*` MUX for Stuck-At scan bypass.
+  * `Lock Gate` (`Y`/`N`): Valid for `PLL`/`LOCAL_PLL` (default `Y`) and `PAD` (default `N`). `Y` inserts `crg_pll_gate` (`<src>_lock` port + lock-synchronized gating + `GF_MUX` dead-clock fallback); `N` omits lock gating (PLLs still get `u_dft_pll_bypass_*`, while unlocked `PAD`s are rejected on non-zero `GF_MUX` branches).
   * `Source Pin`: Standalone portable timing uses the named input port. During integration a macro pin is relative to `CRG_BLK_HIER`, which defaults to the parent of `CRG_HIER`. Read newly created roots from `::CRG_INTERNAL_ROOT_CLKS(<prefix><port>)`. Stitched target overrides (blank = default port/CRG pin; `i_clk` = top port; `u_pll/OUT` = macro pin; `CRG_PIN` = force CRG boundary pin).
 * **`[RST_SOURCES]`**: Root reset inputs (`POR`, `WDT`, `SW_GLB`, `EXT`, `DBG`, `TOP_IN`). Non-`POR`/`TOP_IN` sources are automatically recorded by `crg_rst_cause` (cold-POR sticky latch); `WDT`/`DBG` sources also get software mask bits in `RST_MASK`.
 * **`[MODES]`**: Up to 8 Operating Modes / DVFS voltage corners (e.g., `LP`, `NOM`, `TURBO`). `Sub Modes` maps parent modes to child CRG modes (e.g., `cpu=NOM, npu=TURBO`).

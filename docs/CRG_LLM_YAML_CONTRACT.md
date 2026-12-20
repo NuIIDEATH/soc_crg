@@ -30,7 +30,8 @@ Allowed top-level mapping keys:
 | `block_hier` | path | `""` | Container hierarchy inside physical block |
 | `crg_hier` | path | `""` | CRG instance name inside container |
 | `hier_instance` | path | `""` | Combined alias for `block_hier/crg_hier` |
-| `apb_base_addr` | hex/int | `"0x0000_0000"` | APB base aligned to 2^apb_addr_width bytes |
+| `apb_base_addr` | hex/int (optional) | `""` (`"0x0000_0000"`) | CSR base aligned to 2^apb_addr_width bytes; omit to delegate global base allocation to top-level `soc_csr_gen` Map |
+| `csr_cpuif` | enum | `"apb3-flat"` | `apb3-flat` \| `apb4-flat` \| `axi4-lite-flat` (CSR slave bus interface) |
 | `apb_addr_width` | int `8..20` | `12` | APB address width |
 | `apb_data_width` | `32` | `32` | Fixed 32-bit APB CSR data width |
 | `apb_clk_name` | identifier | `"clk_apb"` | APB CSR clock (node or source) |
@@ -57,7 +58,7 @@ Allowed top-level mapping keys:
 ### `clk_sources[]`
 - Allowed keys: `name`, `src_type`, `freq_mhz_max`, `duty_cycle`, `async_group`, `from_crg`, `src_signal`, `ref_clk`, `has_lock`, `source_pin`, `description`
 - `src_type`: `OSC` | `PLL` | `LOCAL_PLL` | `TOP_IN` | `PAD` | `SCAN`
-- `from_crg` / `src_signal`: **only** valid for `TOP_IN`. `ref_clk` / `has_lock`: **only** valid for `PLL` | `LOCAL_PLL`.
+- `from_crg` / `src_signal`: **only** valid for `TOP_IN`. `ref_clk`: **only** valid for `PLL` | `LOCAL_PLL`. `has_lock`: valid for `PLL` | `LOCAL_PLL` (default `true`) and `PAD` (default `false`; required `true` if feeding a `GF_MUX` non-zero branch).
 
 ### `rst_sources[]`
 - Allowed keys: `name`, `src_type`, `active_low`, `from_crg`, `src_signal`, `description`

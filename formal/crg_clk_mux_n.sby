@@ -1,0 +1,34 @@
+[tasks]
+bmc
+prove
+induct
+cover
+[options]
+bmc: mode bmc
+prove: mode prove
+induct: mode prove
+cover: mode cover
+multiclock on
+depth 40
+prove: aigsmt z3
+[engines]
+bmc: smtbmc z3
+cover: smtbmc z3
+prove: abc pdr
+induct: smtbmc z3
+[script]
+induct: verilog_defines -DRECOVERY_ONLY
+read -formal -sv -DSYNTHESIS -DCRG_FORMAL -DCHECK_clk_mux_n crg_clk_mux_n.sv crg_rst_sync.sv crg_cdc_sync.sv crg_icg.sv crg_clk_and2.sv crg_clk_or2.sv crg_dft_clk_mux.sv crg_dft_rst_mux.sv crg_rst_and2.sv properties.sv
+prep -top properties
+[files]
+properties.sv
+../crg_lib/crg_lib_defines.svh
+../crg_lib/crg_clk_mux_n.sv
+../crg_lib/crg_rst_sync.sv
+../crg_lib/crg_cdc_sync.sv
+../crg_lib/crg_icg.sv
+../crg_lib/crg_clk_and2.sv
+../crg_lib/crg_clk_or2.sv
+../crg_lib/crg_dft_clk_mux.sv
+../crg_lib/crg_dft_rst_mux.sv
+../crg_lib/crg_rst_and2.sv

@@ -263,7 +263,9 @@ def stitch_soc_crgs(crgs: list[AnalyzedCrg], *, entry_crg_id: str = "") -> Stitc
                 (r.name, r.offset, r.cold_reset, r.has_set_clr, tuple((f.kind, f.swmod, f.singlepulse, f.field_name, f.lsb, f.msb, f.reset_val) for f in r.fields))
                 for r in ac.registers
             ),
+            cfg_i.csr_cpuif,
             cfg_i.apb_addr_width,
+            cfg_i.apb_data_width,
             cfg_i.occ_capture_pulses,
             cfg_i.cbc_pre_cycles,
             cfg_i.cbc_hold_cycles,
@@ -311,16 +313,17 @@ def stitch_soc_crgs(crgs: list[AnalyzedCrg], *, entry_crg_id: str = "") -> Stitc
         else:
             seen_by_rtl_mod[rtl_mod] = c
         warnings.extend(c.warnings)
-        try:
-            base = int(c.spec.config.apb_base_addr.replace("_", ""), 0)
-            size = 1 << c.spec.config.apb_addr_width
-            if base % size:
-                errors.append(f"{m}: APB base must be aligned to {size} bytes")
-            apb_windows.append((base, base + size, m))
-        except ValueError:
-            pass
+        if c.spec.config.apb_base_addr_explicit:
+            try:
+                base = int(c.spec.config.apb_base_addr.replace("_", ""), 0)
+                size = 1 << c.spec.config.apb_addr_width
+                if base % size:
+                    errors.append(f"{m}: APB base must be aligned to {size} bytes")
+                apb_windows.append((base, base + size, m))
+            except ValueError:
+                pass
 
-    # Cross-CRG APB base-address aperture overlap DRC
+    # Cross-CRG APB base-address aperture overlap DRC (only across explicit base addresses)
     apb_windows.sort()
     for i in range(len(apb_windows) - 1):
         b0, e0, m0 = apb_windows[i]
@@ -329,6 +332,21 @@ def stitch_soc_crgs(crgs: list[AnalyzedCrg], *, entry_crg_id: str = "") -> Stitc
             errors.append(
                 f"Cross-CRG APB Overlap: '{m0}' [0x{b0:08X}..0x{e0-1:08X}] overlaps "
                 f"'{m1}' [0x{b1:08X}..0x{e1-1:08X}]"
+            )
+
+    # Auto-assign non-overlapping window-aligned placeholder bases for CRGs with omitted apb_base_addr
+    # (delegated to top-level SoC Map in soc_csr_gen) so soc_crg_top.rdl/.xlsx stays valid.
+    unassigned = [c for c in initial if not c.spec.config.apb_base_addr_explicit]
+    if unassigned:
+        cursor = max((e for _, e, _ in apb_windows), default=0)
+        for c in unassigned:
+            size = 1 << c.spec.config.apb_addr_width
+            aligned = ((cursor + size - 1) // size) * size
+            c.spec.config.apb_base_addr = f"0x{aligned:08X}"
+            cursor = aligned + size
+            warnings.append(
+                f"{c.spec.config.crg_id}: apb_base_addr omitted (SoC-managed); "
+                f"assigned placeholder {c.spec.config.apb_base_addr} in aggregated CSR map."
             )
 
     clk_providers: dict[str, list[AnalyzedCrg]] = {}

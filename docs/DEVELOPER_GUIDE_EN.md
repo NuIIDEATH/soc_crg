@@ -1,7 +1,7 @@
 # SoC CRG Automation Toolchain (V2.2.2) — Developer Architecture & Extension Guide
 
 > **Target Audience**: Toolchain Maintainers, CAD/EDA Automation Engineers, and RTL/STA/DFT/CDC Architects performing foundry porting or custom extensions.
-> **Design Principles**: **100% Zero-Dependency Python** (standard library only, air-gapped EDA server ready) + **23-Module Silicon-Hardened `crg_lib`** + **Open-Source PeakRDL**.
+> **Design Principles**: Standard-library core for topology/RTL/SDC/constraints + [`soc_csr_gen`](https://github.com/NuIIDEATH/soc_csr_gen) (`csr-gen`) for SystemRDL 2.0 & in-process PeakRDL compilation + **23-Module Silicon-Hardened `crg_lib`**.
 
 ---
 
@@ -22,7 +22,7 @@
 │       ├── schema.py              # Strongly-typed IR, XLSX/YAML parsers, channel lowering, recursive [SUB_CRGS]
 │       ├── graph.py               # Single-CRG DAG topo-sort, freq propagation, CBC/SyncDiv binding, Mode solver, CSR alloc & DRC
 │       ├── soc_stitch.py          # Multi-CRG stitching, signal-level bidirectional DAG topo-sort, clk_obs_out cascade, LCA paths, Sub Modes re-solve & global DFT/APB DRC
-│       ├── gen_rdl.py             # SystemRDL 2.0 (.rdl) & PeakRDL build script generator
+│       ├── gen_rdl.py             # CSR IR adapter delegating SystemRDL 2.0 & in-process PeakRDL exports to soc_csr_gen
 │       ├── gen_rtl.py             # SystemVerilog-2012 RTL generator (clk_tree / rst_tree / top / filelist + collect_top_ports SSOT)
 │       ├── script_io.py           # SOURCE_DATE_EPOCH
 │       ├── gen_sdc.py             # SDC 2.2, YAML manifest, DFT Tcl

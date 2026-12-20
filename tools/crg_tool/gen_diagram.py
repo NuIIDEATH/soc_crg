@@ -173,6 +173,7 @@ class LayoutGraph:
     sync_boxes: list[SyncGroupBox] = field(default_factory=list)
     dvfs_modes: list[dict[str, Any]] = field(default_factory=list)
     active_mode_banner: str = ""
+    csr_map: dict[str, Any] = field(default_factory=dict)
 
 
 def _build_layout(
@@ -1214,6 +1215,8 @@ def _render_interactive_html(lg: LayoutGraph) -> str:
     svg_markup = _render_svg(lg)
     nodes_meta = {nid: n.meta for nid, n in lg.nodes.items()}
     edges_json = json.dumps([[e.src, e.dst] for e in lg.edges])
+    if lg.csr_map:
+        nodes_meta["$csr"] = lg.csr_map
     meta_json = json.dumps(nodes_meta, ensure_ascii=False)
     modes_json = json.dumps(lg.dvfs_modes, ensure_ascii=False)
     subsystems = [lane.subsystem for lane in lg.lanes if lane.subsystem != "SOURCES"]
@@ -3460,7 +3463,13 @@ def _write_layout_bundle(lg: LayoutGraph, out_dir: Path, base_name: str) -> list
 def write_diagram_files(crg: AnalyzedCrg, out_dir: Path) -> list[Path]:
     mod = crg.spec.config.module_name
     written: list[Path] = []
-    written.extend(_write_layout_bundle(_build_single_clock_layout(crg), out_dir, f"{mod}_clock_tree"))
+    clock_layout = _build_single_clock_layout(crg)
+    clock_layout.csr_map = {
+        r.name: {"offset": r.offset, "reset": r.reset_value, "atomic": r.has_set_clr,
+                 "fields": {f.field_name: [f.msb, f.lsb, f.reset_val] for f in r.fields}}
+        for r in crg.registers
+    }
+    written.extend(_write_layout_bundle(clock_layout, out_dir, f"{mod}_clock_tree"))
     written.extend(_write_layout_bundle(_build_single_reset_layout(crg), out_dir, f"{mod}_reset_tree"))
     for rm in crg.resolved_modes:
         p_mode = out_dir / f"{mod}_clock_tree_mode_{rm.mode.name.lower()}.svg"

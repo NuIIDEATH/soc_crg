@@ -1,0 +1,83 @@
+// One formal step per half reference cycle. Inputs are unconstrained unless noted.
+module properties;
+    reg clk = 0;
+    reg [5:0] age = 0;
+    always @($global_clock) begin
+        clk <= !clk;
+        if (age != 63) age <= age+1;
+    end
+    wire rst_n = age >= 3;
+
+`ifdef CHECK_clk_mux_n
+    (* anyseq *) reg [1:0] other;
+    (* anyseq *) reg [2:0] request;
+    (* anyseq *) reg [1:0] dead;
+    wire [2:0] active;
+    crg_clk_mux_n #(.NUM_CLK(3)) dut (
+        .clk_in({other,clk}), .rst_n(rst_n), .sel_1hot(request), .clk_dead_clr({dead,1'b0}),
+        .scan_mode(1'b0), .atspeed_mode(1'b0), .dft_rst_bypass(1'b0),
+        .dft_rst_n(1'b1), .active_sel(active));
+    reg [23:0] unavailable = 0;
+    always @($global_clock) begin
+        assume ($onehot(request));
+        unavailable <= {unavailable[22:0],rst_n && (&dead)};
+        if (&unavailable) assert (active == 1);
+`ifndef RECOVERY_ONLY
+        if (rst_n) assert ($onehot0(active));
+`endif
+        cover (active == 4 && rst_n);
+        cover (&unavailable && active == 1);
+    end
+`endif
+`ifdef CHECK_cbc
+    (* anyseq *) reg parent, req;
+    (* anyseq *) reg [2:0] sw, hw;
+    wire target = parent && req;
+    reg [4:0] stable = 0;
+    always @($global_clock)
+        if (!rst_n || target != $past(target)) stable <= 0;
+        else if (stable < 30) stable <= stable + 1;
+    for (genvar i=0;i<2;i++) begin
+        wire [2:0] en;
+        wire released, busy, ack;
+        crg_cbc #(.SYNC_RST_IP(i!=0),.NUM_CLKS(3)) dut (
+            .clk_parent(clk), .por_rst_n(rst_n), .rst_req_n(req), .parent_rst_n(parent),
+            .sw_clk_en(sw), .hw_clk_req(hw), .dft_scan_mode(1'b0), .dft_cg_en(1'b0),
+            .dft_rst_bypass(1'b0), .dft_rst_n(1'b1), .clk_en_out(en),
+            .rst_out_n(released), .cbc_busy(busy), .sw_req_ack(ack));
+        always @($global_clock) begin
+            if (rst_n && i==0 && $changed(released)) assert (!en);
+            if (stable>=30 && target==$past(target)) begin
+                assert (!busy && released==target && ack==target);
+                if (!target) assert (!en);
+            end
+            cover (stable==30 && released);
+        end
+    end
+`endif
+`ifdef CHECK_sync_div_grp
+    (* anyseq *) reg [15:0] ratio;
+    (* anyseq *) reg [3:0] sw, hw;
+    (* anyseq *) reg toggle;
+    for (genvar i=0;i<2;i++) begin
+        wire [3:0] enabled, out_clk;
+        crg_sync_div_grp #(.NUM_CH(4),.DIV_W(4),.MODE_ICG(i!=0)) dut (
+            .clk_in(clk), .rst_n(rst_n), .div_ratios(ratio), .sync_upd_tgl(toggle),
+            .sw_clk_en(sw), .hw_clk_req(hw), .scan_mode(1'b0), .atspeed_mode(1'b0),
+            .scan_en(1'b0), .dft_cg_en(1'b0), .dft_rst_bypass(1'b0), .dft_rst_n(1'b1),
+            .clk_en_stat(enabled), .clk_out(out_clk));
+        always @($global_clock) begin
+            if (clk && rst_n) assert ((out_clk & ~enabled)==0);
+            cover (rst_n && !enabled);
+        end
+    end
+`endif
+`ifdef CHECK_occ
+    (* anyseq *) reg scan, se, si;
+    always @($global_clock) if (!rst_n) assume (!scan && se);
+    crg_occ #(.CAPTURE_PULSES(4)) dut (
+        .fast_clk(clk), .scan_clk(scan), .rst_n(rst_n), .scan_mode(1'b1), .atpg_mode(1'b1),
+        .atspeed_mode(1'b1), .occ_bypass(1'b0), .scan_en(se), .occ_si(si),
+        .dft_rst_bypass(1'b0), .dft_rst_n(1'b1));
+`endif
+endmodule

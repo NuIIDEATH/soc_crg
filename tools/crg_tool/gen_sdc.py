@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .script_io import write_script
-from .graph import AnalyzedCrg, ResolvedMode
+from .graph import AnalyzedCrg, ResolvedMode, gf_mux_dead_clr_sources
 from .soc_stitch import StitchedSoc
 
 
@@ -785,11 +785,16 @@ def _cdc_paths(crg: AnalyzedCrg, hp: str, clocks: dict[str, list[_SdcLineage]],
                 ch = f"{inst}/gen_gf_n/gen_ch[{i}]"
                 ctrl = ch + ("/gen_chi_ctrl" if i else "/gen_ch0_ctrl")
                 if n.sw_ctrl:
-                    sync(apb, dst, ctrl + ("/u_sync_sel_match" if i else "/u_sync_sel_ch0"), not i)
+                    sync(n.parents[0] if i else apb, dst, ctrl + ("/u_sync_sel_match" if i else "/u_sync_sel_ch0"), not i)
                 if not i:
                     for source in n.parents[1:]:
-                        if source in locked:
-                            sync(source, dst, ctrl + "/u_sync_dead_ch0", True)
+                        for _, launch_clk in gf_mux_dead_clr_sources(crg, source):
+                            if launch_clk is not None:
+                                sync(launch_clk, dst, ctrl + "/u_sync_dead_ch0", True)
+                else:
+                    for _, launch_clk in gf_mux_dead_clr_sources(crg, dst):
+                        if launch_clk is not None and launch_clk != dst:
+                            sync(launch_clk, dst, ctrl + "/u_sync_dead_i", False)
                 for other in n.parents:
                     if other != dst:
                         sync(other, dst, ch + "/u_sync_en_vec", len(n.parents) > 2)

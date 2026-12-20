@@ -72,12 +72,27 @@ def _diff_sdc_clocks(
             non_breaking.append(f"sdc_clocks: added clock '{label}' ({nc.get('freq_mhz_max')} MHz)")
 
 
+_CPUIF_ALIASES = {
+    "apb3": "apb3-flat",
+    "apb3-flat": "apb3-flat",
+    "apb4": "apb4-flat",
+    "apb4-flat": "apb4-flat",
+    "axi4-lite": "axi4-lite-flat",
+    "axi4-lite-flat": "axi4-lite-flat",
+    "axil": "axi4-lite-flat",
+    "axil-flat": "axi4-lite-flat",
+}
+
+
 def _normalized(key, value):
     if key in {"apb_base_addr", "offset"}:
         try:
             return int(str(value).replace("_", ""), 0)
         except ValueError:
             pass
+    if key == "csr_cpuif":
+        s = str(value or "apb3-flat").strip().lower()
+        return _CPUIF_ALIASES.get(s, s)
     return str(value)
 
 
@@ -89,11 +104,26 @@ def _diff_block_ir(old_ir: dict[str, Any], new_ir: dict[str, Any]) -> tuple[list
     ocfg = old_ir.get("config") or {}
     ncfg = new_ir.get("config") or {}
     if isinstance(ocfg, dict) and isinstance(ncfg, dict):
-        for ck in ("apb_base_addr", "apb_addr_width", "apb_data_width", "module_name", "hier_instance",
+        for ck in ("apb_base_addr", "apb_addr_width", "apb_data_width", "csr_cpuif", "module_name", "hier_instance",
                    "apb_clk_name", "apb_rst_name", "por_rst_name", "dft_occ_mode", "cdc_sync_stages",
                    "cdc_constraint_mode", "cdc_default_max_delay", "cdc_sync_margin", "cdc_target_flow"):
-            if ck in ocfg and ck in ncfg and _normalized(ck, ocfg[ck]) != _normalized(ck, ncfg[ck]):
+            if ck == "csr_cpuif":
+                ov = _normalized(ck, ocfg.get(ck, "apb3-flat"))
+                nv = _normalized(ck, ncfg.get(ck, "apb3-flat"))
+                if ov != nv:
+                    breaking.append(f"config: 'csr_cpuif' changed ({ov} -> {nv})")
+            elif ck in ocfg and ck in ncfg and _normalized(ck, ocfg[ck]) != _normalized(ck, ncfg[ck]):
                 breaking.append(f"config: '{ck}' changed ({ocfg[ck]} -> {ncfg[ck]})")
+        old_exp = bool(ocfg.get("apb_base_addr_explicit", True))
+        new_exp = bool(ncfg.get("apb_base_addr_explicit", True))
+        if old_exp != new_exp:
+            o_own = "explicit" if old_exp else "SoC-managed"
+            n_own = "explicit" if new_exp else "SoC-managed"
+            msg = f"config: 'apb_base_addr' ownership changed ({o_own} -> {n_own})"
+            if old_exp and not new_exp:
+                breaking.append(msg + " — removes unconditional C header instance macro")
+            else:
+                non_breaking.append(msg)
 
     for section, key in (("rst_nodes", "name"), ("cbc_bindings", "rst_node"), ("sync_div_groups", "group_name")):
         current = {row[key]: row for row in new_ir.get(section, [])}
@@ -307,9 +337,24 @@ def _diff_soc_full_ir(old_ir: dict[str, Any], new_ir: dict[str, Any]) -> tuple[l
             breaking.append(f"instances: CRG instance '{iname}' removed")
             continue
         ni = new_inst[iname]
-        for fk in ("apb_base_addr", "apb_addr_width", "hier_instance", "rtl_module"):
-            if _normalized(fk, oi.get(fk, "")) != _normalized(fk, ni.get(fk, "")):
+        for fk in ("apb_base_addr", "apb_addr_width", "csr_cpuif", "hier_instance", "rtl_module"):
+            if fk == "csr_cpuif":
+                ov = _normalized(fk, oi.get(fk, "apb3-flat"))
+                nv = _normalized(fk, ni.get(fk, "apb3-flat"))
+                if ov != nv:
+                    breaking.append(f"instances: '{iname}' csr_cpuif changed ({ov} -> {nv})")
+            elif _normalized(fk, oi.get(fk, "")) != _normalized(fk, ni.get(fk, "")):
                 breaking.append(f"instances: '{iname}' {fk} changed ({oi.get(fk)} -> {ni.get(fk)})")
+        old_iexp = bool(oi.get("apb_base_addr_explicit", True))
+        new_iexp = bool(ni.get("apb_base_addr_explicit", True))
+        if old_iexp != new_iexp:
+            o_own = "explicit" if old_iexp else "SoC-managed"
+            n_own = "explicit" if new_iexp else "SoC-managed"
+            msg = f"instances: '{iname}' apb_base_addr ownership changed ({o_own} -> {n_own})"
+            if old_iexp and not new_iexp:
+                breaking.append(msg + " — removes unconditional C header instance macro")
+            else:
+                non_breaking.append(msg)
     for iname, ni in new_inst.items():
         if iname not in old_inst:
             non_breaking.append(f"instances: added CRG instance '{iname}' (@ {ni.get('apb_base_addr')})")

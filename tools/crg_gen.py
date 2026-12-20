@@ -383,7 +383,7 @@ def main(argv: list[str] | None = None) -> int:
           print("[OK] Standalone DRC passed with 0 errors." if len(analyzed) == 1 else "[OK] Cross-CRG DRC passed with 0 errors.")
       return 0
 
-    except (FileNotFoundError, SpecValidationError, ValueError, subprocess.CalledProcessError) as exc:
+    except (FileNotFoundError, SpecValidationError, ValueError, RuntimeError, OSError, subprocess.CalledProcessError) as exc:
         err_list = list(exc.errors) if isinstance(exc, SpecValidationError) else [str(exc)]
         if args.json_report:
             print(json.dumps({"status": "error", "errors": err_list, "warnings": collected_warnings}, indent=2))

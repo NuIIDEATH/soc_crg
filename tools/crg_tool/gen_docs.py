@@ -25,8 +25,8 @@ def generate_markdown_report(crg: AnalyzedCrg, *, legacy_sdc=False) -> str:
     lines: list[str] = [
         f"# {cfg.module_name.upper()} — CRG Architecture Specification",
         "",
-        f"> Role: **{cfg.crg_role}** | Subsystem: **{cfg.subsys_name}** | Hier: `{cfg.hier_instance}` | APB Base: `{cfg.apb_base_addr}`",
-        f"> CSR Backend: **Open-Source PeakRDL (SystemRDL 2.0)** -> `csr/{cfg.module_name}_csr.rdl` (Atomic SET/CLR)",
+        f"> Role: **{cfg.crg_role}** | Subsystem: **{cfg.subsys_name}** | Hier: `{cfg.hier_instance}` | CSR Bus: `{cfg.csr_cpuif}` | Base: `{cfg.apb_base_addr}`{' (SoC-managed)' if not cfg.apb_base_addr_explicit else ''}",
+        f"> CSR Backend: **soc_csr_gen + PeakRDL (SystemRDL 2.0)** -> `csr/{cfg.module_name}_csr.rdl` & `csr/{cfg.module_name}_csr.xlsx` (Atomic SET/CLR)",
         "",
         "## Summary",
         "",
@@ -40,12 +40,13 @@ def generate_markdown_report(crg: AnalyzedCrg, *, legacy_sdc=False) -> str:
 
     # Top-Level Interface Specification (SSOT from gen_rtl.collect_top_ports)
     top_ports = collect_top_ports(crg)
+    bus_lbl = {"axi4-lite-flat": "AXI4-Lite", "apb4-flat": "APB4"}.get(cfg.csr_cpuif, "APB3")
     cat_titles = [
         ("CLOCK_IN", "### Clock Inputs"),
         ("RESET_IN", "### Reset Inputs"),
         ("DFT", "### DFT & Scan Interface"),
         ("HW_CG", "### HW Auto-CG Requests"),
-        ("APB", "### APB3 CSR Slave"),
+        ("APB", f"### {bus_lbl} CSR Slave"),
         ("CLOCK_OUT", "### Exported Clock & Debug Outputs"),
         ("RESET_OUT", "### Exported Reset Outputs"),
         ("HW_STATUS", "### Exported Hardware Status Pins (PMU / GIC)"),
@@ -528,6 +529,8 @@ def analyzed_crg_to_ir_dict(crg: AnalyzedCrg) -> dict[str, Any]:
             "subsys_name": cfg.subsys_name,
             "hier_instance": cfg.hier_instance,
             "apb_base_addr": cfg.apb_base_addr,
+            "apb_base_addr_explicit": cfg.apb_base_addr_explicit,
+            "csr_cpuif": cfg.csr_cpuif,
             "apb_addr_width": cfg.apb_addr_width,
             "apb_data_width": cfg.apb_data_width,
             "apb_clk_name": cfg.apb_clk_name,
@@ -753,6 +756,8 @@ def stitched_soc_to_ir_dict(soc: StitchedSoc) -> dict[str, Any]:
                 "subsys_name": c.spec.config.subsys_name,
                 "hier_instance": c.spec.config.hier_instance,
                 "apb_base_addr": c.spec.config.apb_base_addr,
+                "apb_base_addr_explicit": c.spec.config.apb_base_addr_explicit,
+                "csr_cpuif": c.spec.config.csr_cpuif,
                 "apb_addr_width": c.spec.config.apb_addr_width,
                 "clk_count": len(c.spec.clk_nodes),
                 "rst_count": len(c.spec.rst_nodes),
@@ -1029,19 +1034,20 @@ def generate_full_soc_overview_md(soc: StitchedSoc, *, legacy_sdc=False) -> str:
             "",
             "- **Chip-Level DFT Broadcast**: Connect chip-level DFT controller pins (`dft_scan_mode`, `dft_atpg_mode`, `dft_atspeed_mode`, `dft_scan_en`, `dft_cg_en`, `dft_occ_bypass`, `dft_pll_bypass`, `dft_rst_bypass`, `dft_rst_n`, `dft_scan_clk`) in parallel to every CRG instance below.",
             *occ_chain_lines,
-            "- **APB3 Address Decoding**: Each CRG exposes a dedicated `s_apb_*` slave window sized to `2^apb_addr_width` bytes; upper unmapped offsets within the window return `s_apb_pslverr=1`.",
+            "- **CSR Slave Address Decoding**: Each CRG exposes a dedicated slave window (`s_apb_*` for APB3/APB4 or `s_axil_*` for AXI4-Lite) sized to `2^apb_addr_width` bytes; unmapped upper offsets return `pslverr=1` / `SLVERR`. Global base addresses may be managed here or delegated to an upper-level `soc_csr_gen` Map sheet (`soc_crg_top.xlsx`).",
             "",
-            "| CRG Instance | RTL Module | Hier Instance | APB Base | APB End | Addr Width | APB Clock / Reset |",
-            "| :--- | :--- | :--- | :--- | :--- | ---: | :--- |",
+            "| CRG Instance | RTL Module | Hier Instance | CSR Bus | Base Addr | End Addr | Addr Width | CSR Clock / Reset |",
+            "| :--- | :--- | :--- | :--- | :--- | :--- | ---: | :--- |",
         ]
     )
     for c in soc.crgs:
         cfg = c.spec.config
         base_int = int(cfg.apb_base_addr.replace("_", ""), 0)
         end_int = base_int + (1 << cfg.apb_addr_width) - 1
+        base_tag = f"`0x{base_int:08X}`" if cfg.apb_base_addr_explicit else f"`0x{base_int:08X}` *(SoC-managed)*"
         lines.append(
             f"| `{cfg.crg_id}` | `{cfg.module_name}` | `{cfg.hier_instance}` | "
-            f"`0x{base_int:08X}` | `0x{end_int:08X}` | {cfg.apb_addr_width}b | "
+            f"`{cfg.csr_cpuif}` | {base_tag} | `0x{end_int:08X}` | {cfg.apb_addr_width}b | "
             f"`{cfg.apb_clk_name}` / `{cfg.apb_rst_name}` |"
         )
 

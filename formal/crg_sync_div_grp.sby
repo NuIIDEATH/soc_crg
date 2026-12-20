@@ -1,0 +1,27 @@
+[tasks]
+bmc
+prove
+cover
+[options]
+bmc: mode bmc
+prove: mode prove
+cover: mode cover
+multiclock on
+depth 40
+[engines]
+smtbmc z3
+[script]
+read -formal -sv -DSYNTHESIS -DCRG_FORMAL -DCHECK_sync_div_grp crg_sync_div_grp.sv crg_rst_sync.sv crg_cdc_sync.sv crg_icg.sv crg_clk_and2.sv crg_clk_or2.sv crg_dft_clk_mux.sv crg_dft_rst_mux.sv crg_rst_and2.sv properties.sv
+prep -top properties
+[files]
+properties.sv
+../crg_lib/crg_lib_defines.svh
+../crg_lib/crg_sync_div_grp.sv
+../crg_lib/crg_rst_sync.sv
+../crg_lib/crg_cdc_sync.sv
+../crg_lib/crg_icg.sv
+../crg_lib/crg_clk_and2.sv
+../crg_lib/crg_clk_or2.sv
+../crg_lib/crg_dft_clk_mux.sv
+../crg_lib/crg_dft_rst_mux.sv
+../crg_lib/crg_rst_and2.sv

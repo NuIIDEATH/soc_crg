@@ -1,7 +1,7 @@
 # SoC CRG 自动化工具链（V2.2.2）详细用户使用手册
 
 > **适用对象**：SoC 架构师、RTL/DV 工程师、综合/PnR/STA 后端工程师、DFT 工程师、CDC/RDC 签核工程师、嵌入式固件（FW）工程师。
-> **核心架构**：零外部依赖 Python 工具链 + 23 模块硅片级 `crg_lib` 原语库 + Open-Source PeakRDL（SystemRDL 2.0）。
+> **核心架构**：Python 工具链 + [`soc_csr_gen`](https://github.com/NuIIDEATH/soc_csr_gen)（SystemRDL 2.0 / 进程内 PeakRDL 后端）+ 23 模块硅片级 `crg_lib` 原语库。
 
 ---
 
@@ -12,7 +12,7 @@
 | 目录 | 核心产出文件 | 目标团队与用途 |
 | :--- | :--- | :--- |
 | `specs/` | `<mod>.yaml`、`<mod>.xlsx` | 单块位于输出根目录下，全芯片位于 `soc_overview/specs/`，局部拼接位于 `<scope>_overview/specs/`。每份源规格导出一对文件。 |
-| `csr/` | `<mod>_csr.rdl`、`gen_csr.sh`、`soc_crg_top.rdl` | **RTL / DV / FW**：SystemRDL 2.0 寄存器描述（支持原子 `_SET`/`_CLR` 与冷/暖复位分离），经 PeakRDL 生成 APB3 RTL、UVM RAL、C Header、HTML、IP-XACT |
+| `csr/` | `<mod>_csr.rdl`、`<mod>_csr.xlsx`、`gen_csr.sh`、`soc_crg_top.rdl`、`soc_crg_top.xlsx` | **RTL / DV / FW**：由 `soc_csr_gen` 生成 SystemRDL 2.0 与可视化 CSR Block/Map Excel，支持 `apb3-flat`/`apb4-flat`/`axi4-lite-flat`、可选外移基地址、原子 `_SET`/`_CLR` 与冷/暖复位分离，经进程内 PeakRDL 生成 RTL、`*_hwif.rpt`、UVM RAL、C Header、单文件离线 HTML 与 IP-XACT |
 | `rtl/` | `<mod>.sv`、`<mod>_clk_tree.sv`、`<mod>_rst_tree.sv`、`crg_filelist.f`, `crg_filelist_abs.f` | **RTL / DV / 综合**：SystemVerilog-2012 可综合 RTL（含 1-bit Toggle CDC 握手、4 态 CBC、相对齐分频组、DFT 旁路） |
 | `sdc/` | `<mod>.sdc`、`<mod>_sdc_manifest.yaml`、`<mod>_vc_cdc.sdc` | 时序约束、集成清单和独立结构检查视图 |
 | `constraints/` | `<mod>_dont_touch.tcl`、`<mod>_dft_nonscan.tcl`、`<mod>_dft_crg_case.tcl`、`<mod>_dft_handoff.yaml`、`<mod>_upf_handoff.yaml`、跨域检查脚本和豁免模板 | 保护层次与时钟锚点，配置 CDC/RDC 检查，提供 DFT 模式和电源域交接清单 |
@@ -41,7 +41,7 @@ python3 tools/crg_gen.py <spec1.xlsx|yaml> [spec2.xlsx|yaml ...] [OPTIONS]
 | `--export-specs` / `--no-export-specs` | 开启 | 校验后默认导出两种格式。`--check-only` 跳过自动导出。 | 关闭后仍可显式指定任一格式的目录。 |
 | `--export-yaml <DIR>` | `specs/` | 校验通过后，将根规格与递归加载的子表导出为 Git 友好的 `.yaml` SSOT 文件到指定目录。 | 架构师用工作簿编辑后，导出 YAML 提交 Git 做 Code Review 与 Diff |
 | `--export-xlsx <DIR>` | `specs/` | 按源文件递归导出根规格及挂载的子规格，保留原始配置并更新挂载文件名。临时命令行覆盖不写回工作簿。 | 从 YAML SSOT 重新生成工作簿，供其他团队评审或填写 |
-| `--run-peakrdl` | 关闭 | 生成 `.rdl` 后自动调用环境中的 `peakrdl`（自动搜寻 `PATH`、当前 Python 环境及仓库 `.venv/bin`），直接产出 `*_csr.sv`、UVM RAL、C Header 和 HTML 文档。 | 本地或 CI 已安装 `peakrdl` 时强烈推荐开启，一步出齐完整可编译 RTL |
+| `--run-peakrdl` | 关闭 | 通过 `soc_csr_gen` 在进程内调用 PeakRDL 编译器，直接产出 `*_csr_pkg.sv`、`*_csr.sv`、`*_csr_hwif.rpt`、UVM RAL、C Header、单文件离线交互式 HTML 与 IP-XACT。 | 本地或 CI 已通过 `uv sync` 安装 `soc_csr_gen` 时强烈推荐开启，一步出齐完整可编译 RTL |
 | `--mux-policy <POL>` | 空（按表内配置） | 全局覆盖 MUX 的 STA 约束策略：<br>• `LOCK_MAX` / `LOCK_FIRST` / `EXPAND`：仅覆盖 `MUX Policy` 留空的 MUX 行（等价于覆盖 `CONFIG.default_mux_policy`）。<br>• `FORCE_LOCK_MAX` / `FORCE_LOCK_FIRST` / `FORCE_EXPAND`：**强制覆盖所有 MUX 行**（忽略表内单行设置）。 | 综合/PnR 阶段若希望收敛时钟数量，可用 `--mux-policy LOCK_MAX`；全场景签核用默认 `EXPAND` |
 | `--check-only` | 关闭 | 仅执行解析、拓扑分析和全量 DRC 检查，默认不写文件，显式指定的规格导出除外。DRC 失败返回非零退出码。 | Git Pre-commit Hook 或 CI 门禁快速校验规格表合法性 |
 | `--json-report` | 关闭 | 向 `stdout` 输出纯结构化 JSON（`{"status","errors","warnings"}`），过程日志重定向至 `stderr`。 | LLM Agent / CI 自动解析 DRC 与报错建议 |
@@ -112,7 +112,7 @@ python3 tools/crg_gen.py <spec1.xlsx|yaml> [spec2.xlsx|yaml ...] [OPTIONS]
 | `Async Group` | 标识符（默认 `grp_<name>`） | 异步时钟域名称。**同组内同步，不同组间自动生成 `set_clock_groups -asynchronous`**。 |
 | `Provider CRG` | `top_crg` 或 `top_crg:up_sig` | 仅 `TOP_IN` 有效。指定上游 CRG ID；若上下游端口名不同，用冒号做别名映射（如 `top_crg:clk_sub_ref`）。 |
 | `Ref Clock` | 时钟名 | 仅 `PLL` / `LOCAL_PLL` 有效。记录参考时钟（用于架构图虚线连接与文档清单）。 |
-| `Lock Gate` | `Y` \| `N` | 仅 `PLL` / `LOCAL_PLL` 有效。<br>• `Y`：例化 `crg_pll_gate`（双级同步锁门控 + `PLL_STATUS` 寄存器 + 死钟自动回退 + At-Speed 静态透传）。<br>• `N`：不加锁门控，但 RTL 仍自动例化 `u_dft_pll_bypass_*` 保证 Stuck-At 扫描能切到 `dft_scan_clk`。 |
+| `Lock Gate` | `Y` \| `N` | 适用于 `PLL` / `LOCAL_PLL`（默认 `Y`）及 `PAD`（默认 `N`）。<br>• `Y`：例化 `crg_pll_gate`（导出 `<src>_lock` 端口 + 双级同步门控 + `PLL_STATUS` 寄存器 + `GF_MUX` 死钟自动回退 + At-Speed 静态透传）。<br>• `N`：不加锁门控；PLL 仍插 `u_dft_pll_bypass_*`，但 `PAD` 不可直接接入 `GF_MUX` 非零支路。 |
 | `Source Pin` | 留空或指定锚点 | 单块独立加载便携 SDC 时使用同名输入端口。集成时 `u_pll/OUT` 相对 `CRG_BLK_HIER` 解析，默认基准为 `CRG_HIER` 的父目录。拼接视图按实际源位置解析。 |
 
 #### `[RST_SOURCES]` 字段说明
@@ -156,7 +156,7 @@ python3 tools/crg_gen.py <spec1.xlsx|yaml> [spec2.xlsx|yaml ...] [OPTIONS]
 | `Subsystem` | 标识符 | 逻辑子系统归属，决定 `CLK_EN_<SUBSYS>` 寄存器分组与架构图泳道。 |
 | `Clock Name` | 标识符 | 通道名（最终级网线/端口名），供下游行及 `3_Reset_Tree` 引用。 |
 | `Source Clocks` | 单源或逗号分隔多源（最多 8 路） | 上游时钟源或已定义通道名。多源时自动启用 MUX。 |
-| `MUX Type` | `NONE` \| `GF_MUX` \| `MUX` | • `GF_MUX`（**强烈推荐**）：无毛刺 2-FF 互斥切换 + 死钟自动回退到 `sel=0`。<br>• `MUX`：纯组合静态多路器（仅用于非动态切换场景）。<br>• **注意**：`GF_MUX` 的第 1 路（`sel=0`）必须是上电常开安全时钟（如 `osc_24m`），严禁挂默认关断的 ICG。 |
+| `MUX Type` | `NONE` \| `GF_MUX` \| `MUX` | • `GF_MUX`（**强烈推荐**）：无毛刺 2-FF 互斥切换 + 死钟自动回退到 `sel=0`（要求非零支路具备有效失效指示：`PLL`/`LOCAL_PLL`/`PAD` 设 `has_lock=Y`，或内部 `ICG`/`SYNC_DIV` 自动接入 1 拍稳态 `clk_en_stat`）。<br>• `MUX`：纯组合静态多路器（仅用于非动态切换场景）。<br>• **注意**：`GF_MUX` 的第 1 路（`sel=0`）必须是上电常开安全时钟（如 `osc_24m`），严禁挂默认关断的 ICG；无 `has_lock=Y` 的外部 `PAD` 时钟将被 DRC 拒绝接入 `GF_MUX` 非零支路。 |
 | `MUX Policy` | 留空 \| `EXPAND` \| `LOCK_MAX` \| `LOCK_FIRST` \| `LOCK:<p>` \| `<p1>,<p2>` | 单行覆盖 STA 对该 MUX 的处理策略：留空继承 `CONFIG.default_mux_policy`；填单个父时钟名则锁定该支路；填逗号分隔子集则仅展开指定支路并剪枝其余支路。 |
 | `Div Type` | `NONE` \| `INT` \| `ICG` \| `SYNC_ICG` \| `SYNC_50DUTY` \| `CLKEN` \| `CLKEN_ALIGN` \| `INV` | • `INT`：50% 占空比奇偶整数分频器（静态用 `crg_clk_div_fixed`，动态用 `crg_clk_div_int`，0° 上升沿对齐）。<br>• `ICG`：单通道脉冲门控分频（自动封装为单成员 `SYNC_ICG`）。<br>• `SYNC_ICG` / `SYNC_50DUTY`：多通道**相对齐同步分频组**（`crg_sync_div_grp`，LCM 边界原子更新，自动生成 CTS Skew Group）。<br>• `CLKEN` / `CLKEN_ALIGN`：同步时钟使能脉冲（前导沿/对齐沿），**不产生新时钟树**，SDC 自动输出消费者 FF 的 MCP 模板注释。<br>• `INV`：180° 时钟反相器（`crg_clk_inv`）。 |
 | `Div Ratio` | 固定：`3` 或 `/3`<br>动态：`2-8 3` 或 `2-8` | 固定整数生成无 CSR 的定比硬件；范围 `min-max [default]` 生成带 `CLK_DIV_*` / `DIV_STATUS_*` 寄存器与 1-bit Toggle CDC 握手的动态分频器（硬件自带 `[min, max]` 钳位）。 |

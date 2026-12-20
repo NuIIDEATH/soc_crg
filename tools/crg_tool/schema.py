@@ -23,25 +23,47 @@ SCHEMA_VERSION = "2.0"
 _IDENT_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]*$")
 _SV_RDL_KEYWORDS = frozenset({
     "reset", "resetsignal", "fieldwidth", "regwidth", "accesswidth",
-    # SystemVerilog-2017 reserved words
-    "always", "always_comb", "always_ff", "always_latch", "and", "assign", "begin", "bit",
-    "byte", "case", "chandle", "class", "clocking", "const", "context", "continue", "covergroup",
-    "default", "disable", "do", "edge", "else", "end", "endcase", "endclass", "endclocking",
-    "endfunction", "endgenerate", "endinterface", "endmodule", "endpackage", "endprogram",
-    "endproperty", "endsequence", "endtask", "enum", "event", "export", "extends", "extern",
-    "final", "for", "forever", "fork", "function", "generate", "genvar", "global", "if", "iff",
-    "implements", "import", "initial", "inout", "input", "inside", "int", "integer", "interface",
-    "join", "join_any", "join_none", "let", "local", "localparam", "logic", "longint", "matches",
-    "modport", "module", "negedge", "new", "not", "null", "or", "output", "package", "packed",
-    "parameter", "posedge", "priority", "program", "protected", "pure", "rand", "randc", "real",
-    "realtime", "reg", "repeat", "return", "shortint", "shortreal", "signed", "soft", "solve",
-    "static", "struct", "super", "tagged", "task", "this", "time", "typedef", "unique", "unique0",
-    "union", "unsigned", "var", "virtual", "void", "wait", "while", "wire", "with",
-    # SystemRDL 2.0 reserved words
-    "accesstype", "addressingtype", "addrmap", "alias", "all", "boolean", "bridge", "component",
-    "constraint", "encode", "external", "false", "field", "internal", "mem", "number",
-    "onreadtype", "onwritetype", "precedencetype", "property", "ref", "regfile", "signal",
-    "string", "true", "type",
+    # Complete IEEE 1800-2017 Table B.1 SystemVerilog reserved keywords
+    "accept_on", "alias", "always", "always_comb", "always_ff", "always_latch", "and", "assert",
+    "assign", "assume", "automatic", "before", "begin", "bind", "bins", "binsof", "bit", "break",
+    "buf", "bufif0", "bufif1", "byte", "case", "casex", "casez", "cell", "chandle", "checker",
+    "class", "clocking", "cmos", "config", "const", "constraint", "context", "continue", "cover",
+    "covergroup", "coverpoint", "cross", "deassign", "default", "defparam", "design", "disable",
+    "dist", "do", "edge", "else", "end", "endcase", "endchecker", "endclass", "endclocking",
+    "endconfig", "endfunction", "endgenerate", "endgroup", "endinterface", "endmodule",
+    "endpackage", "endprimitive", "endprogram", "endproperty", "endsequence", "endspecify",
+    "endtable", "endtask", "enum", "event", "eventually", "expect", "export", "extends", "extern",
+    "final", "first_match", "for", "force", "foreach", "forever", "fork", "forkjoin", "function",
+    "generate", "genvar", "global", "highz0", "highz1", "if", "iff", "ifnone", "ignore_bins",
+    "illegal_bins", "implements", "implies", "import", "incdir", "include", "initial", "inout",
+    "input", "inside", "instance", "int", "integer", "interconnect", "interface", "intersect",
+    "join", "join_any", "join_none", "large", "let", "liblist", "library", "local", "localparam",
+    "logic", "longint", "macromodule", "matches", "medium", "modport", "module", "nand",
+    "negedge", "nettype", "new", "nexttime", "nmos", "nor", "noshowcancelled", "not", "notif0",
+    "notif1", "null", "or", "output", "package", "packed", "parameter", "pmos", "posedge",
+    "primitive", "priority", "program", "property", "protected", "pull0", "pull1", "pulldown",
+    "pullup", "pulsestyle_ondetect", "pulsestyle_onevent", "pure", "rand", "randc", "randcase",
+    "randsequence", "rcmos", "real", "realtime", "ref", "reg", "reject_on", "release", "repeat",
+    "restrict", "return", "rnmos", "rpmos", "rtran", "rtranif0", "rtranif1", "s_always",
+    "s_eventually", "s_nexttime", "s_until", "s_until_with", "scalared", "sequence", "shortint",
+    "shortreal", "showcancelled", "signed", "small", "soft", "solve", "specify", "specparam",
+    "static", "string", "strong", "strong0", "strong1", "struct", "super", "supply0", "supply1",
+    "sync_accept_on", "sync_reject_on", "table", "tagged", "task", "this", "throughout", "time",
+    "timeprecision", "timeunit", "tran", "tranif0", "tranif1", "tri", "tri0", "tri1", "triand",
+    "trior", "trireg", "type", "typedef", "union", "unique", "unique0", "unsigned", "until",
+    "until_with", "untyped", "use", "uwire", "var", "vectored", "virtual", "void", "wait",
+    "wait_order", "wand", "weak", "weak0", "weak1", "while", "wildcard", "wire", "with", "within",
+    "wor", "xnor", "xor",
+    # Complete SystemRDL 2.0 ANTLR lexer keywords (74 tokens + property names)
+    "abstract", "accesstype", "addressingtype", "addrmap", "alias", "all", "alternate", "bit",
+    "boolean", "bothedge", "bridge", "byte", "compact", "component", "componentwidth", "constraint",
+    "default", "desc", "encode", "enum", "external", "false", "field", "fullalign", "hw", "inside",
+    "int", "internal", "level", "longint", "mem", "na", "name", "negedge", "nonsticky", "number",
+    "onreadtype", "onwritetype", "parent", "posedge", "precedencetype", "property", "r", "rclr",
+    "real", "ref", "reg", "regalign", "regfile", "rset", "ruser", "rw", "rw1", "shortint",
+    "shortreal", "signal", "signed", "string", "struct", "sw", "this", "true", "type", "unsigned",
+    "w", "w1", "wclr", "with", "within", "woclr", "woset", "wot", "wr", "wset", "wuser", "wzc",
+    "wzs", "wzt",
 })
 _DIV_DYN_RE = re.compile(r"^(\d+)\s*[-~]\s*(\d+)\s*(?:\(\s*(\d+)\s*\)|\s+(\d+))?$")
 _DIV_FIX_RE = re.compile(r"^/?(\d+)(?:\.0+)?$")
@@ -54,6 +76,17 @@ VALID_RST_SRC_TYPES = {"POR", "WDT", "SW_GLB", "EXT", "DBG", "TOP_IN"}
 VALID_RST_MODES = {"SYNC", "ASYNC_PASS", "CBC_ASYNC", "CBC_SYNC_CLKON"}
 VALID_GROUP_RELATIONS = {"ASYNC", "LOGICAL_EXCL", "PHYSICAL_EXCL"}
 VALID_DFT_OCC_MODES = {"PLACEHOLDER", "INTERNAL", "EXTERNAL"}
+VALID_CSR_CPUIFS = {"apb3-flat", "apb4-flat", "axi4-lite-flat"}
+_CSR_CPUIF_ALIASES = {
+    "apb3": "apb3-flat",
+    "apb3-flat": "apb3-flat",
+    "apb4": "apb4-flat",
+    "apb4-flat": "apb4-flat",
+    "axi4-lite": "axi4-lite-flat",
+    "axi4-lite-flat": "axi4-lite-flat",
+    "axil": "axi4-lite-flat",
+    "axil-flat": "axi4-lite-flat",
+}
 
 
 class SpecValidationError(ValueError):
@@ -78,6 +111,8 @@ class GlobalConfig:
     mount_path: str = ""                    # Internal: slash-separated mount_id chain (e.g. pcie0/lane0)
     mount_prefix: str = ""                  # Internal: accumulated container hier prefix (excluding block_hier/crg_hier)
     apb_base_addr: str = "0x0000_0000"
+    apb_base_addr_explicit: bool = True
+    csr_cpuif: str = "apb3-flat"            # apb3-flat | apb4-flat | axi4-lite-flat
     apb_addr_width: int = 12
     apb_data_width: int = 32
     apb_clk_name: str = "clk_apb"
@@ -259,6 +294,7 @@ class SubCrgMount:
     apb_offset: str = "0x0000_0000"
     port_map: dict[str, str] = field(default_factory=dict)
     excel_row: int = 0
+    apb_offset_explicit: bool = True
 
 
 @dataclass
@@ -695,7 +731,9 @@ def _build_global_config(cfg_kv: dict[str, str], errors: list[str]) -> GlobalCon
     _check_ident(mod_name, "CONFIG.module_name", errors)
     _check_ident(subsys_name, "CONFIG.subsys_name", errors)
 
-    apb_base_str = cfg_kv.get("apb_base_addr", "0x0000_0000") or "0x0000_0000"
+    raw_apb_base = str(cfg_kv.get("apb_base_addr", "") or "").strip()
+    apb_base_explicit = bool(raw_apb_base)
+    apb_base_str = raw_apb_base or "0x0000_0000"
     base_int = 0
     try:
         base_int = int(apb_base_str.replace("_", ""), 0)
@@ -703,6 +741,14 @@ def _build_global_config(cfg_kv: dict[str, str], errors: list[str]) -> GlobalCon
             errors.append(f"CONFIG.apb_base_addr: '{apb_base_str}' must be non-negative and 4-byte aligned")
     except ValueError:
         errors.append(f"CONFIG.apb_base_addr: invalid integer/hex address '{apb_base_str}'")
+
+    raw_cpuif = str(cfg_kv.get("csr_cpuif", "apb3-flat") or "apb3-flat").strip().lower()
+    csr_cpuif = _CSR_CPUIF_ALIASES.get(raw_cpuif, "")
+    if csr_cpuif not in VALID_CSR_CPUIFS:
+        errors.append(
+            f"CONFIG.csr_cpuif: invalid '{raw_cpuif}' (use apb3-flat, apb4-flat, or axi4-lite-flat)"
+        )
+        csr_cpuif = "apb3-flat"
 
     apb_aw = _parse_int(cfg_kv.get("apb_addr_width", "12"), 12, "CONFIG.apb_addr_width", errors)
     apb_dw = _parse_int(cfg_kv.get("apb_data_width", "32"), 32, "CONFIG.apb_data_width", errors)
@@ -784,6 +830,8 @@ def _build_global_config(cfg_kv: dict[str, str], errors: list[str]) -> GlobalCon
         block_hier=raw_bh,
         crg_hier=raw_ch,
         apb_base_addr=apb_base_str,
+        apb_base_addr_explicit=apb_base_explicit,
+        csr_cpuif=csr_cpuif,
         apb_addr_width=apb_aw,
         apb_data_width=apb_dw,
         apb_clk_name=sig_fields["apb_clk_name"],
@@ -1254,8 +1302,8 @@ def _load_crg_spec_xlsx(path_obj: Path) -> CrgSpec:
         async_grp = _clean_opt(r.get("async_group", "")) or f"grp_{name}"
         _check_ident(async_grp, f"{ctx}.async_group", errors)
         has_lock = _parse_bool(r.get("has_lock", ""), src_type in {"PLL", "LOCAL_PLL"}, f"{ctx}.has_lock", errors)
-        if has_lock and src_type not in {"PLL", "LOCAL_PLL"}:
-            errors.append(f"{ctx} ({name}): has_lock=Y is only valid for PLL or LOCAL_PLL sources (got '{src_type}')")
+        if has_lock and src_type not in {"PLL", "LOCAL_PLL", "PAD"}:
+            errors.append(f"{ctx} ({name}): has_lock=Y is only valid for PLL, LOCAL_PLL, or PAD sources (got '{src_type}')")
         fc, ssig = _parse_from_crg_ref(_clean_opt(r.get("from_crg", "")), _clean_opt(r.get("src_signal", "")), ctx, errors)
         if (fc or ssig) and src_type != "TOP_IN":
             errors.append(f"{ctx} ({name}): from_crg/src_signal is only valid for TOP_IN clock sources (got '{src_type}')")
@@ -1301,7 +1349,9 @@ def _load_crg_spec_xlsx(path_obj: Path) -> CrgSpec:
         if not sfile:
             errors.append(f"{ctx} ({mid}): spec_file cannot be empty")
         hpath = _clean_opt(r.get("hier_path", "")).strip("/")
-        aoff = _clean_opt(r.get("apb_offset", "")) or "0x0000_0000"
+        raw_aoff = _clean_opt(r.get("apb_offset", ""))
+        aoff_explicit = bool(raw_aoff)
+        aoff = raw_aoff or "0x0000_0000"
         try:
             ai = int(aoff.replace("_", ""), 0)
             if ai < 0 or (ai % 4) != 0:
@@ -1312,7 +1362,8 @@ def _load_crg_spec_xlsx(path_obj: Path) -> CrgSpec:
         spec.sub_crgs.append(
             SubCrgMount(
                 mount_id=mid, spec_file=sfile, hier_path=hpath,
-                apb_offset=aoff, port_map=pmap, excel_row=row_num,
+                apb_offset=aoff, apb_offset_explicit=aoff_explicit,
+                port_map=pmap, excel_row=row_num,
             )
         )
 
@@ -1382,7 +1433,7 @@ _YAML_TOP_KEYS: frozenset[str] = frozenset({
 })
 _YAML_CONFIG_KEYS: frozenset[str] = frozenset({
     "schema_version", "module_name", "crg_role", "subsys_name",
-    "block_hier", "crg_hier", "hier_instance", "apb_base_addr", "apb_addr_width",
+    "block_hier", "crg_hier", "hier_instance", "apb_base_addr", "csr_cpuif", "apb_addr_width",
     "apb_data_width", "apb_clk_name", "apb_rst_name", "por_rst_name",
     "dft_scan_mode", "dft_atpg_mode", "dft_atspeed_mode", "dft_scan_en",
     "dft_cg_en", "dft_rst_bypass", "dft_rst_n", "dft_scan_clk",
@@ -1492,8 +1543,8 @@ def load_crg_spec_yaml(yaml_path: str | Path) -> CrgSpec:
         has_lock = _parse_bool(
             _str_val(entry.get("has_lock")), src_type in {"PLL", "LOCAL_PLL"}, f"{ctx}.has_lock", errors
         )
-        if has_lock and src_type not in {"PLL", "LOCAL_PLL"}:
-            errors.append(f"{ctx} ({name}): has_lock=true is only valid for PLL or LOCAL_PLL sources (got '{src_type}')")
+        if has_lock and src_type not in {"PLL", "LOCAL_PLL", "PAD"}:
+            errors.append(f"{ctx} ({name}): has_lock=true is only valid for PLL, LOCAL_PLL, or PAD sources (got '{src_type}')")
         fc, ssig = _parse_from_crg_ref(
             _clean_opt(_str_val(entry.get("from_crg"))), _clean_opt(_str_val(entry.get("src_signal"))), ctx, errors
         )
@@ -1550,7 +1601,9 @@ def load_crg_spec_yaml(yaml_path: str | Path) -> CrgSpec:
         if not sfile:
             errors.append(f"{ctx} ({mid}): spec_file cannot be empty")
         hpath = _clean_opt(_str_val(entry.get("hier_path"))).strip("/")
-        aoff = _clean_opt(_str_val(entry.get("apb_offset"))) or "0x0000_0000"
+        raw_aoff = _clean_opt(_str_val(entry.get("apb_offset")))
+        aoff_explicit = bool(raw_aoff)
+        aoff = raw_aoff or "0x0000_0000"
         try:
             ai = int(aoff.replace("_", ""), 0)
             if ai < 0 or (ai % 4) != 0:
@@ -1572,7 +1625,8 @@ def load_crg_spec_yaml(yaml_path: str | Path) -> CrgSpec:
         spec.sub_crgs.append(
             SubCrgMount(
                 mount_id=mid, spec_file=sfile, hier_path=hpath,
-                apb_offset=aoff, port_map=pmap, excel_row=idx,
+                apb_offset=aoff, apb_offset_explicit=aoff_explicit,
+                port_map=pmap, excel_row=idx,
             )
         )
 
@@ -1738,6 +1792,7 @@ def expand_sub_crgs(
         parent_mount_path: str,
         parent_mount_prefix: str,
         parent_apb_off: str,
+        parent_apb_off_explicit: bool,
         visiting: set[Path],
     ) -> None:
         seen_mids: set[str] = set()
@@ -1779,7 +1834,13 @@ def expand_sub_crgs(
             _apply_port_map_to_spec(child_spec, m.port_map, child_spec.config.crg_id, errors)
 
             next_mp = child_spec.config.block_hier
-            child_spec.config.apb_base_addr = _add_hex_offsets(child_apb_off, child_raw.config.apb_base_addr)
+            child_apb_off_explicit = parent_apb_off_explicit or m.apb_offset_explicit
+            if child_apb_off_explicit or child_raw.config.apb_base_addr_explicit:
+                child_spec.config.apb_base_addr = _add_hex_offsets(child_apb_off, child_raw.config.apb_base_addr)
+                child_spec.config.apb_base_addr_explicit = True
+            else:
+                child_spec.config.apb_base_addr = "0x0000_0000"
+                child_spec.config.apb_base_addr_explicit = False
             expanded.append(child_spec)
 
             if child_raw.sub_crgs:
@@ -1789,10 +1850,11 @@ def expand_sub_crgs(
                     child_mount_path,
                     next_mp,
                     child_apb_off,
+                    child_apb_off_explicit,
                     visiting | {sub_p},
                 )
 
-    _walk(root_spec, rp.parent, "", root_spec.config.mount_prefix, "0x0000_0000", {rp})
+    _walk(root_spec, rp.parent, "", root_spec.config.mount_prefix, "0x0000_0000", False, {rp})
     if errors:
         raise SpecValidationError(errors)
     return root_spec, expanded, raw_by_mod
@@ -1807,7 +1869,6 @@ def spec_to_yaml_dict(spec: CrgSpec) -> dict[str, Any]:
         "subsys_name": cfg.subsys_name,
         "block_hier": cfg.block_hier,
         "crg_hier": cfg.crg_hier,
-        "apb_base_addr": cfg.apb_base_addr,
         "apb_addr_width": cfg.apb_addr_width,
         "apb_data_width": cfg.apb_data_width,
         "apb_clk_name": cfg.apb_clk_name,
@@ -1826,6 +1887,10 @@ def spec_to_yaml_dict(spec: CrgSpec) -> dict[str, Any]:
         "auto_clk_anchor": cfg.auto_clk_anchor,
         "dft_occ_mode": cfg.dft_occ_mode,
     }
+    if cfg.apb_base_addr_explicit:
+        cfg_d["apb_base_addr"] = cfg.apb_base_addr
+    if cfg.csr_cpuif != "apb3-flat":
+        cfg_d["csr_cpuif"] = cfg.csr_cpuif
     if cfg.cdc_constraint_mode != 'layered':
         cfg_d["cdc_constraint_mode"] = cfg.cdc_constraint_mode
     if cfg.cdc_default_max_delay != 20.0:
@@ -1918,8 +1983,9 @@ def spec_to_yaml_dict(spec: CrgSpec) -> dict[str, Any]:
                 "mount_id": m.mount_id,
                 "spec_file": m.spec_file,
                 "hier_path": m.hier_path,
-                "apb_offset": m.apb_offset,
             }
+            if m.apb_offset_explicit:
+                md["apb_offset"] = m.apb_offset
             if m.port_map:
                 md["port_map"] = dict(m.port_map)
             sub_list.append(md)
@@ -1975,7 +2041,8 @@ def export_spec_to_xlsx(spec: CrgSpec, out_xlsx: str | Path) -> Path:
         ["subsys_name", cfg.subsys_name, "Owner subsystem name"],
         ["block_hier", cfg.block_hier, "Container RTL path inside physical block (blank = CRG at block root)"],
         ["crg_hier", cfg.crg_hier, "CRG instance name inside container"],
-        ["apb_base_addr", cfg.apb_base_addr, "APB CSR base address"],
+        ["apb_base_addr", cfg.apb_base_addr if cfg.apb_base_addr_explicit else "", "CSR base address (optional; leave blank if managed by top-level SoC Map)"],
+        ["csr_cpuif", cfg.csr_cpuif, "CSR bus interface: apb3-flat | apb4-flat | axi4-lite-flat"],
         ["apb_addr_width", cfg.apb_addr_width, "APB address bus width (bits)"],
         ["apb_clk_name", cfg.apb_clk_name, "APB CSR clock"],
         ["apb_rst_name", cfg.apb_rst_name, "APB CSR reset"],
@@ -2072,7 +2139,7 @@ def export_spec_to_xlsx(spec: CrgSpec, out_xlsx: str | Path) -> Path:
     sub_rows: list[list[Any]] = []
     for m in spec.sub_crgs:
         pm_s = "; ".join(f"{k}={v}" for k, v in m.port_map.items())
-        sub_rows.append([m.mount_id, m.spec_file, m.hier_path, m.apb_offset, pm_s])
+        sub_rows.append([m.mount_id, m.spec_file, m.hier_path, m.apb_offset if m.apb_offset_explicit else "", pm_s])
 
     grp_rows: list[list[Any]] = []
     for g in spec.clock_groups:

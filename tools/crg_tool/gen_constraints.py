@@ -19,7 +19,7 @@ from pathlib import Path
 
 from .script_io import write_script
 from .gen_sdc import _SdcLineage, _compute_sdc_lineages, _generate_full_soc_func_or_mode, generate_dft_crg_case_tcl
-from .graph import AnalyzedCrg
+from .graph import AnalyzedCrg, gf_mux_dead_clr_sources
 from .soc_stitch import StitchedSoc
 from .yaml_io import dump_yaml
 
@@ -592,7 +592,7 @@ def _vc_rdc(
             else:
                 por = None
         for n in c.spec.clk_nodes:
-            if n.cell_type == "GF_MUX" and any(p in {pll.name for pll in c.locked_plls} for p in n.parents[1:]):
+            if n.cell_type == "GF_MUX" and any(gf_mux_dead_clr_sources(c, p) for p in n.parents[1:]):
                 lines.append(f"# RDC review: u_clk_tree/u_{n.name}/gen_gf_n/dead_clr_force_n_q drives "
                              "u_sync_en_rst/rst_in_n and u_ch_dead_mask/clk1 only during dead clock recovery.")
         children = []
@@ -840,7 +840,7 @@ def _write_jg_waivers(out_dir: Path, name: str, crgs: list[AnalyzedCrg],
                     for idx in range(len(n.parents)):
                         waiver(tag, f"u_clk_tree.u_{n.name}.gen_gf_n.gen_ch[{idx}].en_neg_ch_q")
                 for idx, source in enumerate(n.parents[1:], 1):
-                    if source in {pll.name for pll in c.locked_plls}:
+                    if gf_mux_dead_clr_sources(c, source):
                         root = f"u_clk_tree.u_{n.name}.gen_gf_n"
                         lines.append(f"# Review {root}.dead_clr_force_n_q[{idx}] only under loss of lock.")
                         waiver("RST_RS_PLGC", f"{root}.gen_ch[{idx}].gen_chi_ctrl.u_sync_en_rst.rst_in_n")

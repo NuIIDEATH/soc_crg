@@ -1,7 +1,7 @@
 # SoC CRG 自动化工具链（V2.2.2）开发者架构与扩展指南
 
 > **适用对象**：工具链维护者、CAD/EDA 自动化工程师、需要做工艺库移植或二次开发的 RTL/STA/DFT/CDC 架构师。
-> **设计原则**：Python 端 **100% 零第三方依赖**（纯标准库，适配隔离内网 EDA 服务器）；RTL 端 **23 模块硅片级 `crg_lib`** + **Open-Source PeakRDL**。
+> **设计原则**：核心拓扑/RTL/SDC/约束引擎保持标准库极简实现，CSR/RDL 与 PeakRDL 后端统一委托给 [`soc_csr_gen`](https://github.com/NuIIDEATH/soc_csr_gen)（`csr-gen`）；RTL 端采用 **23 模块硅片级 `crg_lib`**。
 
 ---
 
@@ -22,7 +22,7 @@
 │       ├── schema.py              # 强类型 IR 定义、XLSX/YAML 解析器、通道降级（Lowering）、递归 [SUB_CRGS] 展开
 │       ├── graph.py               # 单 CRG DAG 拓扑排序、频率传播、4-Mode CBC/SYNC_DIV 绑定、Operating Modes 求解、CSR 分配与 DRC
 │       ├── soc_stitch.py          # 多 CRG 拼接、信号级双向 DAG 拓扑排序、clk_obs_out 级联、LCA 路径、Sub Modes 跨层重解与跨块 DFT/APB DRC
-│       ├── gen_rdl.py             # SystemRDL 2.0 (.rdl) 与 PeakRDL 构建脚本生成器
+│       ├── gen_rdl.py             # CSR IR 适配器，委托 soc_csr_gen 产出 SystemRDL 2.0 与进程内 PeakRDL 交付物
 │       ├── gen_rtl.py             # SystemVerilog-2012 RTL 生成器（clk_tree / rst_tree / top / filelist + collect_top_ports SSOT）
 │       ├── script_io.py           # SOURCE_DATE_EPOCH
 │       ├── gen_sdc.py             # SDC 2.2, YAML manifest, DFT Tcl

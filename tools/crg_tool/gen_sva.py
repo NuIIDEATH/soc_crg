@@ -327,39 +327,72 @@ def generate_sva_sv(crg: AnalyzedCrg) -> str:
         body_lines.append("")
 
     # -------------------------------------------------------------------------
-    # 7. APB3 OOB Error Protocol & X-Propagation Guard
+    # 7. CSR Bus (APB3/APB4/AXI4-Lite) Protocol & X-Propagation Guard
     # -------------------------------------------------------------------------
-    p_oob = _add_port("apb_addr_oob", "apb_addr_oob")
-    p_psel = _add_port("s_apb_psel", "s_apb_psel")
-    p_pen = _add_port("s_apb_penable", "s_apb_penable")
-    p_prdy = _add_port("s_apb_pready", "s_apb_pready")
-    p_perr = _add_port("s_apb_pslverr", "s_apb_pslverr")
-    p_prd = _add_port("s_apb_prdata", "s_apb_prdata", width=dw)
     dis_apb = f"!{p_apb_rst} || {p_dft_sm}"
-    body_lines.extend(
-        [
-            "    //--------------------------------------------------------------------------",
-            "    // 7. APB3 Out-of-Bounds Protocol & X-Propagation Guard",
-            "    //--------------------------------------------------------------------------",
-            "    property p_apb_oob_resp;",
-            f"        @(posedge {p_apb_clk}) disable iff ({dis_apb})",
-            f"        ({p_oob} && {p_psel} && {p_pen}) |-> ({p_prdy} && {p_perr} && ({p_prd} == '0));",
-            "    endproperty",
-            "    a_apb_oob_resp: assert property (p_apb_oob_resp)",
-            '        else $error("[CRG_SVA] APB OOB access did not return pready=1, pslverr=1, prdata=0!");',
-            "`ifndef FORMAL",
-            "`ifndef JASPER",
-            "    property p_apb_ctrl_no_x;",
-            f"        @(posedge {p_apb_clk}) disable iff ({dis_apb})",
-            f"        !$isunknown({{{p_prdy}, {p_perr}}});",
-            "    endproperty",
-            "    a_apb_ctrl_no_x: assert property (p_apb_ctrl_no_x)",
-            '        else $error("[CRG_SVA] APB s_apb_pready/s_apb_pslverr contains X/Z!");',
-            "`endif",
-            "`endif",
-            "",
-        ]
-    )
+    if cfg.csr_cpuif == "axi4-lite-flat":
+        p_awrdy = _add_port("s_axil_awready", "s_axil_awready")
+        p_wrdy = _add_port("s_axil_wready", "s_axil_wready")
+        p_bvld = _add_port("s_axil_bvalid", "s_axil_bvalid")
+        p_bresp = _add_port("s_axil_bresp", "s_axil_bresp", width=2)
+        p_arrdy = _add_port("s_axil_arready", "s_axil_arready")
+        p_rvld = _add_port("s_axil_rvalid", "s_axil_rvalid")
+        p_rresp = _add_port("s_axil_rresp", "s_axil_rresp", width=2)
+        body_lines.extend(
+            [
+                "    //--------------------------------------------------------------------------",
+                "    // 7. AXI4-Lite CSR Response & X-Propagation Guard",
+                "    //--------------------------------------------------------------------------",
+                "`ifndef FORMAL",
+                "`ifndef JASPER",
+                "    property p_axil_ctrl_no_x;",
+                f"        @(posedge {p_apb_clk}) disable iff ({dis_apb})",
+                f"        !$isunknown({{{p_awrdy}, {p_wrdy}, {p_bvld}, {p_arrdy}, {p_rvld}}});",
+                "    endproperty",
+                "    a_axil_ctrl_no_x: assert property (p_axil_ctrl_no_x)",
+                '        else $error("[CRG_SVA] AXI4-Lite ready/valid outputs contain X/Z!");',
+                "    property p_axil_resp_no_x;",
+                f"        @(posedge {p_apb_clk}) disable iff ({dis_apb})",
+                f"        ({p_bvld} |-> !$isunknown({p_bresp})) and ({p_rvld} |-> !$isunknown({p_rresp}));",
+                "    endproperty",
+                "    a_axil_resp_no_x: assert property (p_axil_resp_no_x)",
+                '        else $error("[CRG_SVA] AXI4-Lite bresp/rresp contains X/Z while valid!");',
+                "`endif",
+                "`endif",
+                "",
+            ]
+        )
+    else:
+        p_oob = _add_port("apb_addr_oob", "apb_addr_oob")
+        p_psel = _add_port("s_apb_psel", "s_apb_psel")
+        p_pen = _add_port("s_apb_penable", "s_apb_penable")
+        p_prdy = _add_port("s_apb_pready", "s_apb_pready")
+        p_perr = _add_port("s_apb_pslverr", "s_apb_pslverr")
+        p_prd = _add_port("s_apb_prdata", "s_apb_prdata", width=dw)
+        body_lines.extend(
+            [
+                "    //--------------------------------------------------------------------------",
+                "    // 7. APB Out-of-Bounds Protocol & X-Propagation Guard",
+                "    //--------------------------------------------------------------------------",
+                "    property p_apb_oob_resp;",
+                f"        @(posedge {p_apb_clk}) disable iff ({dis_apb})",
+                f"        ({p_oob} && {p_psel} && {p_pen}) |-> ({p_prdy} && {p_perr} && ({p_prd} == '0));",
+                "    endproperty",
+                "    a_apb_oob_resp: assert property (p_apb_oob_resp)",
+                '        else $error("[CRG_SVA] APB OOB access did not return pready=1, pslverr=1, prdata=0!");',
+                "`ifndef FORMAL",
+                "`ifndef JASPER",
+                "    property p_apb_ctrl_no_x;",
+                f"        @(posedge {p_apb_clk}) disable iff ({dis_apb})",
+                f"        !$isunknown({{{p_prdy}, {p_perr}}});",
+                "    endproperty",
+                "    a_apb_ctrl_no_x: assert property (p_apb_ctrl_no_x)",
+                '        else $error("[CRG_SVA] APB s_apb_pready/s_apb_pslverr contains X/Z!");',
+                "`endif",
+                "`endif",
+                "",
+            ]
+        )
 
     # -------------------------------------------------------------------------
     # 8. PLL Lock Gate Safety (Zero Unlocked VCO Leakage)
