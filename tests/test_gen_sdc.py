@@ -137,11 +137,13 @@ class TestCdcTiming(unittest.TestCase):
     export_port: true
 reset_tree:"""))
         s = self.generate("--cdc-strict-audit")
-        self.assertIn("u_sync_dead_ch0", s)
+        self.assertNotIn("u_sync_dead_ch0", s)
         self.assertNotIn("u_sync_dead_i", s)
+        self.assertIn("u_sync_sel_match", s)
+        self.assertIn("u_sync_en_vec", s)
         self.assertIn("u_sync_pll_lock_sync_pll_fast", s)
-        for pin in ("u_sync_en_rst/rst_in_n", "u_ch_dead_mask/clk1"):
-            self.assertIn(pin, s)
+        for pin in ("u_sync_en_rst/rst_in_n", "u_ch_dead_mask/clk1", "dead_clr_force_n_q"):
+            self.assertNotIn(pin, s)
         manifest = load_yaml((self.root / "sdc/crossing_sdc_manifest.yaml").read_text())
         branches = manifest["exclusive_pairs"][0]["branches"]
         self.assertEqual(len(branches), 2)
@@ -160,11 +162,11 @@ reset_tree:"""))
         self.assertTrue(groups)
         self.assertTrue(all("-physically_exclusive" in c for c in groups))
         self.assertIn("-physically_exclusive", tcl.eval("array get ::CRG_EXCL_GROUPS i0_*"))
-        self.assertTrue(any(c[0] == "set_false_path" and "dead_clr_force_n_q" in str(c) for c in calls))
+        self.assertFalse(any("dead_clr_force_n_q" in str(c) for c in calls))
         self.generate("--legacy-sdc", inputs=[self.yaml])
         tcl, calls = self.interpreter()
         tcl.eval((self.root / "sdc/crossing_top_integ.tcl").read_text())
-        tcl.eval("proc get_attribute {args} {return {}}")
+        tcl.eval("proc get_clocks {args} {if {[lsearch -exact $args -of_objects] >= 0} {return {}}; return [lindex $args end]}")
         tcl.eval("apply_crossing_crg_sdc -hier chip/crg -prefix i0_ -defer_async_groups")
         memberships = tcl.eval("set ::CRG_DEFERRED_ASYNC_GROUPS")
         branch_sets = [set(tcl.splitlist(tcl.splitlist(item)[1])) for item in tcl.splitlist(memberships)]
@@ -185,7 +187,7 @@ reset_tree:"""))
         self.generate("--legacy-sdc", inputs=[self.yaml])
         for suffix in ("func.sdc", "vc_cdc.sdc", "dft_crg_case.tcl"):
             view = next(self.root.rglob("crossing_" + suffix)).read_text()
-            self.assertRegex(view, r"set_clock_sense -stop_propagation .*u_ch_icg/clk_in")
+            self.assertRegex(view, r"set_sense -type clock -stop_propagation .*u_ch_icg/clk_in")
 
     def test_reference_and_cause_only_sources(self):
         self.yaml.write_text(SPEC.replace("  - name: pll_fast", """  - name: osc_ref
@@ -325,7 +327,7 @@ clock_tree:"""))
             self.skipTest("Tcl unavailable")
         tcl = tkinter.Tcl()
         calls = []
-        for cmd in ("create_clock", "create_generated_clock", "set_case_analysis", "set_clock_sense",
+        for cmd in ("create_clock", "create_generated_clock", "set_case_analysis", "set_clock_sense", "set_sense",
                     "set_false_path", "set_input_delay", "set_output_delay", "set_clock_groups", "set_max_delay"):
             tcl.createcommand(cmd, lambda *args, cmd=cmd: calls.append((cmd, *args)) or "")
         tcl.eval("""
@@ -335,6 +337,8 @@ clock_tree:"""))
             proc all_clocks {} {return {clk vclk_async_rst}}
             proc remove_from_collection {items excluded} {return [lsearch -all -inline -not -exact $items $excluded]}
             proc sizeof_collection {value} {return [llength $value]}
+            proc get_object_name {value} {return $value}
+            proc foreach_in_collection {var items body} {uplevel 1 [list foreach $var $items $body]}
         """)
         if fpga:
             tcl.eval("""
@@ -352,7 +356,7 @@ clock_tree:"""))
         return tcl, calls
 
     def test_fpga_layered_views(self):
-        specs = sorted((ROOT / "examples").glob("*.xlsx"))
+        specs = sorted(p for p in (ROOT / "examples").glob("*.xlsx") if not p.name.startswith("~$"))
         for legacy in (False, True):
             args = ["--cdc-target-flow", "fpga"] + (["--legacy-sdc"] if legacy else [])
             self.generate(*args, inputs=specs)
@@ -368,7 +372,7 @@ clock_tree:"""))
                     if path.name == "soc_full_vc_cdc.sdc":
                         self.assertIn("remove_from_collection", view)
                         self.assertIn("[sizeof_collection ", view)
-                        self.assertIn('is_sequential == true', view)
+                        self.assertNotIn("set_false_path -through", view)
                     tcl, _ = self.interpreter()
                     tcl.eval(view)
             paths = [p for p in self.root.rglob("*.sdc") if p not in structural]
@@ -445,7 +449,7 @@ clock_tree:"""))
             self.assertNotIn("selected", mode.mux_locks)
 
     def test_tcl_all_views(self):
-        self.generate(inputs=sorted((ROOT / "examples").glob("*.xlsx")))
+        self.generate(inputs=sorted(p for p in (ROOT / "examples").glob("*.xlsx") if not p.name.startswith("~$")))
         files = list(self.root.rglob("*.sdc"))
         self.assertEqual(len(files), 10)
         for path in files:
@@ -513,7 +517,7 @@ clock_tree:"""))
             tcl.eval(s)
             self.assertFalse(any(c[0] == "set_max_delay" for c in calls))
             if "set CRG_DFT_MODE 1" in flags:
-                self.assertFalse(any(c[0] in {"set_case_analysis", "set_clock_sense"} for c in calls))
+                self.assertFalse(any(c[0] in {"set_case_analysis", "set_clock_sense", "set_sense"} for c in calls))
             self.assertEqual(tcl.eval("set ::CRG_OUT_CLKS(a_clk_data)"), "a_clk_data_m0 a_clk_data_m1")
 
         warnings = tcl.eval("set ::warnings")
@@ -753,3 +757,79 @@ sub_crgs:
             matched = [c[c.index("-from")+1] for c in calls if c[0] == "set_max_delay"
                        and "-through" in c and inst + "/d_async" in c[c.index("-through")+1]]
             self.assertEqual(matched, [launch], inst)
+
+    def test_signoff_comment_templates(self):
+        from crg_tool.yaml_io import dump_yaml
+        data = load_yaml(SPEC)
+        data["config"]["cbc_post_cycles"] = 3
+        data["config"]["auto_clk_anchor"] = True
+        data["modes"] = [dict(name="SLEEP", voltage_mv=850)]
+        data["clock_tree"].extend([
+            dict(subsystem="SYS", clk_name="clk_cbc_lo", clk_src="pll_fast", icg_mode="SW_ON",
+                 modes={"SLEEP": "OFF"}, export_port=True),
+            dict(subsystem="SYS", clk_name="clk_cbc_hi", clk_src="pll_fast", icg_mode="SW_ON", export_port=True),
+            dict(subsystem="SYS", clk_name="clk_dyn_div", clk_src="pll_fast", div_type="INT",
+                 div_ratio="2-8 4", export_port=True),
+            dict(subsystem="SYS", clk_name="clk_odd_div", clk_src="pll_fast", div_type="INT",
+                 div_ratio="3", export_port=True),
+            dict(subsystem="SYS", clk_name="clk_even_div", clk_src="pll_fast", div_type="INT",
+                 div_ratio="4", export_port=True),
+            dict(subsystem="SYS", clk_name="clk_s50_a", clk_src="pll_fast", div_type="SYNC_50DUTY",
+                 div_ratio="2-6 3", sync_group="g50", export_port=True),
+            dict(subsystem="SYS", clk_name="clk_s50_b", clk_src="pll_fast", div_type="SYNC_50DUTY",
+                 div_ratio="2-6 6", sync_group="g50", export_port=True),
+        ])
+        data["reset_tree"].extend([
+            dict(subsystem="SYS", rst_name="rst_cbc_lo_n", rst_src="por_rst_n", sync_clk="clk_cbc_lo",
+                 rst_mode="CBC_ASYNC", sw_rst="SW_REL", active_low=True, export_port=True),
+            dict(subsystem="SYS", rst_name="rst_cbc_hi", rst_src="por_rst_n", sync_clk="clk_cbc_hi",
+                 rst_mode="CBC_SYNC_CLKON", sw_rst="SW_REL", active_low=False, export_port=True),
+        ])
+        self.yaml.write_text(dump_yaml(data))
+
+        portable_s = self.generate()
+        # Verify zero active calls to MCP / report_timing / create_waiver
+        tcl, calls = self.interpreter()
+        for cmd in ("set_multicycle_path", "report_timing", "create_waiver"):
+            tcl.createcommand(cmd, lambda *a, c=cmd: calls.append((c, *a)) or "")
+        tcl.eval(portable_s)
+        self.assertFalse([c for c in calls if c[0] in {"set_multicycle_path", "report_timing", "create_waiver"}])
+
+        # Check both portable and legacy SDC files
+        out_leg = self.yaml.parent / "legacy_out"
+        self.assertEqual(main([str(self.yaml), "-o", str(out_leg), "--legacy-sdc"]), 0)
+        legacy_s = (out_leg / "sdc/crossing_func.sdc").read_text()
+        legacy_sleep = (out_leg / "sdc/crossing_mode_sleep.sdc").read_text()
+
+        for label, text in (("portable", portable_s), ("legacy", legacy_s)):
+            with self.subTest(sdc=label):
+                self.assertRegex(text, r"(?m)^# set_multicycle_path 3 -setup -rise_from \[get_cells \"[^\"]*u_rst_tree/u_cbc_rst_cbc_lo_n/rst_fsm_n_q\*\"\]")
+                self.assertRegex(text, r"(?m)^# set_multicycle_path 2 -hold  -rise_from \[get_cells \"[^\"]*u_rst_tree/u_cbc_rst_cbc_lo_n/rst_fsm_n_q\*\"\]")
+                # P1-2: rst_fsm_n_q inside crg_cbc is ALWAYS active-low even when external reset is active-high
+                self.assertRegex(text, r"(?m)^# set_multicycle_path 3 -setup -rise_from \[get_cells \"[^\"]*u_rst_tree/u_cbc_rst_cbc_hi/rst_fsm_n_q\*\"\]")
+                self.assertRegex(text, r"(?m)^# set_multicycle_path 2 -hold  -rise_from \[get_cells \"[^\"]*u_rst_tree/u_cbc_rst_cbc_hi/rst_fsm_n_q\*\"\]")
+                self.assertNotIn("-fall_from", text)
+                self.assertRegex(text, r"(?m)^# report_timing -rise_from \[get_clocks [^\]]+\] -fall_to \[get_cells \"[^\"]*u_clk_tree/u_clk_dyn_div/clk_neg_q\*\"\]")
+                self.assertRegex(text, r"(?m)^# report_timing -rise_from \[get_clocks [^\]]+\] -fall_to \[get_cells \"[^\"]*u_clk_tree/u_clk_odd_div/clk_neg_q\*\"\]")
+                self.assertNotIn("u_clk_even_div/clk_neg_q", text)
+                # P1-3: gen_ch[0] must be Tcl-escaped and include Cadence dot variant
+                self.assertRegex(text, r"(?m)^# report_timing -rise_from \[get_clocks [^\]]+\] -fall_to \[get_cells -quiet \[list \"[^\"]*u_clk_tree/u_sync_grp_g50/gen_sync_50duty\.gen_ch\\\[0\\\]\.clk_neg_q\*\" \"[^\"]*u_clk_tree/u_sync_grp_g50/gen_sync_50duty/gen_ch\\\[0\\\]/clk_neg_q\*\"\]\]")
+                self.assertRegex(text, r"(?m)^# create_waiver -rule HIER_001 -objects \[get_pins \"[^\"]*u_anchor_[^/]+/clk_out\"\]")
+                for ln in text.splitlines():
+                    if any(k in ln for k in ("set_multicycle_path", "report_timing", "create_waiver")):
+                        self.assertTrue(ln.startswith("# "), ln)
+        # Verify uncommenting all template commands in portable SDC parses cleanly in Tcl (zero bracket errors)
+        uncommented = "\n".join(
+            ln[2:] if re.match(r"^# (set_multicycle_path|report_timing|create_waiver)\b", ln) else ln
+            for ln in portable_s.splitlines()
+        )
+        tcl_u, calls_u = self.interpreter()
+        for cmd in ("set_multicycle_path", "report_timing", "create_waiver"):
+            tcl_u.createcommand(cmd, lambda *a, c=cmd: calls_u.append((c, *a)) or "")
+        tcl_u.eval(uncommented)
+        self.assertTrue(any(c[0] == "set_multicycle_path" and "-rise_from" in c for c in calls_u))
+        self.assertTrue(any(c[0] == "report_timing" and any("gen_ch[0]" in str(x) for x in c) for c in calls_u))
+        self.assertTrue(any(c[0] == "create_waiver" for c in calls_u))
+        # In SLEEP mode clk_cbc_lo is gated OFF, so its CBC MCP template must be omitted
+        self.assertNotIn("u_cbc_rst_cbc_lo_n/rst_fsm_n_q", legacy_sleep)
+        self.assertIn("u_cbc_rst_cbc_hi/rst_fsm_n_q", legacy_sleep)

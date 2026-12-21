@@ -1,7 +1,10 @@
 // Exercise the example CPU CRG with its generated PeakRDL block.
 `timescale 1ns/1ps
 module tb_crg_mbist #(
-    parameter logic [11:0] SEL_ADDR, SW_CLR_ADDR, DIV_ADDR, EN_CLR_ADDR
+    parameter logic [11:0] SEL_ADDR    = 12'h040,
+    parameter logic [11:0] SW_CLR_ADDR = 12'h038,
+    parameter logic [11:0] DIV_ADDR    = 12'h01C,
+    parameter logic [11:0] EN_CLR_ADDR = 12'h010
 );
     logic clk = 0, por_n = 0, mbist = 0, test_rst_n = 1;
     logic sel = 0, enable = 0;

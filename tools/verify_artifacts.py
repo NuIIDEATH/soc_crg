@@ -215,9 +215,10 @@ def check_scripts(block, paths, scopes=None):
 
     def hit(value):
         value = value.replace("\\", "").removesuffix("[*]").replace(".", "/")
-        m_hp = re.match(r'^\[_crg_hp\s+(\w+)\](.*)$', value)
+        m_hp = re.match(r'^(?:\[_crg_hp\s+(\w+)\]|\$\{_cdc_hp_(\w+)\})(.*)$', value)
         if m_hp:
-            value = ((scopes[m_hp[1]] + "/") if (scopes and m_hp[1] in scopes) else "") + m_hp[2]
+            cid = m_hp[1] or m_hp[2]
+            value = ((scopes[cid] + "/") if (scopes and cid in scopes) else "") + m_hp[3]
         value = re.sub(r'\$\{(?:_hier|_hp|hier|_jg_hp)\}', '', value).strip("/")
         value = re.sub(r'_reg(?=\*|$)', '', value)
         if value in cache:
@@ -238,6 +239,20 @@ def check_scripts(block, paths, scopes=None):
     scripts = list((block/"constraints").glob("*.tcl"))
     for suffix in ("dont_touch", "dft_nonscan", "dft_crg_case", "vc_spyglass", "jaspergold_cdc"):
         check(any(p.name.endswith("_"+suffix+".tcl") for p in scripts), f"{block}: missing {suffix}")
+    cts_scripts = [p for p in scripts if "_cts_" in p.name and p.suffix == ".tcl"]
+    check(bool(cts_scripts), f"{block}: missing standalone CTS script (*_cts_*.tcl)")
+    has_multi_sync_grp = any("u_sync_grp_" in p and "gen_ch[1]" in p for p in paths)
+    for cts_p in cts_scripts:
+        cts_txt = cts_p.read_text(encoding="utf-8")
+        check(
+            "proc _crg_create_sync_skew_group" in cts_txt and "_crg_cts_ignore_clk_pins" in cts_txt,
+            f"{cts_p}: empty or incomplete CTS script",
+        )
+        if has_multi_sync_grp:
+            check(
+                bool(re.search(r"(?m)^_crg_create_sync_skew_group\s+", cts_txt)),
+                f"{cts_p}: missing _crg_create_sync_skew_group call for multi-channel SYNC_DIV group",
+            )
     for path in sorted(sdc+scripts):
         prefix = ""
         anchors = False
@@ -245,9 +260,9 @@ def check_scripts(block, paths, scopes=None):
         for num, line in enumerate(path.read_text().splitlines(), 1):
             if line.lstrip().startswith("#"):
                 continue
-            scope = re.search(r'set _hp \[_crg_hp (\w+)\]', line)
+            scope = re.search(r'set _hp (?:\[_crg_hp (\w+)\]|\$_cdc_hp_(\w+))', line)
             if scope and scopes:
-                prefix = scopes[scope[1]] + "/"
+                prefix = scopes[scope[1] or scope[2]] + "/"
             if line.startswith("foreach inst_rel [list"):
                 anchors = True
             if line.startswith("] {"):
@@ -260,6 +275,8 @@ def check_scripts(block, paths, scopes=None):
             if line.startswith(("_crg_mark_nonscan_", "_crg_keep_hierarchy ", "_crg_cts_ignore_clk_pins ")):
                 extra.extend(prefix+x for x in re.findall(r'"\$\{_hp\}([^"$]+)"',line))
                 extra.extend(re.findall(r'"([^"$]+)"',line))
+            if line.startswith("_crg_create_sync_skew_group "):
+                extra.extend(prefix+x for x in re.findall(r'"\$\{_hp\}([^"$]+)"',line))
             if line.startswith("_crg_apply_preserve "):
                 for raw_pat in re.findall(r'"\$\{_hp\}([^"$]+)"', line) + re.findall(r'"([^"$]+)"', line):
                     if raw_pat in _TECH_ONLY_PRESERVE:
@@ -279,7 +296,7 @@ def check_scripts(block, paths, scopes=None):
             for match in LOOKUP.finditer(line):
                 arg = match[1]
                 values = re.findall(r'"([^"]+)"', arg) or arg.strip("{}").split()
-                if any(re.search(r'\$(?!\{(?:_hier|_hp|hier|_jg_hp)\})', v) for v in values):
+                if any(re.search(r'\$(?!\{(?:_hier|_hp|hier|_jg_hp|_cdc_hp_\w+)\})', v) for v in values):
                     continue
                 checked += 1
                 check(any(hit((prefix if "${_hp}" in v else "")+v) for v in values),
@@ -369,14 +386,22 @@ def verify(root):
                     f"{ov_docs}: missing {ov_man_p.name} for existing {top_name} CSR deliverables (re-run with --run-peakrdl or gen_soc_csr.sh)",
                 )
                 check(hdr_p.is_file() and ral_p.is_file(), f"{ov_docs}: incomplete {top_name} CSR deliverables")
+                inc_by_mod: dict[str, Path] = {}
+                top_rdl_txt = top_rdl_p.read_text(encoding="utf-8")
+                for ln_inc in top_rdl_txt.splitlines():
+                    m_inc = re.match(r'^\s*`include\s+"([^"]+)"', ln_inc)
+                    if m_inc:
+                        cand_p = (top_rdl_p.parent / m_inc.group(1)).resolve()
+                        if cand_p.name.endswith("_csr.rdl"):
+                            inc_by_mod[cand_p.name.removesuffix("_csr.rdl")] = cand_p
                 inc_rdls = {}
                 for rm in req_mods:
-                    inc_p = (block.parent / rm / "csr" / f"{rm}_csr.rdl").resolve()
+                    inc_p = inc_by_mod.get(rm, (block.parent / rm / "csr" / f"{rm}_csr.rdl").resolve())
                     if inc_p.is_file():
                         inc_rdls[rm] = inc_p.read_text(encoding="utf-8")
                 act_ov_m = json.loads(ov_man_p.read_text(encoding="utf-8"))
                 exp_ov_m = compute_soc_csr_manifest(
-                    top_rdl_p.read_text(encoding="utf-8"),
+                    top_rdl_txt,
                     included_rdls=inc_rdls,
                     instances=ir["instances"],
                     regs_h_bytes=hdr_p.read_bytes(),
@@ -386,8 +411,13 @@ def verify(root):
                     act_ov_m.get("manifest_sha256") == exp_ov_m["manifest_sha256"],
                     f"{hdr_p}: stale or mismatched full-chip CSR deliverables (re-run with --run-peakrdl or gen_soc_csr.sh)",
                 )
-        scopes = {x["instance_name"]: x["hier_instance"] for x in ir["instances"]}
-        flat = {i["hier_instance"]+"/"+p for i in ir["instances"] for p in paths[i["rtl_module"]]}
+        scopes = {x["instance_name"]: x.get("rel_hier_instance", x["hier_instance"]) for x in ir["instances"]}
+        flat = {
+            (f"{h}/{p}" if h else p)
+            for i in ir["instances"]
+            for h in [str(i.get("rel_hier_instance", i["hier_instance"])).strip("/")]
+            for p in paths[i["rtl_module"]]
+        }
         count += check_scripts(block, flat, scopes)
     return len(paths), count
 

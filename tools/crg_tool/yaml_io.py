@@ -347,7 +347,10 @@ def _parse_scalar_or_flow(raw: str, lineno: int) -> Any:
                 raise ValueError(f"YAML parse error at line {lineno}: invalid flow mapping entry '{tok}'")
             k = _parse_scalar_or_flow(tok[:cpos], lineno)
             v = _parse_scalar_or_flow(tok[cpos + 1 :], lineno)
-            res[str(k)] = v
+            ks = str(k)
+            if ks in res:
+                raise ValueError(f"YAML parse error at line {lineno}: duplicate mapping key '{ks}'")
+            res[ks] = v
         return res
 
     low = s.lower()
@@ -413,7 +416,7 @@ def _preprocess_lines(text: str) -> list[tuple[int, int, str]]:
             if "+" not in value:
                 body = body.rstrip("\n") + ("\n" if body.strip() and "-" not in value else "")
             stripped = stripped[:-len(value)] + json.dumps(body, ensure_ascii=False)
-        elif value.startswith(("[", "{", '"')):
+        elif value.startswith(("[", "{", '"', "'")):
             stack = []
             quote = ""
             while True:

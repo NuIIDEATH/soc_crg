@@ -829,6 +829,15 @@ def write_crg_excel(
         elif key_l == "dft_occ_mode":
             ov_col_ov[(rnum, 1)] = 8
             ov_vals.append(DataValidationRule(sqref=f"B{rnum}:B{rnum}", options=["PLACEHOLDER", "INTERNAL", "EXTERNAL"]))
+        elif key_l == "rst_mask_mode":
+            ov_col_ov[(rnum, 1)] = 8
+            ov_vals.append(DataValidationRule(sqref=f"B{rnum}:B{rnum}", options=["ALWAYS", "DEBUG_GATED", "DISABLED"]))
+        elif key_l == "asil_level":
+            ov_col_ov[(rnum, 1)] = 8
+            ov_vals.append(DataValidationRule(sqref=f"B{rnum}:B{rnum}", options=["QM", "ASIL_A", "ASIL_B", "ASIL_C", "ASIL_D"]))
+        elif key_l == "csr_cpuif":
+            ov_col_ov[(rnum, 1)] = 8
+            ov_vals.append(DataValidationRule(sqref=f"B{rnum}:B{rnum}", options=["apb3-flat", "apb4-flat", "axi4-lite-flat"]))
     # Reserve the same editing space on parent and leaf sheets. Larger tables grow.
     for _ in range(len(config_rows), 32):
         _add_ov(0, [""])

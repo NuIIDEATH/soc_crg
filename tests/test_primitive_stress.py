@@ -41,8 +41,6 @@ class TestPrimitives(unittest.TestCase):
                 with self.subTest(module=mod):
                     self.run_tool(["sby", "--prefix", str(Path(tmp)/mod), mod+".sby"], ROOT/"formal")
                     tasks = ["bmc", "prove", "cover"]
-                    if mod == "crg_clk_mux_n":
-                        tasks.append("induct")
                     for task in tasks:
                         status = (Path(tmp)/f"{mod}_{task}"/"status").read_text()
                         self.assertEqual(status.split()[0], "PASS", status)

@@ -214,8 +214,18 @@ def read_xlsx(path: str | Path, *, include_hidden: bool = False) -> dict[str, li
                         )
                     else:
                         v_el = c_el.find(f"{{{_MAIN_NS}}}v")
-                        if v_el is not None and v_el.text is not None:
-                            val = v_el.text
+                        if v_el is not None:
+                            val = v_el.text or ""
+                        elif c_el.find(f"{{{_MAIN_NS}}}f") is not None and name in {"1_Overview", "2_Clock_Tree", "3_Reset_Tree"}:
+                            if not headers or (
+                                col_idx < len(headers)
+                                and headers[col_idx]
+                                and not headers[col_idx].lower().startswith("default freq")
+                            ):
+                                raise ValueError(
+                                    f"Excel uncached formula cell in {xlsx_path.name} sheet '{name}' cell {ref or f'row {row_num}'} "
+                                    "(re-save workbook in Excel/LibreOffice to populate cached formula values)"
+                                )
 
                     cell_map[col_idx] = val.strip()
 

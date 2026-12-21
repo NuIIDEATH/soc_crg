@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -34,7 +35,7 @@ from peakrdl_uvm import UVMExporter
 from systemrdl import RDLCompileError
 
 from .graph import AnalyzedCrg, RegDef
-from .script_io import write_script
+from .script_io import compute_soc_provenance, compute_spec_sha256, get_active_spec_sha256, provenance_context, write_script
 from .soc_stitch import StitchedSoc
 
 
@@ -234,8 +235,10 @@ def generate_peakrdl_script(crg: AnalyzedCrg) -> str:
             "",
             f'peakrdl regblock "${{RDL_FILE}}" -o "${{SCRIPT_DIR}}/../rtl" --cpuif {cfg.csr_cpuif}{aw_flag} --default-reset arst_n --err-if-bad-addr --err-if-bad-rw',
             f'for sv in "${{SCRIPT_DIR}}/../rtl/{mod_csr}"{{_pkg,}}.sv; do',
-            '    { echo \'`timescale 1ns/1ps\'; cat "$sv"; } > "$sv.tmp"',
-            '    mv "$sv.tmp" "$sv"',
+            '    if ! head -n 5 "$sv" | grep -q \'`timescale\'; then',
+            '        { echo \'`timescale 1ns/1ps\'; cat "$sv"; } > "$sv.tmp"',
+            '        mv "$sv.tmp" "$sv"',
+            '    fi',
             "done",
             f'python3 -c "{py_manifest}" "${{RDL_FILE}}" "${{SCRIPT_DIR}}/../rtl/{mod_csr}.sv" "${{SCRIPT_DIR}}/../rtl/{mod_csr}_pkg.sv" "${{MANIFEST_FILE}}" "{cfg.csr_cpuif}" "{cfg.apb_addr_width}"',
             f'peakrdl uvm "${{RDL_FILE}}" -o "${{SCRIPT_DIR}}/../docs/{mod_csr}_ral_pkg.sv"',
@@ -393,10 +396,14 @@ def write_rdl_files(crg: AnalyzedCrg, out_dir: Path, run_peakrdl: bool = False) 
     optionally run in-process `csr_gen` PeakRDL backends.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
+    sha = get_active_spec_sha256() or compute_spec_sha256(getattr(crg.spec, "source_file", ""))
     block = crg_to_csr_block_ir(crg)
     p_rdl = out_dir / f"{block.name}.rdl"
     emit_block_rdl(block, p_rdl)
-    p_rdl.write_text(p_rdl.read_text(encoding="utf-8").rstrip("\n") + "\n", encoding="utf-8")
+    rdl_body = p_rdl.read_text(encoding="utf-8").rstrip("\n") + "\n"
+    if sha:
+        rdl_body = f"// Spec-SHA256 : {sha}\n" + rdl_body
+    p_rdl.write_text(rdl_body, encoding="utf-8")
 
     p_xlsx = out_dir / f"{block.name}.xlsx"
     rc_x, bag_x, _ = convert_rdl_to_excel(
@@ -412,7 +419,8 @@ def write_rdl_files(crg: AnalyzedCrg, out_dir: Path, run_peakrdl: bool = False) 
         raise RuntimeError(f"csr_gen RDL->Excel export failed for {block.name}: {msgs}")
 
     p_sh = out_dir / "gen_csr.sh"
-    write_script(p_sh, generate_peakrdl_script(crg))
+    with provenance_context(sha):
+        write_script(p_sh, generate_peakrdl_script(crg))
     p_sh.chmod(0o755)
 
     written = [p_rdl, p_xlsx, p_sh]
@@ -589,13 +597,30 @@ def compute_soc_csr_manifest(
     return payload
 
 
-def _soc_manifest_inputs(soc: StitchedSoc, rdl_path: Path) -> tuple[dict[str, str], list[dict[str, object]]]:
+def _soc_manifest_inputs(
+    soc: StitchedSoc,
+    rdl_path: Path,
+    csr_dirs: dict[str, Path] | None = None,
+) -> tuple[dict[str, str], list[dict[str, object]]]:
     included: dict[str, str] = {}
+    inc_by_mod: dict[str, Path] = {}
+    if rdl_path.is_file():
+        for ln in rdl_path.read_text(encoding="utf-8").splitlines():
+            m_inc = re.match(r'^\s*`include\s+"([^"]+)"', ln)
+            if m_inc:
+                cand = (rdl_path.parent / m_inc.group(1)).resolve()
+                if cand.name.endswith("_csr.rdl"):
+                    inc_by_mod[cand.name.removesuffix("_csr.rdl")] = cand
     for c in soc.crgs:
         mod = c.spec.config.module_name
         if mod in included:
             continue
-        inc_p = (rdl_path.parent / ".." / ".." / mod / "csr" / f"{mod}_csr.rdl").resolve()
+        if csr_dirs and mod in csr_dirs:
+            inc_p = (csr_dirs[mod] / f"{mod}_csr.rdl").resolve()
+        elif mod in inc_by_mod:
+            inc_p = inc_by_mod[mod]
+        else:
+            inc_p = (rdl_path.parent / ".." / ".." / mod / "csr" / f"{mod}_csr.rdl").resolve()
         if inc_p.is_file():
             included[mod] = inc_p.read_text(encoding="utf-8")
     insts = [
@@ -657,14 +682,16 @@ def generate_full_soc_peakrdl_script(
         )
         mods_json = json.dumps(sorted({c.spec.config.module_name for c in soc.crgs}))
         lines.append(
-            "python3 -c 'import hashlib, json, pathlib, sys; "
+            "python3 -c 'import hashlib, json, pathlib, re, sys; "
             "rdl_p, hdr_p, ral_p, out_p, insts_s, mods_s = sys.argv[1:7]; "
             "norm = lambda s: \"\\n\".join(ln for ln in s.splitlines() if not ln.lstrip().startswith(\"// @src:\")) + \"\\n\"; "
+            "rdl_txt = pathlib.Path(rdl_p).read_text(encoding=\"utf-8\"); "
             "rdl_dir = pathlib.Path(rdl_p).parent; "
+            "inc_map = {p.name.removesuffix(\"_csr.rdl\"): p for m in re.finditer(r\"(?m)^\\s*`include\\s+\\\"([^\\\"]+)\\\"\", rdl_txt) for p in [(rdl_dir / m.group(1)).resolve()] if p.name.endswith(\"_csr.rdl\")}; "
             "inc = {}; "
-            "[inc.__setitem__(m, hashlib.sha256(norm((rdl_dir / \"../..\" / m / \"csr\" / f\"{m}_csr.rdl\").resolve().read_text(encoding=\"utf-8\")).encode(\"utf-8\")).hexdigest()) "
-            "for m in json.loads(mods_s) if (rdl_dir / \"../..\" / m / \"csr\" / f\"{m}_csr.rdl\").resolve().is_file()]; "
-            "p = {\"rdl_sha256\": hashlib.sha256(norm(pathlib.Path(rdl_p).read_text(encoding=\"utf-8\")).encode(\"utf-8\")).hexdigest(), "
+            "[inc.__setitem__(m, hashlib.sha256(norm(p.read_text(encoding=\"utf-8\")).encode(\"utf-8\")).hexdigest()) "
+            "for m in json.loads(mods_s) for p in [inc_map.get(m, (rdl_dir / \"../..\" / m / \"csr\" / f\"{m}_csr.rdl\").resolve())] if p.is_file()]; "
+            "p = {\"rdl_sha256\": hashlib.sha256(norm(rdl_txt).encode(\"utf-8\")).hexdigest(), "
             "\"included_rdls\": inc, \"instances\": json.loads(insts_s), "
             "\"regs_h_sha256\": hashlib.sha256(pathlib.Path(hdr_p).read_bytes()).hexdigest(), "
             "\"ral_sv_sha256\": hashlib.sha256(pathlib.Path(ral_p).read_bytes()).hexdigest()}; "
@@ -687,6 +714,7 @@ def _export_full_soc_via_csr_gen(
     docs_dir: Path,
     *,
     soc: StitchedSoc | None = None,
+    csr_dirs: dict[str, Path] | None = None,
 ) -> list[Path]:
     """Compile aggregated top RDL and export UVM RAL, exploded C Header, offline HTML, and IP-XACT via `csr_gen`."""
     bag = DiagnosticBag()
@@ -714,7 +742,7 @@ def _export_full_soc_via_csr_gen(
         _append_soc_header_base_guards(cheader_p, soc)
 
     if soc is not None:
-        inc_rdls, inst_meta = _soc_manifest_inputs(soc, rdl_path)
+        inc_rdls, inst_meta = _soc_manifest_inputs(soc, rdl_path, csr_dirs=csr_dirs)
         manifest = compute_soc_csr_manifest(
             rdl_path.read_text(encoding="utf-8"),
             included_rdls=inc_rdls,
@@ -748,7 +776,11 @@ def write_full_soc_rdl(
     rdl_name = f"{top_name}.rdl"
     sh_name = f"gen_{soc.scope_name}_csr.sh" if soc.is_partial else "gen_soc_csr.sh"
     p_rdl = out_dir / rdl_name
-    p_rdl.write_text(generate_full_soc_rdl(soc, out_dir, csr_dirs), encoding="utf-8")
+    soc_sha = get_active_spec_sha256() or compute_soc_provenance(soc.crgs)[0]
+    soc_rdl = generate_full_soc_rdl(soc, out_dir, csr_dirs)
+    if soc_sha:
+        soc_rdl = f"// Spec-SHA256 : {soc_sha}\n" + soc_rdl
+    p_rdl.write_text(soc_rdl, encoding="utf-8")
 
     p_xlsx = out_dir / f"{top_name}.xlsx"
     rc_x, bag_x, _ = convert_rdl_to_excel(
@@ -770,33 +802,43 @@ def write_full_soc_rdl(
         for c in soc.crgs
     }
     wb = openpyxl.load_workbook(p_xlsx)
-    ws = wb.active
-    hdr_row = None
-    col_idx: dict[str, int] = {}
-    for r_i in range(1, min(ws.max_row, 20) + 1):
-        vals = [ws.cell(r_i, c_i).value for c_i in range(1, ws.max_column + 1)]
-        if "InstName" in vals and "WindowSize" in vals:
-            hdr_row = r_i
-            col_idx = {str(v): i + 1 for i, v in enumerate(vals) if v is not None}
-            break
-    if hdr_row is not None:
-        inst_c = col_idx["InstName"]
-        win_c = col_idx["WindowSize"]
-        desc_c = col_idx.get("Desc")
-        for r_i in range(hdr_row + 1, ws.max_row + 1):
-            iname = ws.cell(r_i, inst_c).value
-            if iname in win_by_inst:
-                occ = ws.cell(r_i, win_c).value
-                ws.cell(r_i, win_c).value = f"0x{win_by_inst[iname]:X}"
-                if desc_c is not None and occ:
-                    cur_desc = str(ws.cell(r_i, desc_c).value or "")
-                    if "reg_span=" not in cur_desc:
-                        ws.cell(r_i, desc_c).value = f"{cur_desc} [reg_span={occ}]".strip()
-        wb.save(p_xlsx)
+    try:
+        ws = wb.active
+        hdr_row = None
+        col_idx: dict[str, int] = {}
+        for r_i in range(1, min(ws.max_row, 20) + 1):
+            vals = [ws.cell(r_i, c_i).value for c_i in range(1, ws.max_column + 1)]
+            if "InstName" in vals and "WindowSize" in vals:
+                hdr_row = r_i
+                col_idx = {str(v): i + 1 for i, v in enumerate(vals) if v is not None}
+                break
+        if hdr_row is not None:
+            inst_c = col_idx["InstName"]
+            win_c = col_idx["WindowSize"]
+            desc_c = col_idx.get("Desc")
+            for r_i in range(hdr_row + 1, ws.max_row + 1):
+                iname = ws.cell(r_i, inst_c).value
+                if iname in win_by_inst:
+                    occ = ws.cell(r_i, win_c).value
+                    ws.cell(r_i, win_c).value = f"0x{win_by_inst[iname]:X}"
+                    if desc_c is not None and occ:
+                        cur_desc = str(ws.cell(r_i, desc_c).value or "")
+                        if "reg_span=" not in cur_desc:
+                            ws.cell(r_i, desc_c).value = f"{cur_desc} [reg_span={occ}]".strip()
+            tmp_xlsx = p_xlsx.with_suffix(".xlsx.tmp")
+            try:
+                wb.save(tmp_xlsx)
+                tmp_xlsx.replace(p_xlsx)
+            except Exception:
+                tmp_xlsx.unlink(missing_ok=True)
+                raise
+    finally:
+        wb.close()
 
     all_explicit = all(c.spec.config.apb_base_addr_explicit for c in soc.crgs)
     p_sh = out_dir / sh_name
-    write_script(p_sh, generate_full_soc_peakrdl_script(top_name=top_name, all_explicit=all_explicit, soc=soc))
+    with provenance_context(soc_sha):
+        write_script(p_sh, generate_full_soc_peakrdl_script(top_name=top_name, all_explicit=all_explicit, soc=soc))
     p_sh.chmod(0o755)
 
     written = [p_rdl, p_xlsx, p_sh]
@@ -806,5 +848,6 @@ def write_full_soc_rdl(
             p_rdl,
             docs_dir=out_dir.parent / "docs",
             soc=soc,
+            csr_dirs=csr_dirs,
         )
     return written

@@ -1495,6 +1495,37 @@ def solve_single_mode(
         final_init_pll, True
     )
 
+    # R7-02: Verify every GF_MUX arbitration clock (channel 0 / parents[0]) stays continuously active in this mode
+    for m_name in clk_topo:
+        m = clk_nodes_map[m_name]
+        if m.cell_type != "GF_MUX" or not m.parents:
+            continue
+        p0 = m.parents[0]
+        vis_arb: set[str] = set()
+        stk_arb = [p0]
+        while stk_arb:
+            cur = stk_arb.pop()
+            if cur in vis_arb:
+                continue
+            vis_arb.add(cur)
+            cur_ch = _pub_clk_name(clk_nodes_map[cur]) if cur in clk_nodes_map else cur
+            if cur in gated_off or cur_ch in gated_off or cur_freq.get(cur, 0.0) <= 0.0:
+                errors.append(
+                    f"{mod} Mode '{mode.name}': GF_MUX '{_pub_clk_name(m)}' arbitration channel 0 "
+                    f"('{p0}') is gated OFF via '{cur}' — channel 0 must remain continuously active "
+                    f"for glitch-free arbitration!"
+                )
+                break
+            if cur in clk_nodes_map:
+                cn = clk_nodes_map[cur]
+                if cn.cell_type in {"MUX", "GF_MUX"} and cn.parents:
+                    if cur in mux_locks:
+                        stk_arb.append(mux_locks[cur][1])
+                    else:
+                        stk_arb.append(cn.parents[0])
+                else:
+                    stk_arb.extend(cn.parents)
+
     return ResolvedMode(
         mode=mode,
         pll_overrides=pll_overrides,
@@ -1596,6 +1627,8 @@ def analyze_crg(spec: CrgSpec) -> AnalyzedCrg:
             reserved_ports |= {"s_apb_pprot", "s_apb_pstrb"}
     if cfg.enable_clk_obs:
         reserved_ports.add("clk_obs_out")
+    if cfg.rst_mask_mode == "DEBUG_GATED" and any(s.src_type in {"WDT", "DBG"} for s in spec.rst_sources):
+        reserved_ports.add("lcs_debug_en")
     for s in spec.clk_sources:
         if s.has_lock:
             reserved_ports.add(f"{s.name}_lock")
@@ -1928,10 +1961,28 @@ def analyze_crg(spec: CrgSpec) -> AnalyzedCrg:
         s for s in spec.rst_sources
         if s.src_type not in {"POR", "TOP_IN"} and s.name != spec.config.por_rst_name
     ]
-    rst_mask_sources = [s for s in spec.rst_sources if s.src_type in {"WDT", "DBG"}]
+    rst_mask_sources = (
+        []
+        if spec.config.rst_mask_mode == "DISABLED"
+        else [s for s in spec.rst_sources if s.src_type in {"WDT", "DBG"}]
+    )
 
     # 7. Additional Tapeout DRC checks (APB Boot Deadlock, OCC-Before-DIV, GF_MUX Safe Root, Dangling Nodes)
     # 7a. Internal APB clock & reset boot deadlock DRC (full ancestor walk!)
+    def _rst_held_at_boot(rname: str) -> str | None:
+        vis_rh: set[str] = set()
+        stk_rh = [rname]
+        while stk_rh:
+            rcur = stk_rh.pop()
+            if rcur in vis_rh or rcur not in rst_nodes_map:
+                continue
+            vis_rh.add(rcur)
+            rn_cur = rst_nodes_map[rcur]
+            if rn_cur.sw_ctrl and rn_cur.default_deassert == 0:
+                return rcur
+            stk_rh.extend(rn_cur.parents)
+        return None
+
     apb_clk = spec.config.apb_clk_name
     if apb_clk in clk_nodes_map:
         if clk_nodes_map[apb_clk].cell_type == "CLKEN":
@@ -1950,6 +2001,11 @@ def analyze_crg(spec: CrgSpec) -> AnalyzedCrg:
                 errors.append(
                     f"{mod}: APB clock '{apb_clk}' depends on default-OFF clock gate '{cur}' "
                     "(CSR boot deadlock: APB clock must be default-ON / FIXED_ON or ungated!)"
+                )
+            elif cur in cbc_by_clk and (held_rst := _rst_held_at_boot(cbc_by_clk[cur].rst_node)):
+                errors.append(
+                    f"{mod}: APB clock '{apb_clk}' depends on CBC-gated clock '{cur}' bound to "
+                    f"SW_HOLD reset '{held_rst}' (CSR boot deadlock: CBC holds clock OFF at reset!)"
                 )
             elif (cn.cell_type == "ICG" and cn.sw_ctrl) or (cn.cell_type == "SYNC_DIV" and cn.icg_sw_ctrl):
                 warnings.append(
@@ -2102,6 +2158,12 @@ def analyze_crg(spec: CrgSpec) -> AnalyzedCrg:
                             f"{mod}: GF_MUX '{name}' default sel=0 branch '{p0}' depends on default-OFF "
                             f"gate '{cur}' (glitch-free mux dead-clock lockup hazard at boot!)"
                         )
+                    elif cur in cbc_by_clk and (held_rst := _rst_held_at_boot(cbc_by_clk[cur].rst_node)):
+                        errors.append(
+                            f"{mod}: GF_MUX '{name}' default sel=0 branch '{p0}' depends on CBC-gated "
+                            f"clock '{cur}' bound to SW_HOLD reset '{held_rst}' "
+                            "(glitch-free mux dead-clock lockup hazard at boot!)"
+                        )
                     if cn.cell_type in {"MUX", "GF_MUX"} and cn.parents:
                         stk_p0.append(cn.parents[0])
                     else:
@@ -2111,46 +2173,6 @@ def analyze_crg(spec: CrgSpec) -> AnalyzedCrg:
                         f"{mod}: GF_MUX '{name}' default sel=0 branch '{p0}' originates from locked PLL "
                         f"'{cur}'; recommend an always-on OSC/XTAL safe clock on sel=0"
                     )
-            # 7c-2. GF_MUX non-zero branches originating from stoppable PAD sources (directly or
-            #       through static MUX / DIV / BUF / ICG) must declare has_lock=Y so dead-clock
-            #       fallback can recover. Stop traversal only at an upstream GF_MUX (self-healing).
-            # 7c-3. Reject stoppable gate (ICG / SYNC_DIV / CBC) upstream of DIV/INV before a GF_MUX
-            #       non-zero branch: stopping the gate can freeze the divider output HIGH and cause
-            #       early pulse truncation when GF_MUX dead-clock recovery masks the branch.
-            for p_alt in n.parents[1:]:
-                vis_pa: set[tuple[str, str]] = set()
-                stk_pa: list[tuple[str, str]] = [(p_alt, "")]
-                while stk_pa:
-                    cur_pa, div_after = stk_pa.pop()
-                    state_k = (cur_pa, div_after)
-                    if state_k in vis_pa:
-                        continue
-                    vis_pa.add(state_k)
-                    if cur_pa in clk_sources_map:
-                        src_pa = clk_sources_map[cur_pa]
-                        if src_pa.src_type == "PAD" and not src_pa.has_lock:
-                            errors.append(
-                                f"{mod}: GF_MUX '{name}' branch '{p_alt}' originates from stoppable PAD source "
-                                f"'{cur_pa}' without dead-clock indicator (set has_lock=Y on '{cur_pa}' or use static MUX)"
-                            )
-                    elif cur_pa in clk_nodes_map:
-                        cn_pa = clk_nodes_map[cur_pa]
-                        is_stoppable_gate = (
-                            cur_pa in cbc_by_clk
-                            or (cn_pa.cell_type == "ICG" and (cn_pa.sw_ctrl or cn_pa.hw_cg or cn_pa.default_en == 0))
-                            or (cn_pa.cell_type == "SYNC_DIV" and (cn_pa.icg_sw_ctrl or cn_pa.hw_cg or cn_pa.default_en == 0))
-                        )
-                        if is_stoppable_gate and div_after:
-                            errors.append(
-                                f"{mod}: GF_MUX '{name}' branch '{p_alt}' places divider/inverter '{div_after}' "
-                                f"downstream of stoppable gate '{cur_pa}' (stopping '{cur_pa}' can freeze '{div_after}' "
-                                f"HIGH and truncate pulses on GF_MUX recovery; move the gate after '{div_after}' or after '{name}')"
-                            )
-                        if cn_pa.cell_type == "GF_MUX":
-                            continue
-                        next_div = div_after or (cur_pa if cn_pa.cell_type in {"DIV", "INV"} else "")
-                        for pp in cn_pa.parents:
-                            stk_pa.append((pp, next_div))
 
     # 7d. Clock-Group DRC: alert when >=2 independent dynamic DIVs (non-SYNC_DIV) share the same async_group
     dyn_divs_by_grp: dict[str, list[str]] = defaultdict(list)
@@ -2283,104 +2305,3 @@ def analyze_crg(spec: CrgSpec) -> AnalyzedCrg:
         node_reg_fields=node_reg_fields,
         warnings=warnings,
     )
-
-
-def gf_mux_dead_clr_expr(
-    crg: AnalyzedCrg,
-    branch_p: str,
-) -> tuple[str, list[str], set[str]]:
-    """Compute `(rtl_expr, launch_clks, stat_nodes)` for a GF_MUX non-zero branch `branch_p`.
-
-    - `rtl_expr`: active-high alive indicator (`1'b1` = always alive, `0` = dead/stopped).
-      Uses ONLY 1-cycle settled status / lock signals (`pll_lock_sync_*`, `clk_en_stat_*`
-      for both ICG/SYNC_DIV and CBC-gated ICGs) and propagates through static `MUX`es using
-      the MUX's active select vector `|(sel_1hot & parent_alive_vec)`.
-    - `launch_clks`: ordered unique list of launch clock domains driving `rtl_expr` (for SDC CDC).
-    - `stat_nodes`: set of clock node names whose `clk_en_stat_<node>` net is referenced.
-    """
-    locked_names = {p.name for p in crg.locked_plls}
-    apb_clk = crg.spec.config.apb_clk_name
-
-    def _rec(cur: str, visiting: frozenset[str]) -> tuple[str, list[str], set[str]]:
-        if cur in visiting:
-            return "1'b1", [], set()
-        vis2 = visiting | {cur}
-        if cur in locked_names:
-            return f"pll_lock_sync_{cur}", [cur], set()
-        if cur not in crg.clk_nodes_map:
-            return "1'b1", [], set()
-        cn = crg.clk_nodes_map[cur]
-        if cn.cell_type == "GF_MUX":
-            # Upstream GF_MUX has its own always-alive ch0 dead-clock fallback.
-            return "1'b1", [], set()
-        if cn.cell_type == "MUX":
-            if not cn.parents:
-                return "1'b1", [], set()
-            if not cn.sw_ctrl:
-                return _rec(cn.parents[0], vis2)
-            p_exprs: list[str] = []
-            launches: list[str] = []
-            stats: set[str] = set()
-            for pp in cn.parents:
-                pe, pl, ps = _rec(pp, vis2)
-                p_exprs.append(pe)
-                launches.extend(pl)
-                stats |= ps
-            if all(pe == "1'b1" for pe in p_exprs):
-                return "1'b1", [], set()
-            alive_vec = "{ " + ", ".join(reversed(p_exprs)) + " }"
-            all_l = list(dict.fromkeys([apb_clk, *launches]))
-            return f"(|(mux_sel_1hot_{cur} & {alive_vec}))", all_l, stats
-
-        terms: list[str] = []
-        launches = []
-        stats = set()
-        if cur in crg.cbc_by_clk:
-            cb = crg.cbc_by_clk[cur]
-            terms.append(f"clk_en_stat_{cur}")
-            launches.append(cb.parent_clk)
-            stats.add(cur)
-        elif cn.cell_type == "ICG":
-            if cn.sw_ctrl or cn.hw_cg:
-                terms.append(f"clk_en_stat_{cur}")
-                if cn.parents:
-                    launches.append(cn.parents[0])
-                stats.add(cur)
-            elif cn.default_en == 0:
-                return "1'b0", [], set()
-        elif cn.cell_type == "SYNC_DIV":
-            if cn.icg_sw_ctrl or cn.hw_cg:
-                terms.append(f"clk_en_stat_{cur}")
-                if cn.parents:
-                    launches.append(cn.parents[0])
-                stats.add(cur)
-            elif cn.default_en == 0:
-                return "1'b0", [], set()
-
-        for pp in cn.parents:
-            pe, pl, ps = _rec(pp, vis2)
-            if pe == "1'b0":
-                return "1'b0", [], set()
-            if pe != "1'b1":
-                terms.append(pe)
-                launches.extend(pl)
-                stats |= ps
-
-        dedup_t = list(dict.fromkeys(terms))
-        dedup_l = list(dict.fromkeys(launches))
-        if not dedup_t:
-            return "1'b1", [], set()
-        expr = dedup_t[0] if len(dedup_t) == 1 else "(" + " & ".join(dedup_t) + ")"
-        return expr, dedup_l, stats
-
-    return _rec(branch_p, frozenset())
-
-
-def gf_mux_dead_clr_sources(crg: AnalyzedCrg, branch_p: str) -> list[tuple[str, str | None]]:
-    """Backward-compatible helper returning `[(rtl_expr, launch_clk), ...]` for SDC/constraints."""
-    expr, launches, _ = gf_mux_dead_clr_expr(crg, branch_p)
-    if expr == "1'b1":
-        return []
-    if not launches:
-        return [(expr, None)]
-    return [(expr, lc) for lc in launches]

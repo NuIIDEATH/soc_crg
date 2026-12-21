@@ -369,7 +369,7 @@ class TestSocCrgFullSuite(unittest.TestCase):
     def test_published_workbook_integrity(self):
         from crg_tool.xlsx_io import RichSheet, write_rich_xlsx
 
-        for path in sorted((_REPO_ROOT / "examples").rglob("*.xlsx")):
+        for path in sorted(p for p in (_REPO_ROOT / "examples").rglob("*.xlsx") if not p.name.startswith("~$")):
             with self.subTest(example=path.name):
                 self._verify_xlsx_openxml(path)
 
@@ -417,7 +417,7 @@ class TestSocCrgFullSuite(unittest.TestCase):
             build_hierarchical_example(root)
             expected = None
             for folder in (root, _REPO_ROOT / "examples"):
-                for path in [*folder.glob("*.xlsx"), *(folder / "hierarchical").glob("*.xlsx")]:
+                for path in [p for p in [*folder.glob("*.xlsx"), *(folder / "hierarchical").glob("*.xlsx")] if not p.name.startswith("~$")]:
                     rows = read_xlsx(path)["1_Overview"]
                     sections = {v[0].split()[0]: i for i, v in rows if v and v[0].startswith("[")}
                     self.assertEqual(sections, {
@@ -737,18 +737,21 @@ class TestSocCrgFullSuite(unittest.TestCase):
             self.assertIn("*u_dft_por_rst_mux", full_dt)
             full_ns = (ov_cdir / "soc_full_dft_nonscan.tcl").read_text(encoding="utf-8")
             self.assertIn("set_scan_element false", full_ns)
-            self.assertIn("set_clock_balance_points -consider_for_balancing false", full_dt)
-            self.assertIn("set_db $ck_pins .cts_sink_type ignore", full_dt)
-            self.assertIn("_crg_create_sync_skew_group sg_top_crg_sys_fab", full_dt)
-            self.assertIn("create_clock_balance_group -name $_g -objects $_sg_clks", full_dt)
-            self.assertIn("create_skew_group -name $_g -sources $_srcs", full_dt)
+            full_cts = (ov_cdir / "soc_full_cts_innovus.tcl").read_text(encoding="utf-8")
+            self.assertIn("set_clock_balance_points -consider_for_balancing false", full_cts)
+            self.assertIn("set_db $ck_pins .cts_sink_type ignore", full_cts)
+            self.assertIn("_crg_create_sync_skew_group sg_top_crg_sys_fab", full_cts)
+            self.assertIn("create_clock_balance_group -name $_g -objects $_sg_clks", full_cts)
+            self.assertIn("create_skew_group -name $_g -sources $_srcs", full_cts)
+            self.assertNotIn("_crg_create_sync_skew_group", full_dt)
             self.assertIn("u_clk_tree/u_anchor_clk_axi_fab", full_dt)
             self.assertIn("u_clk_tree/u_anchor_clk_sys_div2", full_dt)
             self.assertIn("u_clk_tree/u_anchor_clk_sys_root", full_dt)
             self.assertIn("u_clk_tree/u_clk_ddr_ctrl_div/u_div_out_mux", full_dt)
             self.assertIn("u_clk_tree/u_clk_ddr_ctrl_div/u_odd_even_mux", full_dt)
             self.assertIn("u_clk_tree/u_clk_obs/u_obs_in_icg", full_dt)
-            self.assertIn('set CRG_HIER(cpu_subsys_crg)', full_vc)
+            self.assertIn('set _CRG_DEFAULT_HIER(cpu_subsys_crg)', full_vc)
+            self.assertNotIn('set CRG_HIER(', full_vc)
             self.assertIn('u_clk_tree/u_clk_obs/clk_obs_out', full_vc)
             self.assertIn('u_clk_tree.u_clk_obs.clk_obs_out', full_jg)
             self.assertIn('reg_rst_mask_wdt_rst_req', full_vc)
@@ -2423,15 +2426,16 @@ class TestSocCrgFullSuite(unittest.TestCase):
             self.assertIn(occ + "u_occ_scan_icg/clk_in", dft_case_inv)
             for val in (0, 1):
                 self.assertRegex(dft_case_inv, rf"set_case_analysis {val} .*{occ}u_occ_scan_icg/en")
+            cts_tcl = (out_dir / "constraints" / "inv_crg_cts_innovus.tcl").read_text(encoding="utf-8")
             self.assertIn(occ + 'u_occ_scan_icg"', dt_tcl)
-            self.assertIn(occ + "u_sync_rst_scan/*", dt_tcl)
-            self.assertNotIn("u_clk_tree/*/u_sync_rst/*", dt_tcl)
-            self.assertNotIn("u_clk_tree/*/u_sync_se/*", dt_tcl)
+            self.assertIn(occ + "u_sync_rst_scan/*", cts_tcl)
+            self.assertNotIn("u_clk_tree/*/u_sync_rst/*", cts_tcl)
+            self.assertNotIn("u_clk_tree/*/u_sync_se/*", cts_tcl)
 
             # V4 P0-1 & P1-1 regressions:
             self.assertIn('get_cells -quiet -hier -filter "full_name =~ ${pattern} && is_hierarchical == false"', dt_tcl)
             self.assertIn('get_cells -quiet -hier -filter "full_name =~ ${hinst_pat}/* && is_sequential == true"', ns_tcl)
-            self.assertIn('get_pins -quiet -hier -filter "full_name =~ ${pattern} && is_clock_pin == true"', dt_tcl)
+            self.assertIn('get_pins -quiet -hier -filter "full_name =~ ${pattern} && is_clock_pin == true"', cts_tcl)
             self.assertIn('"u_clk_tree/u_clk_occ_test/u_occ_fast_icg"', dt_tcl)
 
             # V5 P1-1 & P2-1 regressions:
@@ -2876,7 +2880,8 @@ reset_tree:
             # P0-1: Track B *_top_integ.tcl (balanced braces/brackets, dual-vendor detect, deferred async)
             wo_integ = (wo_ov / "sdc" / "cpu_infra_crg_top_integ.tcl").read_text(encoding="utf-8")
             self.assertIn("proc _crg_pin_or_port {path}", wo_integ)
-            self.assertIn("get_db $obj .clocks.base_name", wo_integ)
+            self.assertIn("get_clocks -quiet -of_objects $obj", wo_integ)
+            self.assertNotIn("get_db $obj .clocks.base_name", wo_integ)
             self.assertIn("sizeof_collection $c_col", wo_integ)
             self.assertIn("foreach_in_collection c $c_col", wo_integ)
             self.assertIn("CRG_DEFERRED_ASYNC_GROUPS", wo_integ)
@@ -4275,7 +4280,7 @@ reset_tree:
         .clk_in(clk_in), .rst_n(rst_n), .sel_1hot(sel_1hot),
         .scan_mode(scan_mode), .atspeed_mode(atspeed_mode),
         .active_sel(active_sel), .clk_out(mux_out),
-        .clk_dead_clr(3'b000), .dft_rst_bypass(1'b0), .dft_rst_n(1'b1)
+        .dft_rst_bypass(1'b0), .dft_rst_n(1'b1)
     );
     crg_clk_div_fixed #(.DIV_RATIO(1)) u_div1 (
         .clk_in(clk_in[0]), .rst_n(rst_n),
@@ -4486,8 +4491,10 @@ reset_tree:
             self.assertIn(".clk           (apb_clk_scan_safe),", top_sv)
             self.assertIn(".pll_nolock (pll_nolock_scan_safe)", top_sv)
 
-            # P2-1: u_sync_pll_en CTS ignore pin in dont_touch.tcl
-            self.assertIn('_crg_cts_ignore_clk_pins "${_hp}u_clk_tree/u_pll_gate_*/u_sync_pll_en/*"', dt_tcl)
+            # P2-1: u_sync_pll_en CTS ignore pin in *_cts_innovus.tcl (not dont_touch.tcl)
+            cts_ul = (out_ul / "constraints" / "ul_pll_crg_cts_innovus.tcl").read_text(encoding="utf-8")
+            self.assertIn('_crg_cts_ignore_clk_pins "${_hp}u_clk_tree/u_pll_gate_*/u_sync_pll_en/*"', cts_ul)
+            self.assertNotIn("_crg_cts_ignore_clk_pins", dt_tcl)
 
             # Verilator -Wall lint
             if verilator and (out_ul / "rtl" / "ul_pll_crg_csr.sv").exists():
@@ -4625,7 +4632,7 @@ reset_tree:
             self.skipTest("Verilator and PeakRDL required for clock propagation simulation")
         with tempfile.TemporaryDirectory() as td:
             out = Path(td) / "soc"
-            specs = sorted((_REPO_ROOT / "examples").glob("*.xlsx"))
+            specs = sorted(p for p in (_REPO_ROOT / "examples").glob("*.xlsx") if not p.name.startswith("~$"))
             self.assertEqual(cli_main([*map(str, specs), "-o", str(out), "--run-peakrdl"]), 0)
             filelist = out / "soc_overview/rtl/soc_full_crg_filelist_abs.f"
             build = subprocess.run([
@@ -9107,7 +9114,7 @@ reset_tree:
                 self.assertEqual(sim.returncode, 0, f"P0-01 sim failed:\n{sim.stdout}\n{sim.stderr}")
                 self.assertIn("P0_01_PASS", sim.stdout)
 
-                # --- P0-02 / R2-01: GF_MUX dead-branch fallback across ALL 5 phase pairs (stuck LOW/HIGH, before/during/after ack) + resume ---
+                # --- P0-02 (R6-01 updated): GF_MUX glitch-free handover + planned switch-away (SYNC_STAGES=2 & 3) ---
                 tb_mux = tdir / "tb_p0_02.sv"
                 tb_mux.write_text(
                     "`timescale 1ps/1ps\n"
@@ -9118,40 +9125,38 @@ reset_tree:
                     "  wire o2, o3;\n"
                     "  always #500 refclk = !refclk;\n"
                     "  initial #100 forever #700 if (!halted) remote = !remote;\n"
-                    "  // Active-low clk_dead_clr[1] = ~halted (models PLL lock or SW/HW clock-gate enable)\n"
-                    "  wire [1:0] dead_n = {~halted, 1'b1};\n"
-                    "  crg_clk_mux_n #(.NUM_CLK(2), .SYNC_STAGES(2), .DEAD_ACTIVE_LOW(1)) m2 (\n"
-                    "    .clk_in({remote, refclk}), .rst_n(rst_n), .sel_1hot(sel), .clk_dead_clr(dead_n),\n"
+                    "  crg_clk_mux_n #(.NUM_CLK(2), .SYNC_STAGES(2)) m2 (\n"
+                    "    .clk_in({remote, refclk}), .rst_n(rst_n), .sel_1hot(sel),\n"
                     "    .scan_mode(1'b0), .atspeed_mode(1'b0), .dft_rst_bypass(1'b0), .dft_rst_n(1'b1),\n"
                     "    .active_sel(a2), .clk_out(o2));\n"
-                    "  crg_clk_mux_n #(.NUM_CLK(2), .SYNC_STAGES(3), .DEAD_ACTIVE_LOW(1)) m3 (\n"
-                    "    .clk_in({remote, refclk}), .rst_n(rst_n), .sel_1hot(sel), .clk_dead_clr(dead_n),\n"
+                    "  crg_clk_mux_n #(.NUM_CLK(2), .SYNC_STAGES(3)) m3 (\n"
+                    "    .clk_in({remote, refclk}), .rst_n(rst_n), .sel_1hot(sel),\n"
                     "    .scan_mode(1'b0), .atspeed_mode(1'b0), .dft_rst_bypass(1'b0), .dft_rst_n(1'b1),\n"
                     "    .active_sel(a3), .clk_out(o3));\n"
                     "  always @(a2 or a3) if (rst_n) begin\n"
                     "    assert ($onehot0(a2)) else $fatal(1, \"a2 not onehot0: %b\", a2);\n"
                     "    assert ($onehot0(a3)) else $fatal(1, \"a3 not onehot0: %b\", a3);\n"
                     "  end\n"
+                    "  time last2, last3;\n"
+                    "  always @(o2) begin if (rst_n && last2 > 0) assert ($time - last2 >= 500) else $fatal(1, \"o2 runt %0t\", $time - last2); last2 = $time; end\n"
+                    "  always @(o3) begin if (rst_n && last3 > 0) assert ($time - last3 >= 500) else $fatal(1, \"o3 runt %0t\", $time - last3); last3 = $time; end\n"
                     "  int e2, e3;\n"
                     "  always @(posedge o2) e2++;\n"
                     "  always @(posedge o3) e3++;\n"
-                    "  int stops[5] = '{27010, 28010, 34410, 34410, 35110};\n"
-                    "  int backs[5] = '{31610, 31610, 31610, 41000, 41000};\n"
                     "  initial begin\n"
                     "    for (int idx = 0; idx < 5; idx++) begin\n"
-                    "      rst_n = 0; sel = 2'b01; halted = 0; #7001; rst_n = 1;\n"
-                    "      fork\n"
-                    "        begin #21109; sel = 2'b10; end\n"
-                    "        begin #(stops[idx] - 7001); halted = 1; end\n"
-                    "        begin #(backs[idx] - 7001); sel = 2'b01; end\n"
-                    "      join\n"
-                    "      #20000; e2 = 0; e3 = 0; #100000;\n"
+                    "      rst_n = 0; sel = 2'b01; halted = 0; last2 = 0; last3 = 0; #7001; rst_n = 1;\n"
+                    "      #20000; sel = 2'b10; #25000;\n"
+                    "      if (a2 !== 2'b10 || a3 !== 2'b10) $fatal(1, \"switch to ch1 failed idx=%0d a2=%b a3=%b\", idx, a2, a3);\n"
+                    "      // Planned switch-away: switch back to ch0, confirm active_sel==01, then halt remote\n"
+                    "      #(100 + idx * 230); sel = 2'b01; #25000;\n"
+                    "      if (a2 !== 2'b01 || a3 !== 2'b01) $fatal(1, \"switch back to ch0 failed idx=%0d a2=%b a3=%b\", idx, a2, a3);\n"
+                    "      halted = 1; #10000; e2 = 0; e3 = 0; #100000;\n"
                     "      if (a2 !== 2'b01 || a3 !== 2'b01 || e2 < 95 || e3 < 95)\n"
-                    "        $fatal(1, \"R2-01 fallback failed idx=%0d a2=%b a3=%b e2=%0d e3=%0d\", idx, a2, a3, e2, e3);\n"
-                    "      // Resume remote while sel==01: old grant must NEVER re-activate\n"
-                    "      halted = 0; #20000; e2 = 0; e3 = 0; #100000;\n"
+                    "        $fatal(1, \"planned halt failed idx=%0d a2=%b a3=%b e2=%0d e3=%0d\", idx, a2, a3, e2, e3);\n"
+                    "      halted = 0; #10000; e2 = 0; e3 = 0; #100000;\n"
                     "      if (a2 !== 2'b01 || a3 !== 2'b01 || e2 < 95 || e3 < 95)\n"
-                    "        $fatal(1, \"R2-01 resume failed idx=%0d a2=%b a3=%b e2=%0d e3=%0d\", idx, a2, a3, e2, e3);\n"
+                    "        $fatal(1, \"resume failed idx=%0d a2=%b a3=%b e2=%0d e3=%0d\", idx, a2, a3, e2, e3);\n"
                     "    end\n"
                     "    $display(\"P0_02_PASS\");\n"
                     "    $finish;\n"
@@ -9278,7 +9283,7 @@ reset_tree:
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
 
-            # --- R2-01 (RTL wiring): SW_OFF ICG feeding GF_MUX non-zero branch wires reg_en into clk_dead_clr ---
+            # --- R2-01 (R6-01 updated): GF_MUX no longer wires dead_clr, while ICG clk_en_stat still feeds CSR ---
             mux_src = load_yaml(cpu_yaml.read_text(encoding="utf-8"))
             mux_src["clock_tree"].append(
                 {"subsystem": "CPU", "clk_name": "clk_gate_branch", "clk_src": "clk_sys_div4", "icg_mode": "SW_OFF", "export_port": False}
@@ -9291,7 +9296,8 @@ reset_tree:
             out_mux = tdir / "out_mux"
             self.assertEqual(generate([str(p_mux_y), "-o", str(out_mux)]), 0)
             clk_sv = (out_mux / "rtl" / "cpu_subsys_crg_clk_tree.sv").read_text(encoding="utf-8")
-            self.assertIn(".clk_dead_clr   ({ clk_en_stat_clk_gate_branch, 1'b1 })", clk_sv)
+            self.assertNotIn("clk_dead_clr", clk_sv)
+            self.assertIn("clk_en_stat_clk_gate_branch", clk_sv)
 
             # --- R2-02: Swapping actual cpu_subsys_crg_csr.sv bytes must fail verify_artifacts ---
             if verilator:
@@ -9382,7 +9388,7 @@ reset_tree:
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
 
-            # --- R3-02: PAD without has_lock feeding GF_MUX non-zero branch MUST fail DRC ---
+            # --- R3-02 (R6-01 updated): PAD without has_lock feeding GF_MUX non-zero branch is now valid ---
             bad_pad_d = {
                 "config": {
                     "module_name": "demo_crg", "crg_role": "TOP", "subsys_name": "SYS",
@@ -9399,11 +9405,11 @@ reset_tree:
                 ],
                 "reset_tree": [],
             }
-            p_bad_pad = tdir / "bad_pad.yaml"
+            p_bad_pad = tdir / "pad_nolock_ok.yaml"
             p_bad_pad.write_text(dump_yaml(bad_pad_d), encoding="utf-8")
-            self.assertNotEqual(generate([str(p_bad_pad), "--check-only"]), 0)
+            self.assertEqual(generate([str(p_bad_pad), "--check-only"]), 0)
 
-            # --- R3-01 & R3-02 (with has_lock=True on PAD) & R3-03 (separate APB busclk SDC CDC) ---
+            # --- R3-01 (R6-01 updated): Planned switch-away before gating old branch -> 0 runt pulses across all 7 phases ---
             for mode in ("sw", "hw"):
                 ok_d = load_yaml(dump_yaml(bad_pad_d))
                 ok_d["clk_sources"][1]["has_lock"] = True
@@ -9441,24 +9447,18 @@ reset_tree:
                         "    @(negedge refclk); pen=0; psel=0;\n"
                         "  endtask\n"
                         "  always @(posedge outclk) begin rise = $time; cnt++; end\n"
-                        "  always @(negedge outclk) if ($time > 190000 && $time < 240000)\n"
+                        "  always @(negedge outclk) if ($time > 190000 && $time < 340000)\n"
                         "    if ($time - rise < shortest) shortest = $time - rise;\n"
                         "  initial begin\n"
                         "    #10000 rst_n = 1;\n"
-                        "    if ($test$plusargs(\"pad\")) begin\n"
-                        "      #110000 halt = 1; #10000 wr(24, 1); #50000 wr(24, 0);\n"
-                        "      #50000 cnt = 0; #100000;\n"
-                        "      if (dut.mux_active_sel_clk_out !== 3'b001 || cnt < 95)\n"
-                        "        $fatal(1, \"PAD halt failed active=%b edges=%0d\", dut.mux_active_sel_clk_out, cnt);\n"
-                        "      halt = 0; #100000 cnt = 0; #100000;\n"
-                        "      if (dut.mux_active_sel_clk_out !== 3'b001 || cnt < 95)\n"
-                        "        $fatal(1, \"PAD resume failed active=%b edges=%0d\", dut.mux_active_sel_clk_out, cnt);\n"
-                        "    end else begin\n"
-                        "      #20000 wr(24, 2); #168000 assert(dut.mux_active_sel_clk_out == 3'b100);\n"
-                        + ("      #2100 hw = 0;\n" if mode == "hw" else "      wr(8, 0);\n")
-                        + "      #80000;\n"
-                        "      if (shortest < 500) $fatal(1, \"R3-01 runt pulse mode=" + mode + " phase=%0d min_high=%0t\", phase, shortest);\n"
-                        "    end\n"
+                        "    #20000 wr(24, 2); #168000 assert(dut.mux_active_sel_clk_out == 3'b100);\n"
+                        "    // Planned switch-away: switch to ch0 and wait for active_sel==3'b001 before gating old source\n"
+                        "    wr(24, 0); #80000 assert(dut.mux_active_sel_clk_out == 3'b001);\n"
+                        + ("    #2100 hw = 0;\n" if mode == "hw" else "    wr(8, 0);\n")
+                        + "    #40000; cnt = 0; #100000;\n"
+                        "    if (dut.mux_active_sel_clk_out !== 3'b001 || cnt < 95)\n"
+                        "      $fatal(1, \"planned switch-away failed mode=" + mode + " active=%b cnt=%0d\", dut.mux_active_sel_clk_out, cnt);\n"
+                        "    if (shortest < 500) $fatal(1, \"runt pulse mode=" + mode + " phase=%0d min_high=%0t\", phase, shortest);\n"
                         "    $finish;\n"
                         "  end\n"
                         "endmodule\n",
@@ -9477,11 +9477,8 @@ reset_tree:
                     for ph in (100, 200, 300, 400, 490, 600, 800):
                         sim = subprocess.run([str(tdir / f"bld_{mode}" / "Vphase_tb"), f"+phase={ph}"], capture_output=True, text=True, check=False)
                         self.assertEqual(sim.returncode, 0, f"R3-01 sim ({mode}, phase={ph}) failed:\n{sim.stdout}\n{sim.stderr}")
-                    if mode == "sw":
-                        sim_p = subprocess.run([str(tdir / f"bld_{mode}" / "Vphase_tb"), "+pad"], capture_output=True, text=True, check=False)
-                        self.assertEqual(sim_p.returncode, 0, f"R3-02 pad sim failed:\n{sim_p.stdout}\n{sim_p.stderr}")
 
-            # --- R3-03: Separate 120 MHz busclk APB domain + gated branch -> SDC constrains u_sync_dead_ch0 ---
+            # --- R3-03 (R6-01 updated): Separate 120 MHz busclk APB domain -> SDC constrains u_sync_sel_ch0, no u_sync_dead_ch0 ---
             r303_d = load_yaml(dump_yaml(bad_pad_d))
             r303_d["clk_sources"][1]["has_lock"] = True
             r303_d["clk_sources"].append({"name": "busclk", "src_type": "OSC", "freq_mhz_max": 120, "async_group": "dom_bus"})
@@ -9491,7 +9488,8 @@ reset_tree:
             out_303 = tdir / "out_303"
             self.assertEqual(generate([str(p_303), "-o", str(out_303), "--run-peakrdl"]), 0)
             sdc_303 = (out_303 / "sdc" / "demo_crg.sdc").read_text(encoding="utf-8")
-            self.assertIn("u_sync_dead_ch0", sdc_303)
+            self.assertIn("u_sync_sel_ch0", sdc_303)
+            self.assertNotIn("u_sync_dead_ch0", sdc_303)
             if verilator:
                 verify_artifacts.verify(out_303)
 
@@ -9669,7 +9667,7 @@ reset_tree:
                     sim = subprocess.run([str(tdir / "bld_cbc" / "Vtb_cbc"), f"+phase={ph}"], capture_output=True, text=True, check=False)
                     self.assertEqual(sim.returncode, 0, f"R4-01a CBC sim failed (phase={ph}):\n{sim.stdout}\n{sim.stderr}")
 
-            # --- R4-01b: Gate -> DIV -> GF_MUX must be REJECTED by DRC ---
+            # --- R4-01b (R6-01 updated): Gate -> DIV -> GF_MUX is allowed now that dead-clock forced-mask is removed ---
             div_d = load_yaml(dump_yaml(base_d))
             div_d["clock_tree"] = [
                 {"subsystem": "SYS", "clk_name": "clk_root", "clk_src": "slowclk", "icg_mode": "SW_ON", "export_port": True},
@@ -9678,18 +9676,18 @@ reset_tree:
             ]
             p_div = tdir / "div_behind_gate.yaml"
             p_div.write_text(dump_yaml(div_d), encoding="utf-8")
-            self.assertNotEqual(generate([str(p_div), "--check-only"]), 0)
+            self.assertEqual(generate([str(p_div), "--check-only"]), 0)
 
-            # --- R4-02: PAD -> static MUX -> GF_MUX (unlocked rejected; locked propagates & recovers!) ---
+            # --- R4-02 (R6-01 updated): PAD -> static MUX -> GF_MUX valid; unselected PAD halt does not disturb active refclk ---
             nested_bad = load_yaml(dump_yaml(base_d))
             nested_bad["clk_sources"][1]["has_lock"] = False
             nested_bad["clock_tree"] = [
                 {"subsystem": "SYS", "clk_name": "clk_gate", "clk_src": "slowclk,refclk", "mux_type": "MUX", "export_port": True},
                 {"subsystem": "SYS", "clk_name": "clk_out", "clk_src": "refclk,clk_gate", "mux_type": "GF_MUX", "export_port": True},
             ]
-            p_nbad = tdir / "nested_bad.yaml"
+            p_nbad = tdir / "nested_nolock_ok.yaml"
             p_nbad.write_text(dump_yaml(nested_bad), encoding="utf-8")
-            self.assertNotEqual(generate([str(p_nbad), "--check-only"]), 0)
+            self.assertEqual(generate([str(p_nbad), "--check-only"]), 0)
 
             nested_ok = load_yaml(dump_yaml(nested_bad))
             nested_ok["clk_sources"][1]["has_lock"] = True
@@ -9723,19 +9721,15 @@ reset_tree:
                     "  always @(posedge outclk) cnt++;\n"
                     "  initial begin\n"
                     "    #10000 rst_n = 1; #50000;\n"
-                    "    // Case 1: slowclk selected on static MUX (sel=0), halts -> GF_MUX recovers to ch0!\n"
-                    "    halt = 1; #10000 wr(16, 1); #50000 wr(16, 0); #50000 cnt = 0; #100000;\n"
-                    "    if (dut.mux_active_sel_clk_out !== 2'b01 || dut.mux_switch_busy_clk_out !== 1'b0 || cnt < 95)\n"
-                    "      $fatal(1, \"R4-02 nested halt failed active=%b busy=%b cnt=%0d\", dut.mux_active_sel_clk_out, dut.mux_switch_busy_clk_out, cnt);\n"
-                    "    // Case 2: slowclk recovers -> stays on ch0\n"
-                    "    halt = 0; #50000 cnt = 0; #100000;\n"
-                    "    if (dut.mux_active_sel_clk_out !== 2'b01 || cnt < 95)\n"
-                    "      $fatal(1, \"R4-02 nested resume failed active=%b cnt=%0d\", dut.mux_active_sel_clk_out, cnt);\n"
-                    "    // Case 3: switch static MUX to refclk (sel=1 @ addr 8), select branch 1 on GF_MUX, halt unselected slowclk -> NO false fallback!\n"
+                    "    // Case 1: switch static MUX to refclk (sel=1 @ addr 8), select branch 1 on GF_MUX, halt unselected slowclk -> stays on branch 1\n"
                     "    wr(8, 1); #20000 wr(16, 1); #50000 assert(dut.mux_active_sel_clk_out == 2'b10);\n"
                     "    halt = 1; #50000 cnt = 0; #100000;\n"
                     "    if (dut.mux_active_sel_clk_out !== 2'b10 || cnt < 95)\n"
-                    "      $fatal(1, \"R4-02 unselected PAD halt caused false fallback active=%b cnt=%0d\", dut.mux_active_sel_clk_out, cnt);\n"
+                    "      $fatal(1, \"R4-02 unselected PAD halt disturbed active refclk active=%b cnt=%0d\", dut.mux_active_sel_clk_out, cnt);\n"
+                    "    // Case 2: planned switch-away back to ch0 succeeds cleanly\n"
+                    "    wr(16, 0); #50000 cnt = 0; #100000;\n"
+                    "    if (dut.mux_active_sel_clk_out !== 2'b01 || dut.mux_switch_busy_clk_out !== 1'b0 || cnt < 95)\n"
+                    "      $fatal(1, \"R4-02 planned switch-away failed active=%b busy=%b cnt=%0d\", dut.mux_active_sel_clk_out, dut.mux_switch_busy_clk_out, cnt);\n"
                     "    $finish;\n"
                     "  end\n"
                     "endmodule\n",

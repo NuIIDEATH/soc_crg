@@ -586,7 +586,7 @@ class TestLargeSocStressAndYamlWorkflow(unittest.TestCase):
                     foreach cmd {get_ports get_clocks get_pins get_cells} {
                         proc $cmd {args} {return [lindex $args end]}
                     }
-                    foreach cmd {create_clock set_case_analysis set_clock_sense set_false_path
+                    foreach cmd {create_clock set_case_analysis set_clock_sense set_sense set_false_path
                                  set_input_delay set_output_delay set_clock_groups set_max_delay} {
                         proc $cmd {args} {}
                     }

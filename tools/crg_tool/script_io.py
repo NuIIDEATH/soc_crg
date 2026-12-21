@@ -1,12 +1,57 @@
 """Common provenance and invocation hints for generated EDA scripts."""
+from __future__ import annotations
+
+import contextlib
+import hashlib
 import os
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Iterator
 
 from . import __version__
 
+_SPEC_SHA_STACK: list[str] = []
 
-def write_script(path: Path, body: str) -> None:
+
+def compute_spec_sha256(source_file: str | Path | None) -> str:
+    """Return byte-level SHA-256 hex digest of an input spec file, or '' if unavailable."""
+    if not source_file:
+        return ""
+    p = Path(source_file)
+    if not p.is_file():
+        return ""
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+def compute_soc_provenance(crgs: list) -> tuple[str, dict[str, str]]:
+    """Return deterministic `(combined_sha256, {crg_id: sha256})` across stitched CRGs."""
+    per_crg: dict[str, str] = {}
+    for c in crgs:
+        cid = c.spec.config.crg_id
+        per_crg[cid] = compute_spec_sha256(getattr(c.spec, "source_file", ""))
+    ordered_items = sorted(per_crg.items())
+    if not ordered_items or not any(v for _, v in ordered_items):
+        return "", per_crg
+    h = hashlib.sha256()
+    for cid, digest in ordered_items:
+        h.update(f"{cid}:{digest}\n".encode("utf-8"))
+    return h.hexdigest(), dict(ordered_items)
+
+
+def get_active_spec_sha256() -> str:
+    return _SPEC_SHA_STACK[-1] if _SPEC_SHA_STACK else ""
+
+
+@contextlib.contextmanager
+def provenance_context(spec_sha256: str) -> Iterator[None]:
+    _SPEC_SHA_STACK.append(spec_sha256 or "")
+    try:
+        yield
+    finally:
+        _SPEC_SHA_STACK.pop()
+
+
+def write_script(path: Path, body: str, *, spec_sha256: str = "") -> None:
     name = path.name
     prefix = "#"
     if path.suffix == ".sh":
@@ -16,6 +61,8 @@ def write_script(path: Path, body: str) -> None:
         tool, command = "Xcelium (SystemVerilog 2012)", f"xrun -sv -compile -f {name}"
     elif name.endswith("_vc_cdc.sdc"):
         tool, command = "VC SpyGlass CDC W-2024.09", f"read_sdc [file join $CRG_SDC_DIR {name}]"
+    elif name.endswith("_vc_cdc_waiver.tcl"):
+        tool, command = "VC SpyGlass CDC W-2024.09 / RDC U-2023.03", f"source [file join $CRG_CONSTRAINT_DIR {name}]  (after review)"
     elif name.endswith(("_vc_spyglass.tcl", "_vc_cdc.tcl")):
         tool, command = "VC SpyGlass CDC W-2024.09 / RDC U-2023.03", f"source [file join $CRG_CONSTRAINT_DIR {name}]  (after elaborate)"
     elif name.endswith("_top_integ.tcl"):
@@ -39,7 +86,11 @@ def write_script(path: Path, body: str) -> None:
         stamp = " | " + datetime.fromtimestamp(int(epoch), timezone.utc).isoformat(timespec="seconds") if epoch else ""
     except (ValueError, OverflowError, OSError):
         stamp = ""
-    header = f"{prefix} soc_crg V{__version__}{stamp}\n{prefix} Tools: {tool}\n{prefix} Run: {command}\n"
+    git_sha = os.getenv("CRG_GIT_SHA", "").strip()
+    git_tag = f" | git:{git_sha}" if git_sha else ""
+    sha = spec_sha256 or get_active_spec_sha256()
+    sha_line = f"{prefix} Spec-SHA256: {sha}\n" if sha else ""
+    header = f"{prefix} soc_crg V{__version__}{git_tag}{stamp}\n{sha_line}{prefix} Tools: {tool}\n{prefix} Run: {command}\n"
     if body.startswith("#!"):
         shebang, _, body = body.partition("\n")
         header = shebang + "\n" + header

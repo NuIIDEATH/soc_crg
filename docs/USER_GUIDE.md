@@ -80,6 +80,7 @@ python3 tools/crg_gen.py <spec1.xlsx|yaml> [spec2.xlsx|yaml ...] [OPTIONS]
 | `block_hier` | 空 | CRG 所在容器相对于当前物理 Block 顶层的路径（如 `u_cpu_sub`）。为空表示 CRG 就在 Block 顶层。 | 若独立跑子系统顶层 STA，填子系统内到 CRG 父级的路径 |
 | `crg_hier` | `u_<id>` | CRG 模块自身的例化名（如 `u_cpu_crg`）。`hier_instance` 自动拼接为 `<block_hier>/<crg_hier>`。 | 与 RTL 网表中的实际例化名保持 100% 一致 |
 | `apb_base_addr` | `0x0000_0000` | APB 基址（按自身窗口大小对齐）。用于 `soc_crg_top.rdl` 总地址映射及跨 CRG 地址重叠 DRC。 | **重要约定**：若被父表 `[SUB_CRGS]` 挂载，父表 `APB Offset` 会与子表 `apb_base_addr` **相加**，建议子表填 `0x0000_0000` 或相对偏移，由父表统一管基址 |
+| `csr_cpuif` | `apb3-flat` | CSR 从总线接口协议：`apb3-flat`、`apb4-flat` 或 `axi4-lite-flat`。 | 默认 `apb3-flat`；需 APB4/AXI4-Lite 总线时按目标子系统切换 |
 | `apb_addr_width` | `12` | APB 地址总线位宽（8..20，默认 12 位 = 4KB 窗口）。RTL 内自动生成高位越界保护（`apb_addr_oob`），防止 4KB 窗口内寄存器地址回绕别名。 | 常规子系统保持 `12`（4KB）；超大 TOP CRG 可设 `13` 或 `14` |
 | `apb_clk_name` / `apb_rst_name` | `clk_apb` / `rst_apb_n` | 驱动 `u_csr`、`u_rst_cause` 及 APB 侧 CDC 胶合逻辑的时钟与复位。 | **严禁**设为默认关闭（`SW_OFF`）的 ICG 或 `SW_HOLD` 复位（工具会直接报启动死锁 DRC Error） |
 | `por_rst_name` | `por_rst_n` | 芯片冷上电复位（Cold POR）。驱动 `crg_cbc` FSM、所有分频器/MUX 同步器及冷域 CSR（`RST_MASK`、`RST_CAUSE`、`AON`/`PMU`/`DBG`）。 | 必须为顶层最底层的硬复位源 |
@@ -96,6 +97,8 @@ python3 tools/crg_gen.py <spec1.xlsx|yaml> [spec2.xlsx|yaml ...] [OPTIONS]
 | `default_mux_policy` | `EXPAND` | 对 `2_Clock_Tree` 中 `MUX Policy` 留空的 MUX 生效的默认 STA 策略：`EXPAND`（展开全部支路）、`LOCK_MAX`（锁定最快支路）、`LOCK_FIRST`（锁定第 1 支路）。 | 推荐默认 `EXPAND`（全覆盖），收敛阶段可用 CLI `--mux-policy LOCK_MAX` 临时切换 |
 | `auto_clk_anchor` | `Y` | `Y` 时在所有 `DIV`、`INV`、出口 `MUX` 及非 `LOCK` 的 `MUX` 输出端自动插入 `size_only` 的 `crg_clk_buf` 锚点，使 `create_generated_clock` 绑定在稳定物理叶单元引脚上，免受综合打平影响。 | **强烈推荐保持 `Y`** |
 | `dft_occ_mode` | `PLACEHOLDER` | 控制 `2_Clock_Tree` 中 `DFT OCC = Y` 节点的 RTL 实现方式：<br>• `PLACEHOLDER`（**推荐默认**）：例化 `crg_occ_stub` 占位壳（受 `ungroup_ok=false` 保护），在 DFT 插入阶段原位替换。<br>• `INTERNAL`：例化工具库自带的 `crg_occ` 并自动串接 `dft_occ_si`/`dft_occ_so` 链。<br>• `EXTERNAL`：仅插 `crg_clk_buf`，在 `dft_handoff.yaml` 标记需外部插 OCC。 | 计划在后端替换 OCC 时使用 **`PLACEHOLDER`**；纯前端自研仿真可用 `INTERNAL` |
+| `rst_mask_mode` | `ALWAYS` | 车规功能安全预留，控制 `WDT`/`DBG` 复位源的软件屏蔽权限：<br>• `ALWAYS`（默认）：软件随时可写 `RST_MASK`。<br>• `DEBUG_GATED`：保留 `RST_MASK` 并在顶层导出 `lcs_debug_en`（高有效，量产态硬拉低 `0`），硬件用 `reg_rst_mask & lcs_debug_en` 门控屏蔽。<br>• `DISABLED`：不生成 `RST_MASK` 与 `crg_rst_or2`，物理禁止软件屏蔽复位。 | 非车规保持默认 `ALWAYS`；车规按生命周期策略选 `DEBUG_GATED` 或 `DISABLED` |
+| `asil_level` | `QM` | CRG 实例功能安全等级（`QM` / `ASIL_A` / `ASIL_B` / `ASIL_C` / `ASIL_D`）。跨块拼接时自动检查免受干扰（FFI）：低等级 CRG 驱动高等级 CRG 非共享时钟/复位报 DRC Error（外部已挂载安全监控时可在目标 `TOP_IN` 行配 `allow_lower_asil: true` 降级为 Warning）。 | 非车规保持默认 `QM`（零硬件开销，仅非 `QM` 时在总览表显示 `ASIL` 列） |
 | `dft_*`（10 个端口名） | `dft_scan_mode` 等 | 自定义 10 个工业级 DFT 控制端口名（`scan_mode`、`atpg_mode`、`atspeed_mode`、`scan_en`、`cg_en`、`rst_bypass`、`rst_n`、`scan_clk`、`occ_bypass`、`pll_bypass`）。 | 仅当项目顶层有强制 DFT 命名规范时修改 |
 
 ---
@@ -112,7 +115,7 @@ python3 tools/crg_gen.py <spec1.xlsx|yaml> [spec2.xlsx|yaml ...] [OPTIONS]
 | `Async Group` | 标识符（默认 `grp_<name>`） | 异步时钟域名称。**同组内同步，不同组间自动生成 `set_clock_groups -asynchronous`**。 |
 | `Provider CRG` | `top_crg` 或 `top_crg:up_sig` | 仅 `TOP_IN` 有效。指定上游 CRG ID；若上下游端口名不同，用冒号做别名映射（如 `top_crg:clk_sub_ref`）。 |
 | `Ref Clock` | 时钟名 | 仅 `PLL` / `LOCAL_PLL` 有效。记录参考时钟（用于架构图虚线连接与文档清单）。 |
-| `Lock Gate` | `Y` \| `N` | 适用于 `PLL` / `LOCAL_PLL`（默认 `Y`）及 `PAD`（默认 `N`）。<br>• `Y`：例化 `crg_pll_gate`（导出 `<src>_lock` 端口 + 双级同步门控 + `PLL_STATUS` 寄存器 + `GF_MUX` 死钟自动回退 + At-Speed 静态透传）。<br>• `N`：不加锁门控；PLL 仍插 `u_dft_pll_bypass_*`，但 `PAD` 不可直接接入 `GF_MUX` 非零支路。 |
+| `Lock Gate` | `Y` \| `N` | 适用于 `PLL` / `LOCAL_PLL`（默认 `Y`）及 `PAD`（默认 `N`）。<br>• `Y`：例化 `crg_pll_gate`（导出 `<src>_lock` 端口 + 双级同步门控 + `PLL_STATUS` 寄存器 + At-Speed 静态透传）。<br>• `N`：不加锁门控；PLL 仍插 `u_dft_pll_bypass_*`。 |
 | `Source Pin` | 留空或指定锚点 | 单块独立加载便携 SDC 时使用同名输入端口。集成时 `u_pll/OUT` 相对 `CRG_BLK_HIER` 解析，默认基准为 `CRG_HIER` 的父目录。拼接视图按实际源位置解析。 |
 
 #### `[RST_SOURCES]` 字段说明
@@ -156,7 +159,7 @@ python3 tools/crg_gen.py <spec1.xlsx|yaml> [spec2.xlsx|yaml ...] [OPTIONS]
 | `Subsystem` | 标识符 | 逻辑子系统归属，决定 `CLK_EN_<SUBSYS>` 寄存器分组与架构图泳道。 |
 | `Clock Name` | 标识符 | 通道名（最终级网线/端口名），供下游行及 `3_Reset_Tree` 引用。 |
 | `Source Clocks` | 单源或逗号分隔多源（最多 8 路） | 上游时钟源或已定义通道名。多源时自动启用 MUX。 |
-| `MUX Type` | `NONE` \| `GF_MUX` \| `MUX` | • `GF_MUX`（**强烈推荐**）：无毛刺 2-FF 互斥切换 + 死钟自动回退到 `sel=0`（要求非零支路具备有效失效指示：`PLL`/`LOCAL_PLL`/`PAD` 设 `has_lock=Y`，或内部 `ICG`/`SYNC_DIV` 自动接入 1 拍稳态 `clk_en_stat`）。<br>• `MUX`：纯组合静态多路器（仅用于非动态切换场景）。<br>• **注意**：`GF_MUX` 的第 1 路（`sel=0`）必须是上电常开安全时钟（如 `osc_24m`），严禁挂默认关断的 ICG；无 `has_lock=Y` 的外部 `PAD` 时钟将被 DRC 拒绝接入 `GF_MUX` 非零支路。 |
+| `MUX Type` | `NONE` \| `GF_MUX` \| `MUX` | • `GF_MUX`（**强烈推荐**）：无毛刺 2-FF 互斥切换（由通道 0 串行仲裁，禁止重叠导通与毛刺）。<br>• `MUX`：纯组合静态多路器（仅用于非动态切换场景）。<br>• **注意**：`GF_MUX` 的第 1 路（`sel=0`）作为仲裁参考时钟必须全程常开（上电默认与各 `[MODES]` 均不可关断，即使已切离通道 0 仍需保持其运行）；计划停钟或重锁旧源前，软件/PMU 必须先切离并确认 `switch_busy == 0` 且 `active_sel == (1 << sel)`。 |
 | `MUX Policy` | 留空 \| `EXPAND` \| `LOCK_MAX` \| `LOCK_FIRST` \| `LOCK:<p>` \| `<p1>,<p2>` | 单行覆盖 STA 对该 MUX 的处理策略：留空继承 `CONFIG.default_mux_policy`；填单个父时钟名则锁定该支路；填逗号分隔子集则仅展开指定支路并剪枝其余支路。 |
 | `Div Type` | `NONE` \| `INT` \| `ICG` \| `SYNC_ICG` \| `SYNC_50DUTY` \| `CLKEN` \| `CLKEN_ALIGN` \| `INV` | • `INT`：50% 占空比奇偶整数分频器（静态用 `crg_clk_div_fixed`，动态用 `crg_clk_div_int`，0° 上升沿对齐）。<br>• `ICG`：单通道脉冲门控分频（自动封装为单成员 `SYNC_ICG`）。<br>• `SYNC_ICG` / `SYNC_50DUTY`：多通道**相对齐同步分频组**（`crg_sync_div_grp`，LCM 边界原子更新，自动生成 CTS Skew Group）。<br>• `CLKEN` / `CLKEN_ALIGN`：同步时钟使能脉冲（前导沿/对齐沿），**不产生新时钟树**，SDC 自动输出消费者 FF 的 MCP 模板注释。<br>• `INV`：180° 时钟反相器（`crg_clk_inv`）。 |
 | `Div Ratio` | 固定：`3` 或 `/3`<br>动态：`2-8 3` 或 `2-8` | 固定整数生成无 CSR 的定比硬件；范围 `min-max [default]` 生成带 `CLK_DIV_*` / `DIV_STATUS_*` 寄存器与 1-bit Toggle CDC 握手的动态分频器（硬件自带 `[min, max]` 钳位）。 |
@@ -271,11 +274,13 @@ set child_clocks $::CRG_OUT_CLKS(cpu0_clk_cpu_core0)
 
 仅在独立视图的顶层端口设置输入延迟。运行 `compare_block_to_top` 前，核对独立视图中 `vclk_async_rst` 的周期（100 ns）、复位输入延迟（0 ns）、时钟源引脚和层次前缀。已从上游连接的复位在顶层属于内部路径，不重复声明。**严禁对时钟输出端口 `clk_*_o` 施加 `set_output_delay`**，避免 `CLK_0026`。
 
-在层次引脚建立生成时钟或施加 `set_case_analysis` 时可能触发 `HIER_001`。生成的保护脚本设置 `ungroup_ok=false` 和 `boundary_opto=false`。只有确认映射前后目标引脚都存在、主时钟和分支选择一致后，才能按单个对象申请豁免。下例需替换为实际命中的对象。
+在层次引脚建立生成时钟或施加 `set_case_analysis` 时可能触发 `HIER_001`。生成的保护脚本设置 `ungroup_ok=false` 和 `boundary_opto=false`。只有确认映射前后目标引脚都存在、主时钟和分支选择一致后，才能按单个对象申请豁免。SDC 末尾已自动按真实路径生成以下 **默认全注释** 签核模板（零默认生效，请按前提审阅后启用）：
 
-```tcl
-# create_waiver -rule HIER_001 -objects [get_pins u_top_crg/u_clk_tree/u_anchor_clk_sys_root/clk_out]
-```
+* **CBC 复位释放多周期路径（`# set_multicycle_path ... -rise_from`）**：仅在确认 `rst_out_n` 在 CRG 外部**无任何非 CBC 常开扇出**后按需开启；
+* **奇分频 / 动态分频 / `SYNC_50DUTY` 半周期复核（`# report_timing -rise_from ... -fall_to`）**：用于高频最高工作点下核验 `clk_neg_q*` 占空比失真（DCD）；
+* **`HIER_001` 锚点豁免示范（`# create_waiver -rule HIER_001`）**：基于真实 `u_anchor_*` 路径给出单对象示范，启用前须核验 `ungroup_ok=false`、`boundary_opto=false` 与映射前后引脚一致。
+
+所有生成的 RTL、SVA、RDL、SDC、约束脚本与 `*_ir.yaml` 文件头均携带输入规格的字节级 `Spec-SHA256` 溯源摘要（`crg_diff.py` 自动忽略 `provenance` 差异）。
 
 逐级加载时，每次切换模式先清空旧的时钟映射，再检查父级 `::CRG_OUT_CLKS`。若允许的父时钟全部关断，导出项可能为空或缺失。子块全部停钟时跳过该块，仍有其他时钟运行时改用拼接后的模式视图。传入空的 `CRG_IN_CLKS` 会触发输入校验。FPGA 分层约束含 Tcl 控制流，应通过支持 Tcl 的入口加载。
 
@@ -305,13 +310,17 @@ MBIST 中拉低 `dft_rst_n` 会通过 `por_rst_dft_n` 清除锁定同步链，`c
 ### 场景 F：综合 / PnR / CTS 与工艺库移植
 
 1. **工艺库映射**：流片综合前，编辑 `crg_lib/crg_lib_defines.svh`（或在综合命令加 `+define+CRG_TECH_ASIC_STD`），将 12 个工艺原语（`TECH_CLK_ICG`、`TECH_CLK_BUF`、`TECH_CLK_MUX2`、`TECH_CDC_SYNC2_ARST`/`TECH_CDC_SYNC2_ASET`、`TECH_RST_SYNC_FF` 等）替换为目标 Foundry 标准单元。
-2. **加载约束**：在综合和布局布线阶段加载 `constraints/*_dont_touch.tcl`（必要时先覆盖 `set CRG_HIER(<crg_id>) "u_top/..."`）：
+2. **加载保护约束（综合阶段）**：在综合展开后、映射后分别加载 `constraints/*_dont_touch.tcl`（支持 `CRG_HIER(<crg_id>)` 数组、标量 `CRG_HIER` 或 `CRG_SDC_HIER`，与便携 SDC 同会话任意先后顺序加载均无冲突）：
+   * 逐级保护 CRG 容器及其祖先封装壳，避免综合展开丢失层次引脚；
    * 对时钟/复位叶单元设 `size_only`（允许 CTS/PnR 调驱动与修 DRV）；
    * 对 `u_sync_cell` / `u_rst_sync_ff` / `u_occ_macro` 设 `dont_touch`；
-   * 禁止自动展开时钟树、复位树和 OCC 占位层次，关闭模块边界优化。单独保护直通时钟锚点，允许 CTS 在时钟树中插入缓冲器；
-   * 自动为 `SYNC_DIV` 组创建 CTS Skew Group，为预门控同步器与 `clk_obs` 创建 CTS Ignore Pin。
+   * 禁止自动展开时钟树、复位树和 OCC 占位层次，关闭模块边界优化。单独保护直通时钟锚点，允许 CTS 在时钟树中插入缓冲器。
+3. **加载 CTS 约束（布局布线阶段）**：`*_dont_touch.tcl` 不包含 CTS 命令。在 PnR/CTS 建好时钟后、每个场景执行一次 `constraints/*_cts_*.tcl`：
+   * 为 `SYNC_DIV` 组按主时钟分支自动创建 CTS Skew Group（自动适配现代/旧版 CTS 接口，多实例复用单块脚本时自动带实例前缀区分组名）；
+   * 为预门控同步器、OCC 扫描复位同步器与 `clk_obs` 创建 CTS Ignore Pin；
+   * 加载后请核对工具实际创建的 Skew Group 数量与多通道 `SYNC_DIV` 组预期一致。
 
-在综合展开后、映射后分别加载保护脚本。映射前仅对具有时序模型的工艺叶单元设置尺寸调整权限，行为级直通锚点单独保留。若布局布线阶段只需要 CTS 规则，加载 `constraints/*_cts_*.tcl` 即可。它根据可用命令选择接口，同一场景只执行一次分组。
+映射前仅对具有时序模型的工艺叶单元设置尺寸调整权限，行为级直通锚点单独保留。
 
 ### 场景 G：CDC / RDC 签核
 
@@ -319,8 +328,9 @@ MBIST 中拉低 `dft_rst_n` 会通过 `por_rst_dft_n` 清除锁定同步链，`c
 
 * 设计展开前初始化跨域检查。展开后按脚本头部的路径说明加载约束，核对时钟域配对、根复位极性、同步级数、准静态信号和动态分频握手。先保存未豁免的报告，再按实例逐项审阅豁免模板。详见[验证结果和签核检查表](EDA_REFERENCE_REVIEW.md)。
 * **实机常见预期 Waiver（按设计意图确认即可）**：
-  1. `crg_clk_mux_n` 内 `other_en_sync` 与 `sel_1hot_sync_ch0 & dead_clr_sync_ch0` 的多比特同步后重汇聚（硬件由互斥锁与负电平锁存 ICG 保证无毛刺）；
-  2. `crg_rst_cause` 独立 `u_sync_por_rst` 与顶层 `u_sync_por_apb` 之间的冷 POR 释放 1 拍偏斜（`sw_clr_*` 复位为 `0` 且软件远晚于复位释放后才访问）。
+  * 工具链在 `constraints/` 下同时生成**默认全注释、绝不自动 `source`** 的精确实例级豁免模板（`*_vc_cdc_waiver.tcl` 与 `*_jg_cdc_waiver.tcl`），请务必先保存未豁免报告再逐项审阅启用：
+  1. `crg_clk_mux_n` 内 `other_en_sync` 与 `sel_1hot_sync_ch0` 的多比特同步后重汇聚（硬件由通道 0 互斥授权与负电平锁存 ICG 保证无毛刺）；
+  2. `crg_rst_cause` 独立 `u_sync_por_rst` 与顶层 `u_sync_por_apb` 之间的冷 POR 释放 1 拍偏斜（`sw_clr_*` 复位为 `0` 且软件远晚于复位释放后才访问），以及异步原因捕获触发器的 `SETUP_RESET_ASSERT_MISSING`。
 
 ### 场景 H：固件（FW）Bring-Up 使用指南
 
@@ -329,7 +339,7 @@ MBIST 中拉低 `dft_rst_n` 会通过 `por_rst_dft_n` 清除锁定同步链，`c
 * 每个模块 `docs/<mod>_spec.md` 末尾已自动生成**基于精确寄存器名与偏移量的 Bring-Up 编程序列**，涵盖：
   1. 冷启动 `RST_CAUSE` 读取与 `RST_CAUSE_CLR`（W1P）清除；
   2. 多核无锁原子门控（写 `CLK_EN_*_SET` / `_CLR` 后轮询 `CLK_EN_STATUS_*` 确认 `== 1` 开启或 `== 0` 彻底停钟后再执行 ISO/断电）；
-  3. 无毛刺 MUX 切钟（查 `PLL_STATUS` -> 写 `CLK_SEL_*` -> 轮询 `MUX_STATUS_*.switch_busy == 0`）；
+  3. 无毛刺 MUX 切钟（查 `PLL_STATUS` -> 写 `CLK_SEL_*` -> 轮询 `MUX_STATUS_*.switch_busy == 0` 且 `active_sel == (1 << sel)` 后方可关闭/重锁旧源，超时严禁关源）；
   4. 动态分频与相对齐分频组原子更新（写 `CLK_DIV_*` -> 写 `SYNC_DIV_CTRL_*.sync_update=1` -> 轮询 `grp_busy == 0`）；
   5. CBC / SW 安全复位与释放（写 `SW_RST_*_CLR`/`_SET` -> 轮询 `CBC_STATUS.<rst> == 0` 与 `RST_STATUS_*` 确认 `== 0` 复位生效或 `== 1` 已解复位）；
   6. DVFS 升频先升压、降频先降频标准流程。

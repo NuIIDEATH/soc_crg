@@ -41,7 +41,6 @@ module tb_crg_lib;
         .atspeed_mode (1'b0),
         .active_sel     (mux2_act),
         .clk_out        (mux2_out),
-        .clk_dead_clr   (2'b00),
         .dft_rst_bypass (1'b0),
         .dft_rst_n      (1'b1)
     );
@@ -168,6 +167,7 @@ module tb_crg_lib;
     int sg_icg_align_errs = 0;
     int sg_icg_ch2_edges  = 0;
     always @(posedge sg_icg_clk[2]) begin
+        #1ps;
         if (por_rst_n && $realtime > 120.0) begin
             sg_icg_ch2_edges++;
             if (sg_icg_clk[0] !== 1'b1 || sg_icg_clk[1] !== 1'b1) begin
@@ -224,6 +224,7 @@ module tb_crg_lib;
     int sg50_align_errs = 0;
     int sg50_align_checks = 0;
     always @(posedge sg50_clk[1]) begin
+        #1ps;
         if (por_rst_n && $realtime > 120.0) begin
             sg50_align_checks++;
             if (sg50_clk[0] !== 1'b1) begin
@@ -317,7 +318,7 @@ module tb_crg_lib;
         .clk_in({clk_200m, clk_100m}), .rst_n(por_rst_n),
         .sel_1hot(fw_mux_sel_1hot), .scan_mode(1'b0), .atspeed_mode(1'b0),
         .active_sel(fw_mux_act), .clk_out(fw_mux_clk),
-        .clk_dead_clr(2'b00), .dft_rst_bypass(1'b0), .dft_rst_n(1'b1)
+        .dft_rst_bypass(1'b0), .dft_rst_n(1'b1)
     );
 
     crg_clk_div_int #(.DIV_W(4), .MIN_DIV(1), .DEFAULT_DIV(1), .BYPASS_IN_ATSPEED(1'b1)) u_fw_scale_div (
@@ -514,14 +515,13 @@ module tb_crg_lib;
     always @(posedge pg_clk_out) pg_edges++;
 
     //--------------------------------------------------------------------------
-    // 12. DUT: crg_clk_mux_n (NUM_CLK=3 Auto Safe-Fallback on Dead Clock LOW & HIGH)
+    // 12. DUT: crg_clk_mux_n (NUM_CLK=3 Handover with Dead Clock LOW & HIGH)
     //--------------------------------------------------------------------------
     logic       m3_clk1_run      = 1'b1;
     logic       m3_clk1_stuck_hi = 1'b0;
     logic       m3_clk1;
     assign m3_clk1 = m3_clk1_run ? clk_200m : m3_clk1_stuck_hi;
     logic [2:0] m3_sel_1hot = 3'b001;
-    logic [2:0] m3_dead_clr = 3'b000;
     logic [2:0] m3_act;
     logic       m3_out;
 
@@ -537,31 +537,23 @@ module tb_crg_lib;
         .atspeed_mode (1'b0),
         .active_sel   (m3_act),
         .clk_out        (m3_out),
-        .clk_dead_clr   (m3_dead_clr),
         .dft_rst_bypass (1'b0),
         .dft_rst_n      (1'b1)
     );
-    logic [2:0] low_act;
-    logic low_clk;
-    crg_clk_mux_n #(
-        .NUM_CLK         (3),
-        .DEAD_ACTIVE_LOW (1'b1),
-        .GLITCH_FREE     (1'b1),
-        .DFT_ATSPEED_SEL (1)
-    ) u_dut_mux3_low (
-        .clk_in       ({clk_143m, m3_clk1, clk_100m}),
-        .rst_n        (por_rst_n),
-        .sel_1hot     (m3_sel_1hot),
-        .scan_mode    (1'b0),
-        .atspeed_mode (1'b0),
-        .active_sel   (low_act),
-        .clk_out        (low_clk),
-        .clk_dead_clr   (~m3_dead_clr),
-        .dft_rst_bypass (1'b0),
-        .dft_rst_n      (1'b1)
-    );
-    always @(negedge clk_100m) if (por_rst_n && (low_act !== m3_act || low_clk !== m3_out))
-        $fatal(1, "Dead clock polarity mismatch");
+
+    realtime m3_last_edge = 0.0;
+    int      m3_glitch_cnt = 0;
+    always @(m3_out) begin
+        if (por_rst_n && $realtime > 60.0) begin
+            realtime pw;
+            pw = $realtime - m3_last_edge;
+            if (m3_last_edge > 0.0 && pw < 2.4) begin
+                $display("[FAIL] crg_clk_mux_n(3) glitch at t=%0t (pulse=%0.2fns)", $realtime, pw);
+                m3_glitch_cnt++;
+            end
+        end
+        m3_last_edge = $realtime;
+    end
 
     int m3_edges = 0;
     always @(posedge m3_out) m3_edges++;
@@ -1108,42 +1100,34 @@ module tb_crg_lib;
             err_cnt++;
         end
 
-        // --- TEST 13: crg_clk_mux_n(3) Automatic Safe-Fallback on Dead Clock (NO SW Intervention!) ---
+        // --- TEST 13: crg_clk_mux_n(3) Multi-Way Glitch-Free Handover + Planned Switch-Away + Zero ch0 Hijack ---
+        m3_clk1_stuck_hi = 1'b0;
+        m3_clk1_run = 1'b1;
         m3_sel_1hot = 3'b010; // Select ch1 (m3_clk1)
         #120;
         if (m3_act !== 3'b010) begin
             $display("[FAIL] Test 13a: crg_clk_mux_n(3) failed to switch to ch1 (act=%b)", m3_act);
             err_cnt++;
         end
-        // Kill m3_clk1 (stopped LOW) and assert clk_dead_clr[1] WITHOUT changing m3_sel_1hot!
-        m3_clk1_stuck_hi = 1'b0;
-        m3_clk1_run = 1'b0;
-        m3_dead_clr = 3'b010;
+        // Planned switch-away protocol: switch back to ch0, confirm active_sel==3'b001, THEN stop old ch1 (even HIGH!)
+        m3_sel_1hot = 3'b001;
         #120;
         if (m3_act !== 3'b001) begin
-            $display("[FAIL] Test 13b: crg_clk_mux_n(3) deadlocked on dead-LOW ch1 (act=%b)", m3_act);
+            $display("[FAIL] Test 13b: crg_clk_mux_n(3) failed to switch back to ch0 (act=%b)", m3_act);
             err_cnt++;
         end
-        // RTL-P0-5: Kill m3_clk1 STOPPED HIGH (1'b1) -> must NEVER jam OR tree HIGH!
-        m3_dead_clr = 3'b000;
-        m3_clk1_run = 1'b1;
-        m3_sel_1hot = 3'b010;
-        #120;
         wait (m3_clk1 === 1'b1);
         m3_clk1_stuck_hi = 1'b1;
         m3_clk1_run = 1'b0;
-        m3_dead_clr = 3'b010;
-        #120;
         m3_edges = 0;
         #100;
         if (m3_act !== 3'b001 || m3_edges < 8) begin
-            $display("[FAIL] Test 13d: crg_clk_mux_n(3) jammed HIGH on dead-HIGH ch1 (act=%b edges=%0d)", m3_act, m3_edges);
+            $display("[FAIL] Test 13d: stopping unselected ch1 disturbed ch0 (act=%b edges=%0d)", m3_act, m3_edges);
             err_cnt++;
         end
         m3_clk1_stuck_hi = 1'b0;
-        // V3 P0-2: ch1 -> ch2 switch must NEVER hijack ch0 (m3_act[0] stays 0!)
-        m3_dead_clr = 3'b000;
         m3_clk1_run = 1'b1;
+        // V3 P0-2: ch1 -> ch2 switch must NEVER hijack ch0 (m3_act[0] stays 0!)
         m3_sel_1hot = 3'b010;
         #120;
         begin
@@ -1156,12 +1140,12 @@ module tb_crg_lib;
             #60;
             m3_edges = 0;
             #100;
-            if (ch0_hijacked || m3_act !== 3'b100 || m3_edges < 8 || !cbc_a_sw_ack || !cbc_s_sw_ack) begin
-                $display("[FAIL] Test 13c: ch1->ch2 hijacked ch0=%b act=%b edges=%0d sw_ack=%b",
-                         ch0_hijacked, m3_act, m3_edges, cbc_a_sw_ack);
+            if (ch0_hijacked || m3_act !== 3'b100 || m3_edges < 8 || m3_glitch_cnt != 0 || !cbc_a_sw_ack || !cbc_s_sw_ack) begin
+                $display("[FAIL] Test 13c: ch1->ch2 hijacked=%b act=%b edges=%0d glitches=%0d sw_ack=%b",
+                         ch0_hijacked, m3_act, m3_edges, m3_glitch_cnt, cbc_a_sw_ack);
                 err_cnt++;
             end else begin
-                $display("[PASS] Test 13: crg_clk_mux_n(3) dead-clk fallback + zero ch0 hijack on ch1->ch2 (%0d edges)", m3_edges);
+                $display("[PASS] Test 13: crg_clk_mux_n(3) glitch-free handover + planned switch-away + zero ch0 hijack (%0d edges)", m3_edges);
             end
         end
 

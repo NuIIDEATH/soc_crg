@@ -1,5 +1,15 @@
-// One formal step per half reference cycle. Inputs are unconstrained unless noted.
+// SymbiYosys (sby) formal harness using $global_clock (one formal step per half reference cycle).
+// For JasperGold FPV, compile with +define+JASPER and drive primary input `clock gclk` so the
+// global clocking event advances independently of the internally toggled `clk`.
+// Inputs are unconstrained unless noted.
+`ifdef JASPER
+module properties (
+    input logic gclk
+);
+    global clocking @(posedge gclk); endclocking
+`else
 module properties;
+`endif
     reg clk = 0;
     reg [5:0] age = 0;
     always @($global_clock) begin
@@ -11,22 +21,21 @@ module properties;
 `ifdef CHECK_clk_mux_n
     (* anyseq *) reg [1:0] other;
     (* anyseq *) reg [2:0] request;
-    (* anyseq *) reg [1:0] dead;
     wire [2:0] active;
     crg_clk_mux_n #(.NUM_CLK(3)) dut (
-        .clk_in({other,clk}), .rst_n(rst_n), .sel_1hot(request), .clk_dead_clr({dead,1'b0}),
+        .clk_in({other,clk}), .rst_n(rst_n), .sel_1hot(request),
         .scan_mode(1'b0), .atspeed_mode(1'b0), .dft_rst_bypass(1'b0),
         .dft_rst_n(1'b1), .active_sel(active));
-    reg [23:0] unavailable = 0;
+    reg seen_ch1_no_ch0 = 0;
     always @($global_clock) begin
         assume ($onehot(request));
-        unavailable <= {unavailable[22:0],rst_n && (&dead)};
-        if (&unavailable) assert (active == 1);
-`ifndef RECOVERY_ONLY
         if (rst_n) assert ($onehot0(active));
-`endif
-        cover (active == 4 && rst_n);
-        cover (&unavailable && active == 1);
+        if (!rst_n || active[0]) seen_ch1_no_ch0 <= 1'b0;
+        else if (active == 3'b010) seen_ch1_no_ch0 <= 1'b1;
+        cover (active == 3'b001 && rst_n);
+        cover (active == 3'b010 && rst_n);
+        cover (active == 3'b100 && rst_n);
+        cover (seen_ch1_no_ch0 && active == 3'b100 && rst_n);
     end
 `endif
 `ifdef CHECK_cbc

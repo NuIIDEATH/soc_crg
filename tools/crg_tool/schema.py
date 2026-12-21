@@ -76,6 +76,9 @@ VALID_RST_SRC_TYPES = {"POR", "WDT", "SW_GLB", "EXT", "DBG", "TOP_IN"}
 VALID_RST_MODES = {"SYNC", "ASYNC_PASS", "CBC_ASYNC", "CBC_SYNC_CLKON"}
 VALID_GROUP_RELATIONS = {"ASYNC", "LOGICAL_EXCL", "PHYSICAL_EXCL"}
 VALID_DFT_OCC_MODES = {"PLACEHOLDER", "INTERNAL", "EXTERNAL"}
+VALID_RST_MASK_MODES = {"ALWAYS", "DEBUG_GATED", "DISABLED"}
+ASIL_RANK = {"QM": 0, "ASIL_A": 1, "ASIL_B": 2, "ASIL_C": 3, "ASIL_D": 4}
+VALID_ASIL_LEVELS = set(ASIL_RANK)
 VALID_CSR_CPUIFS = {"apb3-flat", "apb4-flat", "axi4-lite-flat"}
 _CSR_CPUIF_ALIASES = {
     "apb3": "apb3-flat",
@@ -147,6 +150,8 @@ class GlobalConfig:
     auto_clk_anchor: bool = True            # Auto-insert size_only crg_clk_buf anchors on DIV/INV/exported MUX outputs
     dft_occ_mode: str = "PLACEHOLDER"       # PLACEHOLDER | INTERNAL | EXTERNAL
     export_hw_status: bool = False          # Export pll_lock_sync_*, cbc_busy_*, rst_cause_* ports for PMU/GIC
+    rst_mask_mode: str = "ALWAYS"           # ALWAYS | DEBUG_GATED | DISABLED (ISO 26262 Phase 1)
+    asil_level: str = "QM"                  # QM | ASIL_A | ASIL_B | ASIL_C | ASIL_D (ISO 26262 FFI)
 
     @property
     def crg_id(self) -> str:
@@ -186,6 +191,7 @@ class ClkSource:
     ref_clk: str = ""
     has_lock: bool = False
     source_pin: str = ""                    # Optional Source Pin override (port, macro pin, or CRG_PIN)
+    allow_lower_asil: bool = False          # Optional ISO 26262 FFI waiver on TOP_IN (requires external CMU)
     description: str = ""
     excel_row: int = 0
 
@@ -237,6 +243,7 @@ class RstSource:
     active_low: bool = True
     from_crg: str = ""
     src_signal: str = ""                    # Optional upstream port alias when src_signal != name
+    allow_lower_asil: bool = False          # Optional ISO 26262 FFI waiver on TOP_IN (requires external safety monitor)
     description: str = ""
     excel_row: int = 0
 
@@ -821,6 +828,18 @@ def _build_global_config(cfg_kv: dict[str, str], errors: list[str]) -> GlobalCon
         errors.append(f"CONFIG.cdc_sync_stages: must be 2..4 (got {cdc_stages})")
         cdc_stages = 2
     export_hw_status = _parse_bool(cfg_kv.get("export_hw_status", "N"), False, "CONFIG.export_hw_status", errors)
+    raw_rmask_mode = (cfg_kv.get("rst_mask_mode", "ALWAYS") or "ALWAYS").strip().upper()
+    if raw_rmask_mode not in VALID_RST_MASK_MODES:
+        errors.append(
+            f"CONFIG.rst_mask_mode: invalid '{raw_rmask_mode}', expected {sorted(VALID_RST_MASK_MODES)}"
+        )
+        raw_rmask_mode = "ALWAYS"
+    raw_asil = (cfg_kv.get("asil_level", "QM") or "QM").strip().upper().replace("-", "_")
+    if raw_asil not in VALID_ASIL_LEVELS:
+        errors.append(
+            f"CONFIG.asil_level: invalid '{raw_asil}', expected {sorted(VALID_ASIL_LEVELS, key=lambda k: ASIL_RANK[k])}"
+        )
+        raw_asil = "QM"
 
     return GlobalConfig(
         schema_version=schema_ver,
@@ -873,6 +892,8 @@ def _build_global_config(cfg_kv: dict[str, str], errors: list[str]) -> GlobalCon
         auto_clk_anchor=_parse_bool(cfg_kv.get("auto_clk_anchor", "Y"), True, "CONFIG.auto_clk_anchor", errors),
         dft_occ_mode=raw_occ_mode,
         export_hw_status=export_hw_status,
+        rst_mask_mode=raw_rmask_mode,
+        asil_level=raw_asil,
     )
 
 
@@ -1310,12 +1331,16 @@ def _load_crg_spec_xlsx(path_obj: Path) -> CrgSpec:
         ref_clk_v = _clean_opt(r.get("ref_clk", ""))
         if ref_clk_v and src_type not in {"PLL", "LOCAL_PLL"}:
             errors.append(f"{ctx} ({name}): ref_clk is only valid for PLL or LOCAL_PLL sources (got '{src_type}')")
+        allow_lower_asil = _parse_bool(r.get("allow_lower_asil", "N"), False, f"{ctx}.allow_lower_asil", errors)
+        if allow_lower_asil and src_type != "TOP_IN":
+            errors.append(f"{ctx} ({name}): allow_lower_asil=Y is only valid for TOP_IN clock sources (got '{src_type}')")
         spec.clk_sources.append(
             ClkSource(
                 name=name, src_type=src_type, freq_mhz_max=f_max,
                 duty_cycle=duty, async_group=async_grp, from_crg=fc, src_signal=ssig,
                 ref_clk=ref_clk_v, has_lock=has_lock,
                 source_pin=_clean_opt(r.get("source_pin", "")),
+                allow_lower_asil=allow_lower_asil,
                 description=r.get("description", ""),
                 excel_row=row_num,
             )
@@ -1333,10 +1358,14 @@ def _load_crg_spec_xlsx(path_obj: Path) -> CrgSpec:
         fc, ssig = _parse_from_crg_ref(_clean_opt(r.get("from_crg", "")), _clean_opt(r.get("src_signal", "")), ctx, errors)
         if (fc or ssig) and src_type != "TOP_IN":
             errors.append(f"{ctx} ({name}): from_crg/src_signal is only valid for TOP_IN reset sources (got '{src_type}')")
+        allow_lower_asil = _parse_bool(r.get("allow_lower_asil", "N"), False, f"{ctx}.allow_lower_asil", errors)
+        if allow_lower_asil and src_type != "TOP_IN":
+            errors.append(f"{ctx} ({name}): allow_lower_asil=Y is only valid for TOP_IN reset sources (got '{src_type}')")
         spec.rst_sources.append(
             RstSource(
                 name=name, src_type=src_type, active_low=active_low,
-                from_crg=fc, src_signal=ssig, description=r.get("description", ""), excel_row=row_num,
+                from_crg=fc, src_signal=ssig, allow_lower_asil=allow_lower_asil,
+                description=r.get("description", ""), excel_row=row_num,
             )
         )
 
@@ -1446,14 +1475,16 @@ _YAML_CONFIG_KEYS: frozenset[str] = frozenset({
     "cbc_hold_cycles", "cbc_post_cycles", "enable_clk_obs",
     "enable_clk_en_status", "enable_rst_status", "clk_obs_div_bits",
     "default_mux_policy", "default_mux_sta_policy", "auto_clk_anchor",
-    "dft_occ_mode", "export_hw_status",
+    "dft_occ_mode", "export_hw_status", "rst_mask_mode", "asil_level",
 })
 _YAML_CLK_SRC_KEYS: frozenset[str] = frozenset({
     "name", "src_type", "freq_mhz_max", "duty_cycle", "async_group",
-    "from_crg", "src_signal", "ref_clk", "has_lock", "source_pin", "description",
+    "from_crg", "src_signal", "ref_clk", "has_lock", "source_pin",
+    "allow_lower_asil", "description",
 })
 _YAML_RST_SRC_KEYS: frozenset[str] = frozenset({
-    "name", "src_type", "active_low", "from_crg", "src_signal", "description",
+    "name", "src_type", "active_low", "from_crg", "src_signal",
+    "allow_lower_asil", "description",
 })
 _YAML_MODE_KEYS: frozenset[str] = frozenset({
     "name", "mode_name", "voltage_mv", "sub_modes", "description",
@@ -1553,12 +1584,18 @@ def load_crg_spec_yaml(yaml_path: str | Path) -> CrgSpec:
         ref_clk_v = _clean_opt(_str_val(entry.get("ref_clk")))
         if ref_clk_v and src_type not in {"PLL", "LOCAL_PLL"}:
             errors.append(f"{ctx} ({name}): ref_clk is only valid for PLL or LOCAL_PLL sources (got '{src_type}')")
+        allow_lower_asil = _parse_bool(
+            _str_val(entry.get("allow_lower_asil", False)), False, f"{ctx}.allow_lower_asil", errors
+        )
+        if allow_lower_asil and src_type != "TOP_IN":
+            errors.append(f"{ctx} ({name}): allow_lower_asil=true is only valid for TOP_IN clock sources (got '{src_type}')")
         spec.clk_sources.append(
             ClkSource(
                 name=name, src_type=src_type, freq_mhz_max=f_max,
                 duty_cycle=duty, async_group=async_grp, from_crg=fc, src_signal=ssig,
                 ref_clk=ref_clk_v, has_lock=has_lock,
                 source_pin=_clean_opt(_str_val(entry.get("source_pin"))),
+                allow_lower_asil=allow_lower_asil,
                 description=_str_val(entry.get("description")), excel_row=idx,
             )
         )
@@ -1581,10 +1618,16 @@ def load_crg_spec_yaml(yaml_path: str | Path) -> CrgSpec:
         )
         if (fc or ssig) and src_type != "TOP_IN":
             errors.append(f"{ctx} ({name}): from_crg/src_signal is only valid for TOP_IN reset sources (got '{src_type}')")
+        allow_lower_asil = _parse_bool(
+            _str_val(entry.get("allow_lower_asil", False)), False, f"{ctx}.allow_lower_asil", errors
+        )
+        if allow_lower_asil and src_type != "TOP_IN":
+            errors.append(f"{ctx} ({name}): allow_lower_asil=true is only valid for TOP_IN reset sources (got '{src_type}')")
         spec.rst_sources.append(
             RstSource(
                 name=name, src_type=src_type, active_low=active_low,
-                from_crg=fc, src_signal=ssig, description=_str_val(entry.get("description")), excel_row=idx,
+                from_crg=fc, src_signal=ssig, allow_lower_asil=allow_lower_asil,
+                description=_str_val(entry.get("description")), excel_row=idx,
             )
         )
 
@@ -1903,6 +1946,10 @@ def spec_to_yaml_dict(spec: CrgSpec) -> dict[str, Any]:
         cfg_d["cdc_sync_stages"] = cfg.cdc_sync_stages
     if cfg.export_hw_status:
         cfg_d["export_hw_status"] = True
+    if cfg.rst_mask_mode != "ALWAYS":
+        cfg_d["rst_mask_mode"] = cfg.rst_mask_mode
+    if cfg.asil_level != "QM":
+        cfg_d["asil_level"] = cfg.asil_level
     _def_cfg = GlobalConfig()
     for _dft_k in (
         "dft_scan_mode", "dft_atpg_mode", "dft_atspeed_mode", "dft_scan_en",
@@ -1933,6 +1980,8 @@ def spec_to_yaml_dict(spec: CrgSpec) -> dict[str, Any]:
             d["has_lock"] = True
         if s.source_pin:
             d["source_pin"] = s.source_pin
+        if s.allow_lower_asil:
+            d["allow_lower_asil"] = True
         if s.description:
             d["description"] = s.description
         clk_srcs.append(d)
@@ -1948,6 +1997,8 @@ def spec_to_yaml_dict(spec: CrgSpec) -> dict[str, Any]:
             d["from_crg"] = r.from_crg
         if r.src_signal:
             d["src_signal"] = r.src_signal
+        if r.allow_lower_asil:
+            d["allow_lower_asil"] = True
         if r.description:
             d["description"] = r.description
         rst_srcs.append(d)
@@ -2073,6 +2124,10 @@ def export_spec_to_xlsx(spec: CrgSpec, out_xlsx: str | Path) -> Path:
         print(f"[WARN] {cfg.crg_id}: export_spec_to_xlsx omits YAML-only field 'active_low=N' on reset_tree (keep YAML as SSOT).", file=sys.stderr)
     if cfg.apb_data_width != _def_cfg.apb_data_width:
         config_rows.append(["apb_data_width", cfg.apb_data_width, "APB data bus width (bits)"])
+    if cfg.rst_mask_mode != _def_cfg.rst_mask_mode:
+        config_rows.append(["rst_mask_mode", cfg.rst_mask_mode, "RST_MASK mode: ALWAYS | DEBUG_GATED | DISABLED"])
+    if cfg.asil_level != _def_cfg.asil_level:
+        config_rows.append(["asil_level", cfg.asil_level, "ISO 26262 safety integrity level: QM | ASIL_A..ASIL_D"])
     for _dft_k in (
         "dft_scan_mode", "dft_atpg_mode", "dft_atspeed_mode", "dft_scan_en",
         "dft_cg_en", "dft_rst_bypass", "dft_rst_n", "dft_scan_clk",
@@ -2147,6 +2202,11 @@ def export_spec_to_xlsx(spec: CrgSpec, out_xlsx: str | Path) -> Path:
         grp_rows.append([g.group_name, g.relation, clks_s, g.comment])
 
     out_p = Path(out_xlsx)
+    if any(s.allow_lower_asil for s in spec.clk_sources) or any(r.allow_lower_asil for r in spec.rst_sources):
+        print(
+            f"[WARN] {cfg.module_name}: export_spec_to_xlsx omits YAML-only field 'allow_lower_asil=true' on TOP_IN sources (keep YAML as SSOT).",
+            file=sys.stderr,
+        )
     write_crg_excel(
         out_p,
         config_rows=config_rows,

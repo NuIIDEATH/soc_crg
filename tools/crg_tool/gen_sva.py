@@ -17,25 +17,16 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from .script_io import write_script
+from .script_io import compute_spec_sha256, get_active_spec_sha256, provenance_context, write_script
 from .gen_rdl import has_cold_csr_regs
-from .gen_rtl import _apb_reset_plan, _effective_rst_sync_clk, _top_scan_safe_src_map
+from .gen_rtl import (
+    _apb_reset_plan,
+    _effective_rst_sync_clk,
+    _has_debug_gated_rst_mask,
+    _has_upstream_occ,
+    _top_scan_safe_src_map,
+)
 from .graph import AnalyzedCrg
-
-
-def _has_upstream_occ(crg: AnalyzedCrg, clk_name: str) -> bool:
-    vis: set[str] = set()
-    stk = [clk_name]
-    while stk:
-        cur = stk.pop()
-        if cur in vis or cur not in crg.clk_nodes_map:
-            continue
-        vis.add(cur)
-        cn = crg.clk_nodes_map[cur]
-        if cn.cell_type == "OCC":
-            return True
-        stk.extend(cn.parents)
-    return False
 
 
 def generate_sva_sv(crg: AnalyzedCrg) -> str:
@@ -311,19 +302,41 @@ def generate_sva_sv(crg: AnalyzedCrg) -> str:
         body_lines.append("    // 6. RST_MASK Masking Effectiveness")
         body_lines.append("    //--------------------------------------------------------------------------")
         dis_rm = f"!{p_por_dft} || {p_dft_rb}"
+        debug_gated = _has_debug_gated_rst_mask(crg)
+        p_lcs = _add_port("lcs_debug_en", "lcs_debug_en") if debug_gated else ""
         for rs in crg.rst_mask_sources:
             p_msk = _add_port(f"reg_rst_mask_{rs.name}", f"reg_rst_mask_{rs.name}")
             p_mout = _add_port(f"rst_mask_out_n_{rs.name}", f"u_rst_tree.u_rst_mask_{rs.name}.rst_out_n")
-            body_lines.extend(
-                [
-                    f"    property p_rst_mask_{rs.name};",
-                    f"        @(posedge {p_apb_clk}) disable iff ({dis_rm})",
-                    f"        {p_msk} |-> ({p_mout} == 1'b1);",
-                    "    endproperty",
-                    f"    a_rst_mask_{rs.name}: assert property (p_rst_mask_{rs.name})",
-                    f'        else $error("[CRG_SVA] RST_MASK \'{rs.name}\' failed to mask reset output!");',
-                ]
-            )
+            if debug_gated:
+                p_rsrc = _add_port(f"rst_src_{rs.name}", rs.name)
+                unmasked_expr = p_rsrc if rs.active_low else f"(~{p_rsrc})"
+                body_lines.extend(
+                    [
+                        f"    property p_rst_mask_{rs.name};",
+                        f"        @(posedge {p_apb_clk}) disable iff ({dis_rm})",
+                        f"        ({p_msk} && {p_lcs}) |-> ({p_mout} == 1'b1);",
+                        "    endproperty",
+                        f"    a_rst_mask_{rs.name}: assert property (p_rst_mask_{rs.name})",
+                        f'        else $error("[CRG_SVA] DEBUG_GATED RST_MASK \'{rs.name}\' failed to mask reset output!");',
+                        f"    property p_rst_mask_mission_{rs.name};",
+                        f"        @(posedge {p_apb_clk}) disable iff ({dis_rm})",
+                        f"        (!{p_lcs}) |-> ({p_mout} == {unmasked_expr});",
+                        "    endproperty",
+                        f"    a_rst_mask_mission_{rs.name}: assert property (p_rst_mask_mission_{rs.name})",
+                        f'        else $error("[CRG_SVA] Mission mode (!lcs_debug_en) MUST NOT mask reset \'{rs.name}\'!");',
+                    ]
+                )
+            else:
+                body_lines.extend(
+                    [
+                        f"    property p_rst_mask_{rs.name};",
+                        f"        @(posedge {p_apb_clk}) disable iff ({dis_rm})",
+                        f"        {p_msk} |-> ({p_mout} == 1'b1);",
+                        "    endproperty",
+                        f"    a_rst_mask_{rs.name}: assert property (p_rst_mask_{rs.name})",
+                        f'        else $error("[CRG_SVA] RST_MASK \'{rs.name}\' failed to mask reset output!");',
+                    ]
+                )
         body_lines.append("")
 
     # -------------------------------------------------------------------------
@@ -571,10 +584,13 @@ def generate_sva_sv(crg: AnalyzedCrg) -> str:
         comma = "," if idx < len(ports) - 1 else ""
         bind_conns.append(f"    .{pname:<{max_plen}} ({host_expr}){comma}")
 
+    sha = get_active_spec_sha256() or compute_spec_sha256(getattr(crg.spec, "source_file", ""))
+    sha_lines = [f"// Spec-SHA256 : {sha}"] if sha else []
     lines: list[str] = [
         "//==============================================================================",
         f"// Module : {sva_mod}",
         f"// Target : {mod} (Zero-Intrusive SVA & Functional Coverage via SystemVerilog bind)",
+        *sha_lines,
         "// Macros :",
         "//   SYNTHESIS        - Skips entire file during synthesis & LEC",
         "//   VERILATOR        - Skips concurrent SVA blocks for clean Verilator -Wall lint/sim",
@@ -617,16 +633,18 @@ def write_sva_files(crg: AnalyzedCrg, out_dir: Path) -> list[Path]:
     mod = crg.spec.config.module_name
     p_sva = out_dir / f"{mod}_sva.sv"
     p_flist = out_dir / f"{mod}_sva.f"
+    sha = get_active_spec_sha256() or compute_spec_sha256(getattr(crg.spec, "source_file", ""))
 
-    p_sva.write_text(generate_sva_sv(crg), encoding="utf-8")
-    write_script(
-        p_flist,
-        "\n".join(
-            [
-                f"// DV-only SVA filelist for {mod} (DO NOT include in synthesis crg_filelist.f)",
-                f"./{mod}_sva.sv",
-                "",
-            ]
-        ),
-    )
+    with provenance_context(sha):
+        p_sva.write_text(generate_sva_sv(crg), encoding="utf-8")
+        write_script(
+            p_flist,
+            "\n".join(
+                [
+                    f"// DV-only SVA filelist for {mod} (DO NOT include in synthesis crg_filelist.f)",
+                    f"./{mod}_sva.sv",
+                    "",
+                ]
+            ),
+        )
     return [p_sva, p_flist]

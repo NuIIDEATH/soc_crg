@@ -7,12 +7,15 @@ open-source PeakRDL via `csr/<mod>_csr.rdl` and `soc_overview/csr/soc_crg_top.rd
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
+from . import __version__
 from .gen_rtl import TopPortSpec, collect_top_ports
 from .gen_sdc import _generate_full_soc_func_or_mode, _SdcLineage, _compute_sdc_lineages
 from .graph import AnalyzedCrg
+from .script_io import compute_soc_provenance, compute_spec_sha256
 from .soc_stitch import StitchedSoc
 from .yaml_io import dump_yaml
 
@@ -283,7 +286,17 @@ def _emit_fw_programming_guide(crg: AnalyzedCrg) -> list[str]:
                 f"### {step}. Cold Boot & Reset Cause Read/Clear",
                 "1. Read `RST_CAUSE` (sticky cold-POR register capturing POR, external pad, WDT, DBG, and SW global resets).",
                 "2. Log the cause bitmask in boot firmware, then write the same bitmask to `RST_CAUSE_CLR` (W1P) to clear latches.",
-                "3. During JTAG bring-up, optionally set mask bits in `RST_MASK` to prevent WDT/DBG resets from firing.",
+                *(
+                    [
+                        (
+                            "3. During JTAG bring-up (requires `lcs_debug_en = 1`), optionally set mask bits in `RST_MASK` to prevent WDT/DBG resets from firing."
+                            if crg.spec.config.rst_mask_mode == "DEBUG_GATED"
+                            else "3. During JTAG bring-up, optionally set mask bits in `RST_MASK` to prevent WDT/DBG resets from firing."
+                        )
+                    ]
+                    if crg.rst_mask_sources
+                    else []
+                ),
                 "",
             ]
         )
@@ -327,7 +340,8 @@ def _emit_fw_programming_guide(crg: AnalyzedCrg) -> list[str]:
                 f"### {step}. Safe Glitch-Free Clock MUX Switch (`{mr.name}`)",
                 "1. If switching to a PLL/Local PLL branch, poll `PLL_STATUS` until the target `<pll>_lock` bit reads `1`.",
                 f"2. Write target branch index to `{mr.name}.sel` (`+0x{mr.offset:03X}`).",
-                f"3. Poll `{ms_name}.switch_busy` until `0` and confirm `{ms_name}.active_sel == (1 << sel)` before powering down or relocking the previous clock source.",
+                f"3. Poll `{ms_name}.switch_busy` until `0` **and** confirm `{ms_name}.active_sel == (1 << sel)` before gating, relocking, or powering down the previous clock source. On timeout, abort and keep the current source running (never gate an in-use clock).",
+                "4. **Arbitration Clock Rule**: Channel 0 (`sel = 0`) drives the internal arbitration state machine for **all** transitions (including `ch1 -> ch2`); keep channel 0 continuously running even after switching away from it.",
                 "",
             ]
         )
@@ -514,14 +528,28 @@ def _build_ir_sdc_clocks(
     return items
 
 
+def _build_provenance(spec_sha: str, source_files: dict[str, str]) -> dict[str, Any]:
+    prov: dict[str, Any] = {
+        "tool_version": __version__,
+        "spec_sha256": spec_sha,
+        "source_files": source_files,
+    }
+    git_sha = os.getenv("CRG_GIT_SHA", "").strip()
+    if git_sha:
+        prov["git_sha"] = git_sha
+    return prov
+
+
 def analyzed_crg_to_ir_dict(crg: AnalyzedCrg) -> dict[str, Any]:
     """Build complete post-analysis IR dictionary (serialized to human-readable YAML)."""
     cfg = crg.spec.config
     sdc_lineages = _compute_sdc_lineages(crg)
     sdc_clocks = _build_ir_sdc_clocks(crg, sdc_lineages)
+    spec_sha = compute_spec_sha256(getattr(crg.spec, "source_file", ""))
     return {
         "schema_version": cfg.schema_version,
         "ir_kind": "crg_block_ir",
+        "provenance": _build_provenance(spec_sha, {cfg.crg_id: spec_sha}),
         "config": {
             "module_name": cfg.module_name,
             "instance_name": cfg.crg_id,
@@ -548,6 +576,8 @@ def analyzed_crg_to_ir_dict(crg: AnalyzedCrg) -> dict[str, Any]:
             "cdc_sync_stages": cfg.cdc_sync_stages,
             "dft_occ_mode": cfg.dft_occ_mode,
             "export_hw_status": cfg.export_hw_status,
+            "rst_mask_mode": cfg.rst_mask_mode,
+            "asil_level": cfg.asil_level,
         },
         "clk_sources": [
             {
@@ -731,8 +761,10 @@ def stitched_soc_to_ir_dict(soc: StitchedSoc) -> dict[str, Any]:
             for resolved in block.resolved_modes:
                 mode_map.setdefault(resolved.mode.name, {})[block.spec.config.crg_id] = resolved
     entry = soc.crg_by_mod[soc.entry_crg_id].spec.config if soc.crgs else None
+    soc_sha, per_crg_sha = compute_soc_provenance(soc.crgs)
     return {
         "entry_crg_id": soc.entry_crg_id,
+        "provenance": _build_provenance(soc_sha, per_crg_sha),
         "config": {key: getattr(entry, key) for key in (
             "cdc_constraint_mode", "cdc_target_flow", "cdc_default_max_delay", "cdc_sync_margin")} if entry else {},
         "schema_version": soc.crgs[0].spec.config.schema_version if soc.crgs else "2.0",
@@ -755,10 +787,12 @@ def stitched_soc_to_ir_dict(soc: StitchedSoc) -> dict[str, Any]:
                 "crg_role": c.spec.config.crg_role,
                 "subsys_name": c.spec.config.subsys_name,
                 "hier_instance": c.spec.config.hier_instance,
+                "rel_hier_instance": soc.rel_hier_by_crg.get(c.spec.config.crg_id, c.spec.config.hier_instance),
                 "apb_base_addr": c.spec.config.apb_base_addr,
                 "apb_base_addr_explicit": c.spec.config.apb_base_addr_explicit,
                 "csr_cpuif": c.spec.config.csr_cpuif,
                 "apb_addr_width": c.spec.config.apb_addr_width,
+                "asil_level": c.spec.config.asil_level,
                 "clk_count": len(c.spec.clk_nodes),
                 "rst_count": len(c.spec.rst_nodes),
                 "reg_count": len(c.registers),
@@ -828,7 +862,7 @@ def generate_full_soc_overview_md(soc: StitchedSoc, *, legacy_sdc=False) -> str:
         "> Aggregated automatically from CRG specs (PeakRDL SET/CLR + 4-Mode CBC + Operating Modes).",
         "",
         f"Load ../sdc/{soc.scope_name}_func.sdc or ../sdc/{soc.scope_name}_mode_<mode>.sdc." if legacy_sdc else
-        f"Use `../sdc/{soc.scope_name}.sdc` for standalone timing or set `CRG_HIER` and boundary clock mappings before integration. Legacy generation emits separate mode files.",
+        f"Use `../sdc/{soc.scope_name}.sdc` for standalone timing or set `CRG_SDC_HIER` (or scalar `CRG_HIER`) and boundary clock mappings before integration. Legacy generation emits separate mode files.",
         "",
         "## Executive Summary",
         "",
@@ -839,16 +873,24 @@ def generate_full_soc_overview_md(soc: StitchedSoc, *, legacy_sdc=False) -> str:
         f"- **Total CBC Units**: {tot_cbcs} | **Total Operating Mode Profiles**: {tot_modes}",
         f"- **Cross-Subsystem Links**: {len(soc.clock_links)} clocks, {len(soc.reset_links)} resets",
         "",
-        "## 1. CRG Instance Matrix",
-        "",
-        "| Instance ID | RTL Module | Role | Subsystem | Hier Instance | APB Base Addr | Clks | Rsts | Local PLLs | CBCs | Modes | RDL File |",
-        "| :--- | :--- | :---: | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |",
     ]
+    show_asil = any(c.spec.config.asil_level != "QM" for c in soc.crgs)
+    asil_hdr = " ASIL |" if show_asil else ""
+    asil_sep = " :---: |" if show_asil else ""
+    lines.extend(
+        [
+            "## 1. CRG Instance Matrix",
+            "",
+            f"| Instance ID | RTL Module | Role | Subsystem |{asil_hdr} Hier Instance | APB Base Addr | Clks | Rsts | Local PLLs | CBCs | Modes | RDL File |",
+            f"| :--- | :--- | :---: | :--- |{asil_sep} :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |",
+        ]
+    )
     for c in soc.crgs:
         cfg = c.spec.config
         lplls = sum(1 for s in c.spec.clk_sources if s.src_type == "LOCAL_PLL")
+        asil_col = f" `{cfg.asil_level}` |" if show_asil else ""
         lines.append(
-            f"| `{cfg.crg_id}` | `{cfg.module_name}` | {cfg.crg_role} | {cfg.subsys_name} | `{cfg.hier_instance}` | "
+            f"| `{cfg.crg_id}` | `{cfg.module_name}` | {cfg.crg_role} | {cfg.subsys_name} |{asil_col} `{cfg.hier_instance}` | "
             f"`{cfg.apb_base_addr}` | {len(c.spec.clk_nodes)} | {len(c.spec.rst_nodes)} | "
             f"{lplls} | {len(c.cbc_bindings)} | {len(c.resolved_modes)} | `{cfg.module_name}_csr.rdl` |"
         )
@@ -1032,7 +1074,18 @@ def generate_full_soc_overview_md(soc: StitchedSoc, *, legacy_sdc=False) -> str:
             "",
             "### 6.2 Shared DFT & Per-Instance APB Bus Integration",
             "",
-            "- **Chip-Level DFT Broadcast**: Connect chip-level DFT controller pins (`dft_scan_mode`, `dft_atpg_mode`, `dft_atspeed_mode`, `dft_scan_en`, `dft_cg_en`, `dft_occ_bypass`, `dft_pll_bypass`, `dft_rst_bypass`, `dft_rst_n`, `dft_scan_clk`) in parallel to every CRG instance below.",
+            f"- **Chip-Level DFT Broadcast**: Connect chip-level DFT controller pins ("
+            f"`{soc.crg_by_mod[soc.entry_crg_id].spec.config.dft_scan_mode}`, "
+            f"`{soc.crg_by_mod[soc.entry_crg_id].spec.config.dft_atpg_mode}`, "
+            f"`{soc.crg_by_mod[soc.entry_crg_id].spec.config.dft_atspeed_mode}`, "
+            f"`{soc.crg_by_mod[soc.entry_crg_id].spec.config.dft_scan_en}`, "
+            f"`{soc.crg_by_mod[soc.entry_crg_id].spec.config.dft_cg_en}`, "
+            f"`{soc.crg_by_mod[soc.entry_crg_id].spec.config.dft_occ_bypass}`, "
+            f"`{soc.crg_by_mod[soc.entry_crg_id].spec.config.dft_pll_bypass}`, "
+            f"`{soc.crg_by_mod[soc.entry_crg_id].spec.config.dft_rst_bypass}`, "
+            f"`{soc.crg_by_mod[soc.entry_crg_id].spec.config.dft_rst_n}`, "
+            f"`{soc.crg_by_mod[soc.entry_crg_id].spec.config.dft_scan_clk}`) "
+            "in parallel to every CRG instance below.",
             *occ_chain_lines,
             "- **CSR Slave Address Decoding**: Each CRG exposes a dedicated slave window (`s_apb_*` for APB3/APB4 or `s_axil_*` for AXI4-Lite) sized to `2^apb_addr_width` bytes; unmapped upper offsets return `pslverr=1` / `SLVERR`. Global base addresses may be managed here or delegated to an upper-level `soc_csr_gen` Map sheet (`soc_crg_top.xlsx`).",
             "",

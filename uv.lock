@@ -45,7 +45,7 @@ wheels = [
 [[package]]
 name = "csr-gen"
 version = "1.0.0"
-source = { git = "https://github.com/NuIIDEATH/soc_csr_gen.git#20e557dabab561ed4d1f1757862d74782470a185" }
+source = { git = "https://github.com/NuIIDEATH/soc_csr_gen.git#6c92015a71e0669e267f8b441654754a3fc2e8e3" }
 dependencies = [
     { name = "click" },
     { name = "jinja2" },

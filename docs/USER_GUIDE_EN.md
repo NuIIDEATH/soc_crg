@@ -47,15 +47,15 @@ python3 tools/crg_gen.py <spec1.xlsx|yaml> [spec2.xlsx|yaml ...] [OPTIONS]
 | `--json-report` | Off | Emits pure structured JSON (`{"status","errors","warnings"}`) to `stdout` (diagnostic logs go to `stderr`). | Machine-readable feedback for LLM Agents / CI pipelines. |
 | `--print-contract` | Off | Prints [CRG_LLM_YAML_CONTRACT.md](CRG_LLM_YAML_CONTRACT.md) path and full YAML schema contract and exits. | One-shot schema & enum discovery for AI Agents. |
 | `--init-yaml <OUT>` | `None` | Writes a minimal valid CRG YAML SSOT template that passes `--check-only` and exits. | Scaffolding starting point for new CRG blocks. |
-| `--cdc-constraint-mode` | layered | layered / strict-async |
-| `--strict-async-groups` | — | strict-async |
-| `--cdc-default-max-delay` | 20.0 ns | Layer 1 |
-| `--cdc-strict-audit` | — | Layer 1 = 0 ns |
-| `--cdc-sync-margin` | 0.8 | 0 < margin ≤ 1 |
-| `--cdc-target-flow` | asic | asic / fpga |
-| `--emit-manifest / --no-emit-manifest` | on | SDC YAML |
-| `--legacy-sdc` | off | Separate mode files |
-| `--hier <PATH>` | — | Single-block companion scripts default to the bare block even with `block_hier`. Legacy scripts retain the configured instance. Set CRG_HIER at load time for portable SDC integration. |
+| `--cdc-constraint-mode` | `layered` | Selects inline layered CDC timing (`layered`) vs. pure asynchronous groups (`strict-async`). | Keep `layered` for standard signoff; use `strict-async` when external constraints own CDC timing. |
+| `--strict-async-groups` | Off | Shorthand for `--cdc-constraint-mode strict-async`. | Use for pre-v21.x flows or externally owned CDC delay signoff. |
+| `--cdc-default-max-delay` | `20.0` ns | Layer-1 fallback max-delay ceiling between asynchronous groups. | Keep `20.0` ns normally; set `0` during strict path audits. |
+| `--cdc-strict-audit` | Off | Shorthand for `--cdc-default-max-delay 0` to expose unconstrained crossings. | Run periodically before tapeout to verify zero uncaptured CDC paths. |
+| `--cdc-sync-margin` | `0.8` | Multibit handshake bus skew fraction in `(0, 1]`. | Keep `0.8` unless tighter margin is mandated by signoff rules. |
+| `--cdc-target-flow` | `asic` | Selects `asic` (`-ignore_clock_latency` + hold exemptions) or `fpga` (`-datapath_only`). | Keep `asic` for ASIC tapeout; switch to `fpga` for prototyping. |
+| `--emit-manifest / --no-emit-manifest` | On | Controls emission of `<scope>_sdc_manifest.yaml` alongside portable `.sdc`. | Keep enabled for automated top-level integration scripts. |
+| `--legacy-sdc` | Off | Emits legacy split `*_func.sdc` / `*_mode_*.sdc` / `*_top_integ.tcl` files instead of single-file portable `.sdc`. | Enable only for legacy flows that cannot consume single-file portable `.sdc`. |
+| `--hier <PATH>` | — | Overrides instance path for single-block companion scripts (default is bare block even with `block_hier`; legacy scripts retain configured instance). | Pass `--hier` for subsystem-top scripts; set `CRG_HIER` at load time for portable `.sdc`. |
 
 > **IR ABI Drift Audit**: `python3 tools/crg_diff.py old_ir.yaml new_ir.yaml [--fail-on-breaking] [--json]` compares both `crg_block_ir` and `soc_full_crg_ir` snapshots, classifying changes into `BREAKING` vs `NON-BREAKING`.
 
@@ -71,6 +71,7 @@ Each explicit export directory overrides only that format. A snapshot reflects t
   * `crg_role`: `TOP` (full-chip root) or `SUBSYS` (subsystem CRG; triggers **Partial Stitch** if stitched without a `TOP` CRG).
   * `block_hier` / `crg_hier`: Physical container path inside the block and the CRG instance name (combined as `hier_instance`).
   * `apb_base_addr` / `apb_addr_width`: naturally aligned APB base address and aperture width (`8..20` bits). Note: In `[SUB_CRGS]`, parent `APB Offset` and child `apb_base_addr` are **additive** (recommended: set child `apb_base_addr = 0x0` and manage base addresses centrally in parent `[SUB_CRGS]`).
+  * `csr_cpuif`: CSR slave bus interface (`apb3-flat` default | `apb4-flat` | `axi4-lite-flat`).
   * `dft_occ_mode`:
     * `PLACEHOLDER` (default) instantiates `crg_occ_stub` for in-place replacement during OCC insertion.
     * `INTERNAL`: Instantiates the behavioral/macro `crg_occ` primitive with scan chain ports (`dft_occ_si`/`so`).
@@ -81,8 +82,10 @@ Each explicit export directory overrides only that format. A snapshot reflects t
   * `cdc_sync_stages`: Global `crg_cdc_sync` synchronizer depth (`2..4`, default `2`), automatically propagated to RTL and CDC/RDC scripts.
   * `enable_clk_en_status` / `enable_rst_status`: `Y` *(Default)* auto-generates paired 4-byte RO `CLK_EN_STATUS_<SUBSYS>` and `RST_STATUS_<SUBSYS>` registers immediately after each `CLK_EN_<SUBSYS>` / `SW_RST_<SUBSYS>` triplet with 1:1 bit/field/ECO-lock parity (1-cycle settled FF Q-pin in target clock/CBC domain + `crg_cdc_sync` into APB; `RST_STATUS` always reports `1=Deasserted/Running, 0=In Reset`).
   * `export_hw_status`: `Y` *(Default `N`)* exports PMU/GIC hardware status pins (`hw_pll_lock_*`, `hw_cbc_busy_*`, `hw_rst_cause_*`) at the CRG top level.
+  * `rst_mask_mode`: Functional-safety reservation (`ALWAYS` default | `DEBUG_GATED` exports `lcs_debug_en` and gates `RST_MASK` by `reg_rst_mask & lcs_debug_en` | `DISABLED` omits `RST_MASK` CSR and `crg_rst_or2`).
+  * `asil_level`: CRG safety integrity level (`QM` default | `ASIL_A`..`ASIL_D`). During stitching, lower-ASIL driving higher-ASIL non-shared clock/reset links fails FFI DRC unless the destination `TOP_IN` explicitly sets `allow_lower_asil: true` (downgraded to a warning). All generated RTL, SVA, RDL, SDC, Tcl scripts, and `*_ir.yaml` embed a deterministic `Spec-SHA256` provenance digest (ignored by `crg_diff.py`).
 * **`[CLK_SOURCES]`**: Root clock inputs (`OSC`, `PLL`, `LOCAL_PLL`, `TOP_IN`, `PAD`, `SCAN`).
-  * `Lock Gate` (`Y`/`N`): Valid for `PLL`/`LOCAL_PLL` (default `Y`) and `PAD` (default `N`). `Y` inserts `crg_pll_gate` (`<src>_lock` port + lock-synchronized gating + `GF_MUX` dead-clock fallback); `N` omits lock gating (PLLs still get `u_dft_pll_bypass_*`, while unlocked `PAD`s are rejected on non-zero `GF_MUX` branches).
+  * `Lock Gate` (`Y`/`N`): Valid for `PLL`/`LOCAL_PLL` (default `Y`) and `PAD` (default `N`). `Y` inserts `crg_pll_gate` (`<src>_lock` port + lock-synchronized gating + `PLL_STATUS` CSR); `N` omits lock gating (PLLs still get `u_dft_pll_bypass_*`).
   * `Source Pin`: Standalone portable timing uses the named input port. During integration a macro pin is relative to `CRG_BLK_HIER`, which defaults to the parent of `CRG_HIER`. Read newly created roots from `::CRG_INTERNAL_ROOT_CLKS(<prefix><port>)`. Stitched target overrides (blank = default port/CRG pin; `i_clk` = top port; `u_pll/OUT` = macro pin; `CRG_PIN` = force CRG boundary pin).
 * **`[RST_SOURCES]`**: Root reset inputs (`POR`, `WDT`, `SW_GLB`, `EXT`, `DBG`, `TOP_IN`). Non-`POR`/`TOP_IN` sources are automatically recorded by `crg_rst_cause` (cold-POR sticky latch); `WDT`/`DBG` sources also get software mask bits in `RST_MASK`.
 * **`[MODES]`**: Up to 8 Operating Modes / DVFS voltage corners (e.g., `LP`, `NOM`, `TURBO`). `Sub Modes` maps parent modes to child CRG modes (e.g., `cpu=NOM, npu=TURBO`).
@@ -91,7 +94,7 @@ Each explicit export directory overrides only that format. A snapshot reflects t
 ### 3.2 Sheet 2: `2_Clock_Tree` (1 Row = 1 Clock Channel)
 
 Each row is automatically lowered into atomic hardware stages in strict tapeout order: **`MUX -> DIV / SYNC_DIV / CLKEN -> ICG -> OCC`**.
-* **`MUX Type`**: `NONE`, `GF_MUX` (glitch-free 2-FF handover with automatic dead-clock fallback to ch0; **always put an always-on safe clock on index 0**), or `MUX` (static combo).
+* **`MUX Type`**: `NONE`, `GF_MUX` (glitch-free 2-FF mutually-exclusive handover serialized by ch0; **index 0 is the arbitration clock and must stay continuously active across boot and all `[MODES]` even when switched away to another channel**; always poll `switch_busy == 0` and `active_sel == (1 << sel)` before gating or relocking the old source), or `MUX` (static combo).
 * **`Div Type` & `Div Ratio`**:
   * `INT`: 50%-duty even/odd integer divider (`3` for fixed `/3`; `2-8 3` for dynamic min=2, max=8, default=3).
   * `SYNC_ICG` / `SYNC_50DUTY`: Phase-aligned synchronous divider group (requires `Sync Group` name; updates atomically at the LCM wrap boundary).
@@ -183,11 +186,14 @@ Older placement flows before v21.x may count clock latency. Upgrade or use `--st
 
 Before `compare_block_to_top`, compare generated clock source pins, reset input delays (0 ns) and the virtual reset clock period (100 ns). Internally connected resets cease to be boundary inputs. Never apply `set_output_delay` to clock outputs such as `clk_*_o` (`CLK_0026`).
 
-Hierarchical generated clocks and case analysis can trigger `HIER_001`. Verify `ungroup_ok=false`, `boundary_opto=false` and the mapped clock anchor before granting an object-specific waiver.
+For synthesis preservation vs. PnR CTS, keep the two scripts separate:
+* Source `constraints/*_dont_touch.tcl` after elaboration and again after mapping (protects CRG container/ancestor hierarchies, anchors, and leaf cells; supports scalar `CRG_HIER`, `CRG_SDC_HIER`, or `CRG_HIER(<id>)` array in either load order with `<mod>.sdc`).
+* Source `constraints/*_cts_*.tcl` once per scenario during PnR/CTS after clocks are defined to create per-instance `SYNC_DIV` skew groups and CTS ignore pins, and verify the created skew-group count matches the active master branches.
 
-```tcl
-# create_waiver -rule HIER_001 -objects [get_pins u_top_crg/u_clk_tree/u_anchor_clk_sys_root/clk_out]
-```
+Hierarchical generated clocks and case analysis can trigger `HIER_001`. Verify `ungroup_ok=false`, `boundary_opto=false` and the mapped clock anchor before granting an object-specific waiver. Generated SDC files append **commented-only** signoff review templates (zero active constraint impact) bound to concrete instance paths:
+* CBC reset-release multicycle path (`# set_multicycle_path ... -rise_from`): uncomment only after confirming `rst_out_n` has no non-CBC always-on fanout;
+* Half-cycle `posedge -> negedge` timing review (`# report_timing -rise_from ... -fall_to`) for dynamic/odd `DIV` and `SYNC_50DUTY` channels (`clk_neg_q*`);
+* Representative per-object `HIER_001` anchor waiver example (`# create_waiver -rule HIER_001`).
 
 Use the standalone CTS script when only skew groups and ignore pins are needed. It detects the available interface. Avoid creating the same groups twice in one scenario.
 
@@ -207,8 +213,8 @@ Use `dft_occ_mode = PLACEHOLDER` for downstream OCC insertion. The DFT flow defi
 
 ### 4.5 CDC / RDC signoff
 Initialize crossing checks before elaboration. Follow the working directory instructions in the generated scripts. Verify clock pairs, reset polarity, synchronizer depth, quasi-static signals and divider handshakes.
-Save the unfiltered report and review each waiver by instance before applying it. See the [verification checklist](EDA_REFERENCE_REVIEW.md).
-* *Expected Waiver Note*: `crg_clk_mux_n` multi-bit synchronizer reconvergence (`other_en_sync`, `sel_1hot_sync_ch0 & dead_clr_sync_ch0`) is glitch-safe by design via mutual exclusion and ICG negative-level latching.
+Save the unfiltered report and review each waiver by instance before applying it. Both `constraints/*_vc_cdc_waiver.tcl` and `constraints/*_jg_cdc_waiver.tcl` are emitted fully commented and never auto-sourced. See the [verification checklist](EDA_REFERENCE_REVIEW.md).
+* *Expected Waiver Note*: `crg_clk_mux_n` multi-bit synchronizer reconvergence (`other_en_sync`, `sel_1hot_sync_ch0`) is glitch-safe by design via mutual exclusion and ICG negative-level latching; `crg_rst_cause` dual-POR release skew (`u_rst_cause/u_sync_por_rst`) and async cause capture (`SETUP_RESET_ASSERT_MISSING`) are listed with concrete paths in the waiver templates.
 
 ### 4.6 Embedded Firmware (FW)
 * Run `soc_overview/csr/gen_soc_csr.sh` to generate flat chip-wide C headers (`--explode-top --instantiate`).

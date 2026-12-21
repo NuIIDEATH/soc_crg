@@ -17,15 +17,15 @@ module tb_stress_primitives;
     end
     initial #(64'd10000000000) $fatal(1,"timeout %b",done);
 
-    bit [2:0] sel = 1, dead;
-    bit c0,c1,c2, stop1;
+    bit [2:0] sel = 1;
+    bit c0,c1,c2;
     wire [2:0] active;
     wire mout;
     always #503 c0 = !c0;
-    initial forever begin #(509+$urandom_range(0,12)); if (!stop1) c1 = !c1; end
+    initial forever begin #(509+$urandom_range(0,12)); c1 = !c1; end
     initial forever begin #(521+$urandom_range(0,16)); c2 = !c2; end
     crg_clk_mux_n #(.NUM_CLK(3)) mux (
-        .clk_in({c2,c1,c0}), .rst_n, .sel_1hot(sel), .clk_dead_clr(dead),
+        .clk_in({c2,c1,c0}), .rst_n, .sel_1hot(sel),
         .scan_mode(1'b0), .atspeed_mode(1'b0), .dft_rst_bypass(1'b0),
         .dft_rst_n(1'b1), .active_sel(active), .clk_out(mout));
     time last_mux;
@@ -38,18 +38,13 @@ module tb_stress_primitives;
         #30000;
         for (int i=0;i<N;i++) begin
             if (i%20==0) begin
+                // Direct non-zero handover ch1 -> ch2 must never glitch or collide
                 sel=2;
                 #40000;
                 assert (active==2);
-                wait (c1==i[2]);
-                stop1=1;
-                #1100 dead=2;
-                #25000;
-                assert (active==1);
-                stop1=0;
-                @(negedge c1);
-                #100;
-                dead=0;
+                sel=4;
+                #40000;
+                assert (active==4);
             end
             sel=3'(1 << $urandom_range(0,2));
             #($urandom_range(50,3800));

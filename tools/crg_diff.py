@@ -106,12 +106,23 @@ def _diff_block_ir(old_ir: dict[str, Any], new_ir: dict[str, Any]) -> tuple[list
     if isinstance(ocfg, dict) and isinstance(ncfg, dict):
         for ck in ("apb_base_addr", "apb_addr_width", "apb_data_width", "csr_cpuif", "module_name", "hier_instance",
                    "apb_clk_name", "apb_rst_name", "por_rst_name", "dft_occ_mode", "cdc_sync_stages",
-                   "cdc_constraint_mode", "cdc_default_max_delay", "cdc_sync_margin", "cdc_target_flow"):
+                   "cdc_constraint_mode", "cdc_default_max_delay", "cdc_sync_margin", "cdc_target_flow",
+                   "asil_level", "rst_mask_mode"):
             if ck == "csr_cpuif":
                 ov = _normalized(ck, ocfg.get(ck, "apb3-flat"))
                 nv = _normalized(ck, ncfg.get(ck, "apb3-flat"))
                 if ov != nv:
                     breaking.append(f"config: 'csr_cpuif' changed ({ov} -> {nv})")
+            elif ck == "asil_level":
+                ov = str(ocfg.get(ck, "QM"))
+                nv = str(ncfg.get(ck, "QM"))
+                if ov != nv:
+                    breaking.append(f"config: 'asil_level' changed ({ov} -> {nv})")
+            elif ck == "rst_mask_mode":
+                ov = str(ocfg.get(ck, "ALWAYS"))
+                nv = str(ncfg.get(ck, "ALWAYS"))
+                if ov != nv:
+                    breaking.append(f"config: 'rst_mask_mode' changed ({ov} -> {nv})")
             elif ck in ocfg and ck in ncfg and _normalized(ck, ocfg[ck]) != _normalized(ck, ncfg[ck]):
                 breaking.append(f"config: '{ck}' changed ({ocfg[ck]} -> {ncfg[ck]})")
         old_exp = bool(ocfg.get("apb_base_addr_explicit", True))
@@ -337,12 +348,17 @@ def _diff_soc_full_ir(old_ir: dict[str, Any], new_ir: dict[str, Any]) -> tuple[l
             breaking.append(f"instances: CRG instance '{iname}' removed")
             continue
         ni = new_inst[iname]
-        for fk in ("apb_base_addr", "apb_addr_width", "csr_cpuif", "hier_instance", "rtl_module"):
+        for fk in ("apb_base_addr", "apb_addr_width", "csr_cpuif", "hier_instance", "rtl_module", "asil_level"):
             if fk == "csr_cpuif":
                 ov = _normalized(fk, oi.get(fk, "apb3-flat"))
                 nv = _normalized(fk, ni.get(fk, "apb3-flat"))
                 if ov != nv:
                     breaking.append(f"instances: '{iname}' csr_cpuif changed ({ov} -> {nv})")
+            elif fk == "asil_level":
+                ov = str(oi.get(fk, "QM"))
+                nv = str(ni.get(fk, "QM"))
+                if ov != nv:
+                    breaking.append(f"instances: '{iname}' asil_level changed ({ov} -> {nv})")
             elif _normalized(fk, oi.get(fk, "")) != _normalized(fk, ni.get(fk, "")):
                 breaking.append(f"instances: '{iname}' {fk} changed ({oi.get(fk)} -> {ni.get(fk)})")
         old_iexp = bool(oi.get("apb_base_addr_explicit", True))

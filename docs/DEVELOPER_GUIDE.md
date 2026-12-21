@@ -85,14 +85,12 @@ StitchedSoc（多 CRG 拓扑序、CrossLink、Partial Stitch 外部边界引脚�
 | `u_clk_tree/u_<mux>/gen_gf_n/gen_ch[i]/u_ch_icg/en` | `gen_sdc.py`, `dont_touch.tcl` | `GF_MUX` 锁定/剪枝支路时的 `set_case_analysis 0` 路径。 |
 | `gen_sync_icg/gen_ch[i]/u_sync_icg` | `gen_sdc.py`, `gen_constraints.py` | 脉冲输出门控 |
 | `gen_sync_50duty/gen_ch[i]/u_sync_out_icg` | `gen_sdc.py`, `gen_constraints.py` | 分频输出门控 |
-| `gen_gf_n/gen_ch[i]/gen_chi_dead_mask/u_ch_dead_mask` | `gen_sdc.py`, `gen_constraints.py` | 失钟恢复屏蔽 |
 | `gen_hw_req/u_sync_hw_req` | `gen_sdc.py`, `gen_constraints.py` | 硬件请求同步器 |
 | `gen_dynamic/u_sync_load_tgl` | `gen_sdc.py` | 动态 CLKEN 装载请求 |
 | `gen_dynamic/u_sync_upd_tgl` | `gen_sdc.py` | 同步分频组原子更新请求 |
-| `gen_gf_n/dead_clr_force_n_q` | `gen_sdc.py` | 低有效恢复屏蔽。综合后也检查 gen_ch[0]/gen_ch0_ctrl 层次。 |
 | `u_clk_tree/u_<div >/u_div_out_mux/sel`, `u_odd_even_mux/sel` | `gen_sdc.py`, `dont_touch.tcl` | 动态分频器 `/1` 与奇偶分频的静态 `case_analysis` 路径。 |
 | `u_clk_tree/u_sync_grp_<g>/gen_sync_50duty/gen_ch[i]/u_div_mux/sel` | `gen_sdc.py`, `dont_touch.tcl` | `SYNC_50DUTY` 分频组各通道的静态 `case_analysis` 路径。 |
-| `u_clk_tree/u_pll_gate_*/u_sync_{pll_lock,pll_en}/*` | `dont_touch.tcl` | PLL 预门控同步器的 CTS ignore pin 路径。 |
+| `u_clk_tree/u_pll_gate_*/u_sync_{pll_lock,pll_en}/*` | `constraints/*_cts_*.tcl` | PLL 预门控同步器的 CTS ignore pin 路径（布局布线建钟后加载）。 |
 | `u_clk_tree/u_dft_scan_mux_*`, `u_clk_tree/u_dft_pll_bypass_*` | `gen_rtl.py`, `gen_constraints.py` | 测试时钟选择与层次保护 |
 | `load_pending` / `upd_pending` / `do_atomic_upd` | `gen_constraints.py` | CDC 绑定的接收端使能网名。 |
 
@@ -159,7 +157,7 @@ StitchedSoc（多 CRG 拓扑序、CrossLink、Partial Stitch 外部边界引脚�
 3. **EDA 实机闭环检查点**（每次大版本发版前必跑）：
    * **综合**：核对 `gen_gf_n/gen_ch[i]` 与 `gen_sync_50duty/gen_ch[i]` 综合后的实际网表路径名是否与 SDC 一致。
    * 分别验证独立加载和层次集成，覆盖多主时钟和实例前缀。
-   * **CDC / RDC**：核对 `crg_clk_mux_n` 多 bit 同步重汇聚（`other_en_sync`、`sel_1hot_sync_ch0 & dead_clr_sync_ch0`）及 `crg_rst_cause` 双 POR 同步器的预期 waiver 清单。
+   * **CDC / RDC**：核对 `crg_clk_mux_n` 多 bit 同步重汇聚（`other_en_sync`、`sel_1hot_sync_ch0`）及 `crg_rst_cause` 双 POR 同步器的预期 waiver 清单。
 
 
 ## CDC 时序回归
@@ -170,7 +168,7 @@ StitchedSoc（多 CRG 拓扑序、CrossLink、Partial Stitch 外部边界引脚�
 
 ## 原语移植与时序边界
 
-- GF_MUX 的第 0 路必须持续运行。失锁强清按第 0 路连续两拍判定，设计时保证第 0 路频率不高于受监测支路。失锁恢复例外仅覆盖强清进入复位和时钟屏蔽的两条路径。
+- GF_MUX 的第 0 路作为仲裁参考时钟必须持续运行。正常切换由通道 0 串行授权，切钟期间当前源、目标源与通道 0 均需保持有效；通用原语不提供失钟强制截断回退，计划关源前软件/PMU 必须先切离并确认 `switch_busy == 0` 且 `active_sel == (1 << sel)`。
 - 内部 OCC 在扫描时钟低电平接收移位请求。捕获期间保持掩码不变，等最后一个快速脉冲下降且完成标志稳定后再恢复移位。扫描时钟可停低或连续运行。
 - `SYNC_ICG` 的高电平宽度为输入高脉宽。`SYNC_50DUTY` 在低相位关断，状态降到零后，父时钟下降沿采样的输出应为低。仿真覆盖 /1 至 /6 的停钟相位。根频率超过 2 GHz 且通道数至少为 4 时应单独检查半周期路径。
 - FPGA 默认采用直连缓冲和逻辑选择。高速时钟树应将 `crg_clk_and2`、`crg_clk_or2` 及逻辑门控映射为目标器件的专用时钟资源，检查级联和时钟区域限制。仅在确认资源充足后启用 `CRG_FPGA_BUF_USE_BUFG`、`CRG_FPGA_ICG_USE_BUFGCE` 或 `CRG_FPGA_MUX_USE_BUFGMUX`。

@@ -13,8 +13,14 @@ from itertools import chain, combinations
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .script_io import write_script
-from .graph import AnalyzedCrg, ResolvedMode, gf_mux_dead_clr_sources
+from .script_io import (
+    compute_soc_provenance,
+    compute_spec_sha256,
+    get_active_spec_sha256,
+    provenance_context,
+    write_script,
+)
+from .graph import AnalyzedCrg, ResolvedMode
 from .soc_stitch import StitchedSoc
 
 
@@ -400,10 +406,113 @@ def _case_port_or_pin(val: int, sig: str, h_var: str, p_var: str, always_hier: b
     return f"set_case_analysis {val} [get_ports {sig}]"
 
 
+def _sense_stop_cmd(cfg, target_flow: str | None = None) -> str:
+    """Return SDC 2.1 `set_sense -type clock -stop_propagation` for ASIC, `set_clock_sense` for FPGA XDC."""
+    flow = target_flow if target_flow is not None else cfg.cdc_target_flow
+    return "set_clock_sense -stop_propagation" if flow == "fpga" else "set_sense -type clock -stop_propagation"
+
+
 def _false_path_port_or_pin(sig: str, h_var: str, p_var: str, always_hier: bool) -> str:
     if always_hier and h_var:
         return f'set_false_path -through [get_pins "{h_var}/{sig}"]'
     return f"set_false_path -from [get_ports {sig}]"
+
+
+def _emit_cdc_hier_prologue(mod_defaults: list[tuple[str, str]], *, is_stitched: bool) -> list[str]:
+    """Emit pure-SDC runtime-overridable hierarchy setup for `*_vc_cdc.sdc` (no proc/global/llength)."""
+    lines = [
+        "# Parameterized CDC hierarchy (mirrors *_vc_spyglass.tcl / *_jaspergold_cdc.tcl; never mutates CRG_HIER)",
+        'set _cdc_ovr ""',
+        'if {[info exists CRG_SDC_HIER] && ![array exists CRG_SDC_HIER]} {',
+        '    set _cdc_ovr [string trim $CRG_SDC_HIER "/"]',
+        '} elseif {[info exists CRG_HIER] && ![array exists CRG_HIER]} {',
+        '    set _cdc_ovr [string trim $CRG_HIER "/"]',
+        "}",
+        'set _cdc_outer [expr {$_cdc_ovr eq "" ? "" : "${_cdc_ovr}/"}]',
+    ]
+    for mod, default_h in mod_defaults:
+        base = default_h.strip("/")
+        lines.append(f'set _cdc_hp_{mod} "{base}"')
+        if is_stitched:
+            lines.append('if {$_cdc_ovr ne ""} {')
+            if base:
+                lines.append(f'    set _cdc_hp_{mod} "${{_cdc_ovr}}/{base}"')
+            else:
+                lines.append(f"    set _cdc_hp_{mod} $_cdc_ovr")
+        else:
+            lines.append('if {$_cdc_ovr ne ""} {')
+            lines.append(f"    set _cdc_hp_{mod} $_cdc_ovr")
+        lines.append(f'}} elseif {{[array exists CRG_HIER] && [info exists CRG_HIER({mod})]}} {{')
+        lines.append(f'    set _cdc_hp_{mod} [string trim $CRG_HIER({mod}) "/"]')
+        lines.append("}")
+        lines.append(f'if {{$_cdc_hp_{mod} ne ""}} {{ append _cdc_hp_{mod} "/" }}')
+    lines.append("")
+    return lines
+
+
+def _emit_cdc_port_or_pin_var(
+    lines: list[str],
+    var_name: str,
+    hp_var: str,
+    sig: str,
+    *,
+    port_sig: str = "",
+) -> str:
+    """Emit pure-SDC `if` assigning `[get_ports ...]` or `[get_pins ...]` to `var_name`."""
+    psig = port_sig or sig
+    lines.append(
+        f'if {{{hp_var} eq ""}} {{ set {var_name} [get_ports {psig}] }} else {{ set {var_name} [get_pins "${{{hp_var.lstrip("$")}}}{sig}"] }}'
+    )
+    return f"${var_name}"
+
+
+def _emit_cdc_source_target(
+    lines: list[str],
+    var_name: str,
+    src_name: str,
+    src_type: str,
+    source_pin: str,
+    rel_block_hier: str,
+    *,
+    always_hier: bool,
+    is_stitched: bool,
+    is_multi_inst: bool = False,
+) -> str:
+    """Emit pure-SDC target variable for `create_clock` in `*_vc_cdc.sdc`."""
+    sp = source_pin.strip()
+    if not sp:
+        if always_hier and not is_multi_inst and src_type in {"OSC", "PAD"}:
+            return _emit_cdc_port_or_pin_var(lines, var_name, "$_cdc_outer", src_name)
+        return _emit_cdc_port_or_pin_var(lines, var_name, "$_hp", src_name)
+    if sp.upper() == "CRG_PIN":
+        return _emit_cdc_port_or_pin_var(lines, var_name, "$_hp", src_name)
+    if "/" not in sp:
+        if always_hier and not is_multi_inst:
+            return _emit_cdc_port_or_pin_var(lines, var_name, "$_cdc_outer", sp)
+        return _emit_cdc_port_or_pin_var(lines, var_name, "$_hp", src_name, port_sig=sp)
+    bh = rel_block_hier.strip("/")
+    if is_stitched:
+        b_pfx = f"{bh}/" if bh else ""
+        lines.append(f'set {var_name} [get_pins "${{_cdc_outer}}{b_pfx}{sp}"]')
+    else:
+        lines.extend(
+            [
+                'if {$_hp eq ""} {',
+                f"    set {var_name} [get_ports {src_name}]",
+                "} else {",
+                '    set _cdc_blk ""',
+                '    if {[info exists CRG_BLK_HIER] && $CRG_BLK_HIER ne ""} {',
+                '        set _cdc_blk "[string trim $CRG_BLK_HIER /]/"',
+                "    } else {",
+                '        set _cdc_t [string trim $_hp "/"]',
+                '        set _cdc_sep [string last "/" $_cdc_t]',
+                '        if {$_cdc_sep > 0} { set _cdc_blk [string range $_cdc_t 0 $_cdc_sep] }',
+                "    }",
+                f'    set {var_name} [get_pins "${{_cdc_blk}}{sp}"]',
+                "}",
+            ]
+        )
+    return f"${var_name}"
 
 
 def _resolve_source_target(
@@ -520,33 +629,6 @@ def _emit_reset_exceptions(
             return f'[_crg_p $_hier "{rel}"]'
         return f'"{p_var}{pat}"'
 
-    # Failure recovery only. Never cut unrelated reset or normal mux traffic.
-    locked = {pll.name for pll in crg.locked_plls}
-    for node in crg.spec.clk_nodes:
-        if node.cell_type != "GF_MUX":
-            continue
-        root = f"u_clk_tree/u_{node.name}/gen_gf_n"
-        for idx, parent in enumerate(node.parents):
-            if not idx or parent not in locked:
-                continue
-            patterns = []
-            for sep in ("/", "."):
-                for scope in ("", f"gen_ch\\[0\\]{sep}gen_ch0_ctrl{sep}"):
-                    patterns.append(_fmt_pat(f"{root}{sep}{scope}dead_clr_force_n_q*"))
-            cells = "[get_cells -quiet [list " + " ".join(patterns) + "]]"
-            for scope, pin in (("gen_chi_ctrl", "u_sync_en_rst/rst_in_n"),
-                               ("gen_chi_dead_mask", "u_ch_dead_mask/clk1")):
-                pins = [_fmt_pat(f"{root}{sep}gen_ch\\[{idx}\\]{sep}{scope}{sep}{pin}")
-                        for sep in ("/", ".")]
-                through = "[get_pins -quiet [list " + " ".join(pins) + "]]"
-                cmd = f"set_false_path -from {cells} -through {through}"
-                if dft:
-                    lines.append(cmd)
-                else:
-                    lines.append(f"{indent}if {{[sizeof_collection {cells}] && [sizeof_collection {through}]}} "
-                                 f"{{{cmd}}} elseif {{![info exists CRG_WARN_EMPTY] || $CRG_WARN_EMPTY}} "
-                                 f'{{puts stderr "CRG warning: missing dead_clr_force_n_q or {node.name} ch{idx} {pin}"}}')
-
     has_sw_sync_rst = any(
         (not rn.is_cbc) and rn.rst_mode != "ASYNC_PASS" and rn.sync_clk.upper() != "ASYNC" and rn.sw_ctrl
         for rn in crg.spec.rst_nodes
@@ -567,6 +649,127 @@ def _emit_reset_exceptions(
             ]
         )
 
+    return lines
+
+
+def _emit_cbc_release_mcp_comments(
+    crg: AnalyzedCrg,
+    p_var: str,
+    lineages: dict[str, list[_SdcLineage]],
+    *,
+    portable: bool = False,
+) -> list[str]:
+    """Emit commented CBC reset-release multicycle path templates (zero active constraint change)."""
+    lines: list[str] = []
+    for cb in crg.cbc_bindings:
+        if cb.post_cycles < 1:
+            continue
+        keys: list[str] = []
+        for gclk in cb.gated_clks:
+            for lin in lineages.get(gclk, []):
+                if lin.sdc_clk_name not in keys:
+                    keys.append(lin.sdc_clk_name)
+        if not keys:
+            continue
+        # rst_fsm_n_q inside crg_cbc is ALWAYS active-low (active-high inversion is external to u_cbc_*),
+        # so reset deassertion (release) is always a rising edge (-rise_from) on rst_fsm_n_q*.
+        from_flag = "-rise_from"
+        n_setup = max(2, cb.post_cycles)
+        n_hold = n_setup - 1
+        cell_pat = f'"{p_var}u_rst_tree/u_cbc_{cb.rst_node}/rst_fsm_n_q*"'
+        if portable:
+            clk_expr = (
+                f"[get_clocks $_names({keys[0]})]"
+                if len(keys) == 1
+                else "[get_clocks [concat " + " ".join(f"$_names({k})" for k in keys) + "]]"
+            )
+        else:
+            clk_expr = "[get_clocks [list " + " ".join(keys) + "]]"
+        func_note = " and functional mode (!$_dft) only" if portable else ""
+        lines.append(
+            f"# Optional CBC reset-release MCP for '{cb.rst_node}' "
+            f"(uncomment ONLY after confirming rst_out_n has NO non-CBC fanout{func_note}):"
+        )
+        lines.append(
+            f"# set_multicycle_path {n_setup} -setup {from_flag} [get_cells {cell_pat}] -to {clk_expr}"
+        )
+        lines.append(
+            f"# set_multicycle_path {n_hold} -hold  {from_flag} [get_cells {cell_pat}] -to {clk_expr}"
+        )
+    return lines
+
+
+def _emit_half_cycle_div_review_comments(
+    crg: AnalyzedCrg,
+    p_var: str,
+    lineages: dict[str, list[_SdcLineage]],
+    *,
+    portable: bool = False,
+) -> list[str]:
+    """Emit commented half-cycle posedge->negedge report_timing review templates for odd/dynamic DIV & SYNC_50DUTY."""
+    lines: list[str] = []
+
+    def _fmt_pclk(pkeys: list[str]) -> str:
+        if portable:
+            return (
+                f"[get_clocks $_names({pkeys[0]})]"
+                if len(pkeys) == 1
+                else "[get_clocks [concat " + " ".join(f"$_names({k})" for k in pkeys) + "]]"
+            )
+        return (
+            f"[get_clocks {pkeys[0]}]"
+            if len(pkeys) == 1
+            else "[get_clocks [list " + " ".join(pkeys) + "]]"
+        )
+
+    for node in crg.spec.clk_nodes:
+        if node.cell_type != "DIV":
+            continue
+        is_odd_fixed = (not node.sw_ctrl) and node.div_default > 1 and (node.div_default % 2 == 1)
+        if not (node.sw_ctrl or is_odd_fixed):
+            continue
+        if not lineages.get(node.name):
+            continue
+        pkeys = list(dict.fromkeys(l.sdc_clk_name for l in lineages.get(node.parents[0], [])))
+        if not pkeys:
+            continue
+        cell_pat = f'"{p_var}u_clk_tree/u_{node.name}/clk_neg_q*"'
+        lines.append(
+            f"# Half-cycle posedge->negedge timing review for odd/dynamic DIV '{node.name}' (check DCD at max freq):"
+        )
+        lines.append(
+            f"# report_timing -rise_from {_fmt_pclk(pkeys)} -fall_to [get_cells {cell_pat}]"
+        )
+
+    for grp in crg.sync_div_groups:
+        if grp.mode != "SYNC_50DUTY":
+            continue
+        pkeys = list(dict.fromkeys(l.sdc_clk_name for l in lineages.get(grp.parent_clk, [])))
+        if not pkeys:
+            continue
+        for idx, member in enumerate(grp.members):
+            if not lineages.get(member.name):
+                continue
+            rel = f"u_clk_tree/u_sync_grp_{grp.group_name}/gen_sync_50duty/gen_ch[{idx}]/clk_neg_q*"
+            variants = " ".join(f'"{p_var}{v}"' for v in _pin_variants(rel))
+            lines.append(
+                f"# Half-cycle posedge->negedge timing review for SYNC_50DUTY '{member.name}' (check DCD at max freq):"
+            )
+            lines.append(
+                f"# report_timing -rise_from {_fmt_pclk(pkeys)} -fall_to [get_cells -quiet [list {variants}]]"
+            )
+    return lines
+
+
+def _emit_hier_anchor_waiver_comments(crg: AnalyzedCrg, p_var: str) -> list[str]:
+    """Emit representative commented HIER_001 per-object waiver examples for u_anchor_* pins."""
+    if not crg.clk_anchor_inst:
+        return []
+    lines = [
+        "# Example HIER_001 waiver (enable per-object ONLY after verifying ungroup_ok=false, boundary_opto=false & post-map pin match):"
+    ]
+    for _, inst in sorted(crg.clk_anchor_inst.items())[:2]:
+        lines.append(f'# create_waiver -rule HIER_001 -objects [get_pins "{p_var}{inst}/clk_out"]')
     return lines
 
 
@@ -786,15 +989,6 @@ def _cdc_paths(crg: AnalyzedCrg, hp: str, clocks: dict[str, list[_SdcLineage]],
                 ctrl = ch + ("/gen_chi_ctrl" if i else "/gen_ch0_ctrl")
                 if n.sw_ctrl:
                     sync(n.parents[0] if i else apb, dst, ctrl + ("/u_sync_sel_match" if i else "/u_sync_sel_ch0"), not i)
-                if not i:
-                    for source in n.parents[1:]:
-                        for _, launch_clk in gf_mux_dead_clr_sources(crg, source):
-                            if launch_clk is not None:
-                                sync(launch_clk, dst, ctrl + "/u_sync_dead_ch0", True)
-                else:
-                    for _, launch_clk in gf_mux_dead_clr_sources(crg, dst):
-                        if launch_clk is not None and launch_clk != dst:
-                            sync(launch_clk, dst, ctrl + "/u_sync_dead_i", False)
                 for other in n.parents:
                     if other != dst:
                         sync(other, dst, ch + "/u_sync_en_vec", len(n.parents) > 2)
@@ -938,6 +1132,8 @@ def _boundary_delays(crg, clocks):
                 lines.append(f"set_{port.direction}_delay 0{add} -clock [get_clocks $_names({lin.sdc_clk_name})] [get_ports {port.name}]")
         elif port.category in {"HW_CG", "CLOCK_IN"} and port.direction == "input" and port.clock_domain == "ASYNC":
             lines.append(f"set_input_delay 0 -clock vclk_async_rst [get_ports {port.name}]")
+        elif port.direction == "input" and port.name == "lcs_debug_en":
+            lines.append("set_input_delay 0 -clock vclk_async_rst [get_ports lcs_debug_en]")
         elif port.direction == "output" and port.category in {"HW_STATUS", "RESET_OUT", "HW_CG"}:
             if port.clock_domain == "ASYNC":
                 lines.append(f"set_output_delay 0 -clock vclk_async_rst [get_ports {port.name}]")
@@ -1119,10 +1315,7 @@ def _portable_view(target, mode):
         manifest["clock_outputs"].append(item)
     lines.extend(["# [3] Functional propagation and boundary controls", "if {!$_dft} {"])
     for cmd in body:
-        if cmd.startswith("if {") and "dead_clr_force_n_q" in cmd:
-            lines.append(re.sub(r'"(?=[^"]*u_clk_tree/)', '"${_hier}', cmd))
-            continue
-        if not cmd.startswith(("set_case_analysis ", "set_false_path ", "set_clock_sense ")):
+        if not cmd.startswith(("set_case_analysis ", "set_false_path ", "set_clock_sense ", "set_sense ")):
             continue
         if "[get_ports " in cmd:
             sig = cmd.split("[get_ports ")[1].split("]")[0]
@@ -1133,7 +1326,9 @@ def _portable_view(target, mode):
     lines.append("if {!$_standalone} {")
     for block, hp, _ in blocks:
         local = [src.name for src in block.spec.rst_sources if src.src_type not in {"TOP_IN", "POR"}]
-        local += [pll.name + "_lock" for pll in block.locked_plls if pll.src_type == "LOCAL_PLL"]
+        local += [pll.name + "_lock" for pll in block.locked_plls]
+        if block.spec.config.rst_mask_mode == "DEBUG_GATED" and block.rst_mask_sources:
+            local.append("lcs_debug_en")
         for signal in local:
             pin = "/".join(filter(None, (hp.strip("/"), signal)))
             lines.append(f'    set_false_path -through [get_pins "${{_hier}}{pin}"]')
@@ -1158,6 +1353,8 @@ def _portable_view(target, mode):
                     lines.append(_false_path_port_or_pin(src.name, hp, hp + "/", True))
         for pll in c.locked_plls:
             lines.append(_false_path_port_or_pin(pll.name + "_lock", hp, hp + "/", bool(hp)))
+        if c.spec.config.rst_mask_mode == "DEBUG_GATED" and c.rst_mask_sources:
+            lines.append(_false_path_port_or_pin("lcs_debug_en", hp, hp + "/", bool(hp)))
     if not soc and reset_lines:
         lines.extend(_boundary_delays(target, st.lineages))
     lines.extend(["}", "# [5] Functional cell-to-cell and synchronizer bounds"])
@@ -1168,6 +1365,15 @@ def _portable_view(target, mode):
         if not soc:
             lines.extend(_external_launches(target, st.lineages, option, ports))
         lines.append("}")
+    review_notes: list[str] = []
+    for c, hp, clocks in blocks:
+        bp = f"${{_hier}}{hp.strip('/')}/" if hp.strip("/") else "${_hier}"
+        review_notes.extend(_emit_cbc_release_mcp_comments(c, bp, clocks, portable=True))
+        review_notes.extend(_emit_half_cycle_div_review_comments(c, bp, clocks, portable=True))
+        review_notes.extend(_emit_hier_anchor_waiver_comments(c, bp))
+    if review_notes:
+        lines.append("# Optional backend signoff review templates (commented by default)")
+        lines.extend(review_notes)
     pairs = {}
     for p in records:
         a, b = ports[p.launch.root_source], ports[p.capture.root_source]
@@ -1195,16 +1401,27 @@ def _portable_files(target, out_dir, emit_manifest):
     if isinstance(target, StitchedSoc):
         modes = target.mode_map.keys() or dict.fromkeys(r.mode.name for c in target.crgs for r in c.resolved_modes)
         modes = [(m, m) for m in modes]
+        hier_key = target.scope_name
     else:
         modes = [(r.mode.name, r) for r in target.resolved_modes]
+        hier_key = target.spec.config.crg_id
     lines = [
-        "# CRG_HIER unset or empty selects standalone. Otherwise provide CRG_IN_CLKS(port)",
+        "# CRG_SDC_HIER / CRG_HIER unset or empty selects standalone. Otherwise provide CRG_IN_CLKS(port)",
         "# and CRG_IN_PERIOD(port) in ns. CRG_CLK_PREFIX prefixes derived clocks and exports.",
         "# Optional CRG_MODE, CRG_SYNC_PAIRS (input port pairs), CRG_DFT_MODE (1 for test).",
+        "# Immune to CRG_HIER(<mod>) Tcl array defined by *_dont_touch.tcl in the same session.",
         "# In releases before v21.x clock latency may be included. Use physical bounds with --strict-async-groups.",
-        'set _standalone [expr {![info exists CRG_HIER] || $CRG_HIER eq ""}]',
+        'set _hier_in ""',
+        'if {[info exists CRG_SDC_HIER] && ![array exists CRG_SDC_HIER]} {',
+        '    set _hier_in $CRG_SDC_HIER',
+        '} elseif {[info exists CRG_HIER] && ![array exists CRG_HIER]} {',
+        '    set _hier_in $CRG_HIER',
+        f'}} elseif {{[array exists CRG_HIER] && [info exists CRG_HIER({hier_key})]}} {{',
+        f'    set _hier_in $CRG_HIER({hier_key})',
+        '}',
+        'set _standalone [expr {$_hier_in eq ""}]',
         'set _hier ""',
-        'if {!$_standalone} {set _hier "[string trimright $CRG_HIER /]/"}',
+        'if {!$_standalone} {set _hier "[string trimright $_hier_in /]/"}',
         'set _blk [join [lrange [split [string trim $_hier /] /] 0 end-1] /]',
         'if {[info exists CRG_BLK_HIER]} {set _blk [string trim $CRG_BLK_HIER /]}',
         'if {$_blk ne ""} {append _blk /}',
@@ -1221,7 +1438,7 @@ def _portable_files(target, out_dir, emit_manifest):
         view, _ = _portable_view(target, profile)
         lines.extend(view)
     lines.extend(['} else {error "Unknown CRG_MODE $_mode"}', '# [6] Clear instance-local state',
-                  'unset -nocomplain _standalone _hier _blk _extra_pins _pfx _mode _dft _names _period _mc _idx _gname _td _t_bus _t_min _skip _up _sync_cell _data _mb_src _mb_dst _src_names _dst_names _k'])
+                  'unset -nocomplain _hier_in _standalone _hier _blk _extra_pins _pfx _mode _dft _names _period _mc _idx _gname _td _t_bus _t_min _skip _up _sync_cell _data _mb_src _mb_dst _src_names _dst_names _k'])
     name = manifest["module"]
     sdc = out_dir / manifest["sdc_file"]
     write_script(sdc, _timing_text(lines, target) + "\n")
@@ -1456,6 +1673,9 @@ def _emit_func_or_mode_body(
     emit_epilogue: bool = True,
     port_pin_var_in: dict[str, str] | None = None,
     local_lineages_in: dict[str, list[_SdcLineage]] | None = None,
+    vc_cdc: bool = False,
+    is_stitched_cdc: bool = False,
+    target_flow: str | None = None,
 ) -> tuple[list[str], _BlockEmitState]:
     """Emit pure standard SDC body for default Functional STA or a specific Operating Mode.
 
@@ -1483,7 +1703,12 @@ def _emit_func_or_mode_body(
             cfg.dft_pll_bypass,
             cfg.dft_rst_bypass,
         ):
-            lines.append(_case_port_or_pin(0, dft_sig, h_var, p_var, always_hier))
+            if vc_cdc:
+                lines.append(
+                    f'if {{$_hp eq ""}} {{ set_case_analysis 0 [get_ports {dft_sig}] }} else {{ set_case_analysis 0 [get_pins "${{_hp}}{dft_sig}"] }}'
+                )
+            else:
+                lines.append(_case_port_or_pin(0, dft_sig, h_var, p_var, always_hier))
 
     # 2. Primary, Local PLL & TOP_IN Clocks
     if emit_prologue:
@@ -1514,7 +1739,13 @@ def _emit_func_or_mode_body(
             continue
 
         if src.src_type == "TOP_IN" and not always_hier:
-            tgt_expr = _resolve_source_target(src.name, src.src_type, src.source_pin, h_var, mount_prefix, False)
+            if vc_cdc:
+                tgt_expr = _emit_cdc_source_target(
+                    lines, f"_src_{mod}__{src.name}", src.name, src.src_type, src.source_pin, mount_prefix,
+                    always_hier=False, is_stitched=False, is_multi_inst=False,
+                )
+            else:
+                tgt_expr = _resolve_source_target(src.name, src.src_type, src.source_pin, h_var, mount_prefix, False)
             cname = src.name
             used.add(cname)
             lines.append(f"create_clock -name {cname} -period {per:.4f} -waveform {wf} {tgt_expr}")
@@ -1540,27 +1771,45 @@ def _emit_func_or_mode_body(
         if cname in used:
             cname = f"{mod}_{src.name}"
         used.add(cname)
-        clk_name, tgt_expr = _emit_root_source_clock(
-            lines,
-            src_name=src.name,
-            src_type=src.src_type,
-            source_pin=src.source_pin,
-            cname=cname,
-            per=per,
-            wf=wf,
-            rel_hier=h_var,
-            rel_block_hier=mount_prefix,
-            always_hier=always_hier,
-            is_multi_inst=is_multi_inst,
-        )
-        fanout = st.shared_pins.get((mod, src.name))
-        if fanout and tgt_expr.startswith("[get_pins ") and src.source_pin.upper() in {"", "CRG_PIN"}:
-            pins = ["/".join(filter(None, [h_var, src.name])), *fanout]
-            targets = " ".join(f'"{pin}"' for pin in dict.fromkeys(pins))
-            lines[-1] = lines[-1].replace(tgt_expr, f"[get_pins [list {targets}]]")
-            st.root_targets[cname] = f"[get_pins [list {targets}]]"
+        if vc_cdc:
+            fanout = st.shared_pins.get((mod, src.name))
+            is_top_primary_port = always_hier and not is_multi_inst and src.source_pin == "" and src.src_type in {"OSC", "PAD"}
+            clk_name = cname
+            if fanout and not is_top_primary_port and src.source_pin.upper() in {"", "CRG_PIN"}:
+                pins = [f"${{_cdc_hp_{mod}}}{src.name}", *fanout]
+                targets = " ".join(f'"{pin}"' for pin in dict.fromkeys(pins))
+                tgt_expr = f"[get_pins [list {targets}]]"
+                lines.append(f"create_clock -name {cname} -period {per:.4f} -waveform {wf} {tgt_expr}")
+                st.root_targets[cname] = tgt_expr
+            else:
+                tgt_expr = _emit_cdc_source_target(
+                    lines, f"_src_{mod}__{src.name}", src.name, src.src_type, src.source_pin, mount_prefix,
+                    always_hier=always_hier, is_stitched=is_stitched_cdc, is_multi_inst=is_multi_inst,
+                )
+                lines.append(f"create_clock -name {cname} -period {per:.4f} -waveform {wf} {tgt_expr}")
+                st.root_targets[cname] = tgt_expr
         else:
-            st.root_targets[cname] = tgt_expr
+            clk_name, tgt_expr = _emit_root_source_clock(
+                lines,
+                src_name=src.name,
+                src_type=src.src_type,
+                source_pin=src.source_pin,
+                cname=cname,
+                per=per,
+                wf=wf,
+                rel_hier=h_var,
+                rel_block_hier=mount_prefix,
+                always_hier=always_hier,
+                is_multi_inst=is_multi_inst,
+            )
+            fanout = st.shared_pins.get((mod, src.name))
+            if fanout and tgt_expr.startswith("[get_pins ") and src.source_pin.upper() in {"", "CRG_PIN"}:
+                pins = ["/".join(filter(None, [h_var, src.name])), *fanout]
+                targets = " ".join(f'"{pin}"' for pin in dict.fromkeys(pins))
+                lines[-1] = lines[-1].replace(tgt_expr, f"[get_pins [list {targets}]]")
+                st.root_targets[cname] = f"[get_pins [list {targets}]]"
+            else:
+                st.root_targets[cname] = tgt_expr
         port_pin_var[src.name] = tgt_expr
         cexpr = _ClkExpr(token=clk_name, is_list_var=False)
         local_lineages[src.name] = [
@@ -1625,7 +1874,7 @@ def _emit_func_or_mode_body(
                         )
 
             for bi in excl_idxs:
-                lines.append(f"set_clock_sense -stop_propagation {_pin_get(p_var, _mux_stop(node, bi))}")
+                lines.append(f"{_sense_stop_cmd(cfg, target_flow)} {_pin_get(p_var, _mux_stop(node, bi))}")
             mgrp = f"grp_mux_{mod}_{cname}" if always_hier else f"grp_mux_{cname}"
             incoming: list[_SdcLineage] = []
             seen: set[str] = set()
@@ -1731,7 +1980,7 @@ def _emit_func_or_mode_body(
 
             if mode_profile is not None and (pub in mode_off or cname in mode_off) and cname in crg.sync_div_by_clk:
                 grp, ch_idx = crg.sync_div_by_clk[cname]
-                lines.append(f"set_clock_sense -stop_propagation {_pin_get(p_var, _sync_stop(grp, ch_idx))}")
+                lines.append(f"{_sense_stop_cmd(cfg, target_flow)} {_pin_get(p_var, _sync_stop(grp, ch_idx))}")
                 lines.append(f"# Mode '{mode_profile.mode.name}' gates OFF SYNC_DIV '{pub}'")
                 if cname in crg.clk_anchor_inst:
                     lines.append(
@@ -1823,7 +2072,7 @@ def _emit_func_or_mode_body(
                     else f"u_clk_tree/u_{cname}/u_icg/en"
                 )
                 lines.append(f"set_case_analysis 0 {_pin_get(p_var, icg_en_rel)}")
-                lines.append(f"set_clock_sense -stop_propagation {_pin_get(p_var, icg_en_rel[:-2] + 'clk_in')}")
+                lines.append(f"{_sense_stop_cmd(cfg, target_flow)} {_pin_get(p_var, icg_en_rel[:-2] + 'clk_in')}")
             local_lineages[cname] = []
             continue
 
@@ -1879,20 +2128,38 @@ def _emit_func_or_mode_body(
         for rsrc in crg.spec.rst_sources:
             if always_hier and rsrc.src_type == "TOP_IN" and rsrc.name in stitched_rst_set:
                 continue
-            if not st.portable:
-                lines.append(_false_path_port_or_pin(rsrc.name, h_var, p_var, always_hier))
+            if not st.portable and not (vc_cdc and always_hier):
+                if vc_cdc:
+                    lines.append(f'if {{$_hp eq ""}} {{ set_false_path -from [get_ports {rsrc.name}] }}')
+                else:
+                    lines.append(_false_path_port_or_pin(rsrc.name, h_var, p_var, always_hier))
         for pll in crg.locked_plls:
-            if not st.portable:
-                lines.append(_false_path_port_or_pin(f"{pll.name}_lock", h_var, p_var, always_hier))
+            if not st.portable and not (vc_cdc and always_hier):
+                if vc_cdc:
+                    lines.append(f'if {{$_hp eq ""}} {{ set_false_path -from [get_ports {pll.name}_lock] }}')
+                else:
+                    lines.append(_false_path_port_or_pin(f"{pll.name}_lock", h_var, p_var, always_hier))
+        if cfg.rst_mask_mode == "DEBUG_GATED" and crg.rst_mask_sources:
+            if not st.portable and not (vc_cdc and always_hier):
+                if vc_cdc:
+                    lines.append('if {$_hp eq ""} { set_false_path -from [get_ports lcs_debug_en] }')
+                else:
+                    lines.append(_false_path_port_or_pin("lcs_debug_en", h_var, p_var, always_hier))
         if cfg.enable_clk_obs and crg.clk_obs_sources:
             obs_sel_w = max(1, (len(crg.clk_obs_sources) - 1).bit_length())
             for bi in range(obs_sel_w):
                 lines.append(f"set_case_analysis 0 {_pin_get(p_var, f'u_clk_tree/u_clk_obs/obs_sel[{bi}]')}")
             lines.append(f"set_case_analysis 0 {_pin_get(p_var, 'u_clk_tree/u_clk_obs/u_obs_in_icg/en')}")
-            lines.append(f"set_clock_sense -stop_propagation {_pin_get(p_var, 'u_clk_tree/u_clk_obs/u_obs_in_icg/clk_in')}")
-            lines.append(f"set_false_path -through {_pin_get(p_var, 'u_clk_tree/u_clk_obs/clk_obs_out')}")
+            lines.append(f"{_sense_stop_cmd(cfg, target_flow)} {_pin_get(p_var, 'u_clk_tree/u_clk_obs/u_obs_in_icg/clk_in')}")
+            if not vc_cdc:
+                lines.append(f"set_false_path -through {_pin_get(p_var, 'u_clk_tree/u_clk_obs/clk_obs_out')}")
         lines.extend(clken_notes)
-        lines.extend(_emit_reset_exceptions(crg, p_var))
+        if not vc_cdc:
+            lines.extend(_emit_reset_exceptions(crg, p_var))
+            if not st.portable:
+                lines.extend(_emit_cbc_release_mcp_comments(crg, p_var, local_lineages, portable=False))
+                lines.extend(_emit_half_cycle_div_review_comments(crg, p_var, local_lineages, portable=False))
+                lines.extend(_emit_hier_anchor_waiver_comments(crg, p_var))
     else:
         lines.extend(clken_notes)
 
@@ -1933,22 +2200,50 @@ def _reset_boundary(crgs: list[tuple[AnalyzedCrg, str]], soc: StitchedSoc | None
     """Use one virtual reference for asynchronous inputs at either scope."""
     internal = {(link.dst_crg, link.dst_signal) for link in soc.reset_links
                 if not link.is_shared_root} if soc else set()
-    targets = []
+    targets: list[str] = []
+    cdc_names: list[str] = []
     for crg, hp in crgs:
         for src in crg.spec.rst_sources:
             if (crg.spec.config.crg_id, src.name) in internal:
                 continue
-            if not hp or (soc and crg.spec.config.crg_role == "TOP"):
+            if vc_cdc and not soc:
+                cdc_names.append(src.name)
+            elif not hp or (soc and crg.spec.config.crg_role == "TOP"):
                 targets.append(f"[get_ports {src.name}]")
+                cdc_names.append(src.name)
     if soc:
-        targets.extend(f"[get_ports {ep.dst_signal}]" for ep in soc.external_rst_ins)
-    if not targets:
+        for ep in soc.external_rst_ins:
+            targets.append(f"[get_ports {ep.dst_signal}]")
+            cdc_names.append(ep.dst_signal)
+    if vc_cdc:
+        if not cdc_names:
+            return []
+    elif not targets:
         return []
     cfg = soc.crg_by_mod[soc.entry_crg_id].spec.config if soc else crgs[0][0].spec.config
     others = ("[get_clocks -filter {NAME != vclk_async_rst} *]" if not vc_cdc and cfg.cdc_target_flow == "fpga"
               else "[remove_from_collection [all_clocks] [get_clocks vclk_async_rst]]")
+    if vc_cdc:
+        if soc:
+            delay_lines = [
+                f'if {{$_cdc_outer eq ""}} {{ set _crg_rp [get_ports -quiet {sig}] }} else {{ set _crg_rp [get_pins -quiet "${{_cdc_outer}}{sig}"] }}'
+                f"; if {{[sizeof_collection $_crg_rp] > 0}} {{ set_input_delay 0 -clock vclk_async_rst $_crg_rp }}"
+                for sig in dict.fromkeys(cdc_names)
+            ]
+        else:
+            cid = crgs[0][0].spec.config.crg_id
+            delay_lines = [
+                f"set _hp $_cdc_hp_{cid}",
+                *[
+                    f'if {{$_hp eq ""}} {{ set _crg_rp [get_ports -quiet {sig}] }} else {{ set _crg_rp [get_pins -quiet "${{_hp}}{sig}"] }}'
+                    f"; if {{[sizeof_collection $_crg_rp] > 0}} {{ set_input_delay 0 -clock vclk_async_rst $_crg_rp }}"
+                    for sig in dict.fromkeys(cdc_names)
+                ],
+            ]
+    else:
+        delay_lines = [f"set_input_delay 0 -clock vclk_async_rst {pin}" for pin in dict.fromkeys(targets)]
     return ["create_clock -name vclk_async_rst -period 100 -waveform {0 50}",
-            *(f"set_input_delay 0 -clock vclk_async_rst {pin}" for pin in dict.fromkeys(targets)),
+            *delay_lines,
             f"set_clock_groups -name grp_async_rst -asynchronous -group [get_clocks vclk_async_rst] -group {others}"]
 
 
@@ -1961,9 +2256,12 @@ def generate_func_sdc(crg: AnalyzedCrg, hier_prefix: str = "", *, vc_cdc: bool =
     cfg = crg.spec.config
     fname = f"{cfg.module_name}_vc_cdc.sdc" if vc_cdc else f"{cfg.module_name}_func.sdc"
     hp = hier_prefix.strip("/")
-    p_str = f"{hp}/" if hp else ""
+    p_str = "${_hp}" if vc_cdc else (f"{hp}/" if hp else "")
     always_hier = bool(hp)
     lines = _block_header(crg, fname, "Structural CDC" if vc_cdc else "Functional STA")
+    if vc_cdc:
+        lines.extend(_emit_cdc_hier_prologue([(cfg.crg_id, hp)], is_stitched=False))
+        lines.append(f"set _hp $_cdc_hp_{cfg.crg_id}")
     body, st = _emit_func_or_mode_body(
         crg,
         h_var=hp,
@@ -1972,6 +2270,8 @@ def generate_func_sdc(crg: AnalyzedCrg, hier_prefix: str = "", *, vc_cdc: bool =
         always_hier=always_hier,
         mount_prefix=_block_mount_prefix(cfg, hp),
         mode_profile=None,
+        vc_cdc=vc_cdc,
+        is_stitched_cdc=False,
     )
     lines.extend(body)
     grp_lines = _emit_clock_groups_section(
@@ -2066,6 +2366,7 @@ def _emit_shared_external_clocks(
     st: _BlockEmitState,
     *,
     is_atspeed: bool = False,
+    vc_cdc: bool = False,
 ) -> tuple[dict[str, dict[str, list[_SdcLineage]]], dict[str, dict[str, str]]]:
     """For partial stitches, merge shared external TOP_IN clocks into single create_clock statements."""
     ext_lin: dict[str, dict[str, list[_SdcLineage]]] = defaultdict(dict)
@@ -2089,15 +2390,41 @@ def _emit_shared_external_clocks(
 
         port_names: list[str] = []
         seen_ports: set[str] = set()
+        port_eps: list[tuple[object, str]] = []
         pin_paths: list[str] = []
         seen_pins: set[str] = set()
         for ep in eps:
             dst_c = soc.crg_by_mod[ep.dst_crg]
             src_obj = dst_c.clk_sources_map.get(ep.dst_signal)
-            sp = src_obj.source_pin if src_obj else ""
+            sp = src_obj.source_pin.strip() if src_obj else ""
             st_type = src_obj.src_type if src_obj else "TOP_IN"
             rel_h = soc.rel_hier_by_crg.get(ep.dst_crg, "")
             rel_bh = soc.rel_block_hier_by_crg.get(ep.dst_crg, soc.mount_prefix_by_crg.get(ep.dst_crg, ""))
+            if vc_cdc:
+                if sp.upper() in {"", "CRG_PIN"} and st_type in {"TOP_IN", "PLL", "LOCAL_PLL"}:
+                    pp = f"${{_cdc_hp_{ep.dst_crg}}}{ep.dst_signal}"
+                    t = f'[get_pins "{pp}"]'
+                    ext_pin[ep.dst_crg][ep.dst_signal] = t
+                    if pp not in seen_pins:
+                        seen_pins.add(pp)
+                        pin_paths.append(pp)
+                    continue
+                if sp and "/" in sp:
+                    bh = rel_bh.strip("/")
+                    full_pin = f"{bh}/{sp}" if bh else sp
+                    pp = f"${{_cdc_outer}}{full_pin}"
+                    t = f'[get_pins "{pp}"]'
+                    ext_pin[ep.dst_crg][ep.dst_signal] = t
+                    if pp not in seen_pins:
+                        seen_pins.add(pp)
+                        pin_paths.append(pp)
+                    continue
+                pn = sp if (sp and "/" not in sp and sp.upper() != "CRG_PIN") else ep.dst_signal
+                if pn not in seen_ports:
+                    seen_ports.add(pn)
+                    port_names.append(pn)
+                port_eps.append((ep, pn))
+                continue
             t = _resolve_source_target(ep.dst_signal, st_type, sp, rel_h, rel_bh, True)
             ext_pin[ep.dst_crg][ep.dst_signal] = t
             if t.startswith("[get_ports ") and t.endswith("]"):
@@ -2115,8 +2442,28 @@ def _emit_shared_external_clocks(
         rep_src = soc.crg_by_mod[rep.dst_crg].clk_sources_map.get(rep.dst_signal)
         rep_duty = rep_src.duty_cycle if rep_src is not None else 50.0
         wf = _fmt_waveform(per, rep_duty)
+        if vc_cdc and port_names:
+            port_var_by_name: dict[str, str] = {}
+            if len(port_names) == 1:
+                p_expr = _emit_cdc_port_or_pin_var(lines, f"_src_ext__{cname}", "$_cdc_outer", port_names[0])
+                port_var_by_name[port_names[0]] = p_expr
+            else:
+                for pn in port_names:
+                    port_var_by_name[pn] = _emit_cdc_port_or_pin_var(lines, f"_src_ext__{cname}__{pn}", "$_cdc_outer", pn)
+                p_list = " ".join(port_names)
+                q_list = " ".join(f'"${{_cdc_outer}}{pn}"' for pn in port_names)
+                lines.append(
+                    f'if {{$_cdc_outer eq ""}} {{ set _src_ext__{cname} [get_ports [list {p_list}]] }} '
+                    f'else {{ set _src_ext__{cname} [get_pins [list {q_list}]] }}'
+                )
+                p_expr = f"$_src_ext__{cname}"
+            for ep_p, pn in port_eps:
+                ext_pin[ep_p.dst_crg][ep_p.dst_signal] = port_var_by_name[pn]
         if port_names and not pin_paths:
-            tgt_expr = f"[get_ports {port_names[0]}]" if len(port_names) == 1 else f"[get_ports [list {' '.join(port_names)}]]"
+            if vc_cdc:
+                tgt_expr = p_expr
+            else:
+                tgt_expr = f"[get_ports {port_names[0]}]" if len(port_names) == 1 else f"[get_ports [list {' '.join(port_names)}]]"
             lines.append(f"create_clock -name {cname} -period {per:.4f} -waveform {wf} {tgt_expr}")
         elif pin_paths and not port_names:
             if len(pin_paths) == 1:
@@ -2126,7 +2473,8 @@ def _emit_shared_external_clocks(
                 tgt_expr = f"[get_pins [list {quoted_pins}]]"
             lines.append(f"create_clock -name {cname} -period {per:.4f} -waveform {wf} {tgt_expr}")
         else:
-            p_expr = f"[get_ports {port_names[0]}]" if len(port_names) == 1 else f"[get_ports [list {' '.join(port_names)}]]"
+            if not vc_cdc:
+                p_expr = f"[get_ports {port_names[0]}]" if len(port_names) == 1 else f"[get_ports [list {' '.join(port_names)}]]"
             if len(pin_paths) == 1:
                 q_expr = f'[get_pins "{pin_paths[0]}"]'
             else:
@@ -2209,18 +2557,25 @@ def _generate_full_soc_func_or_mode(
     used_names: set[str] = set()
     st = capture_state or _BlockEmitState()
     hierarchy = {c.spec.config.crg_id: hp for c,hp in _soc_blocks(soc)}
+    if vc_cdc:
+        lines.extend(_emit_cdc_hier_prologue([(c.spec.config.crg_id, hierarchy[c.spec.config.crg_id]) for c in soc.crgs], is_stitched=True))
     for link in soc.clock_links:
         if link.is_shared_root:
-            pin = "/".join(filter(None, [hierarchy[link.dst_crg], link.dst_signal]))
+            pin = (
+                f"${{_cdc_hp_{link.dst_crg}}}{link.dst_signal}"
+                if vc_cdc
+                else "/".join(filter(None, [hierarchy[link.dst_crg], link.dst_signal]))
+            )
             st.shared_pins.setdefault((link.src_crg, link.src_signal), []).append(pin)
-    shared_ext_lin, shared_ext_pin = _emit_shared_external_clocks(soc, lines, used_names, st, is_atspeed=False)
+    shared_ext_lin, shared_ext_pin = _emit_shared_external_clocks(soc, lines, used_names, st, is_atspeed=False, vc_cdc=vc_cdc)
+    entry_flow = soc.crg_by_mod[soc.entry_crg_id].spec.config.cdc_target_flow
     lineages_by_crg: dict[str, dict[str, list[_SdcLineage]]] = {}
 
     if not soc.has_bidirectional_links:
         for c in soc.crgs:
             cid = c.spec.config.crg_id
             rel_h = soc.rel_hier_by_crg.get(cid, (c.spec.config.hier_instance or "").strip("/"))
-            p_str = f"{rel_h}/" if rel_h else ""
+            p_str = "${_hp}" if vc_cdc else (f"{rel_h}/" if rel_h else "")
             rel_bh = soc.rel_block_hier_by_crg.get(cid, soc.mount_prefix_by_crg.get(cid, c.spec.config.mount_prefix))
             ext_map = _build_ext_links_for_crg(soc, cid, lineages_by_crg, shared_ext_lin)
             ext_pmap = shared_ext_pin.get(cid, {})
@@ -2250,6 +2605,8 @@ def _generate_full_soc_func_or_mode(
                     "#------------------------------------------------------------------------------",
                 ]
             )
+            if vc_cdc:
+                lines.append(f"set _hp $_cdc_hp_{cid}")
             block_st = _BlockEmitState(
                 root_targets=st.root_targets, shared_pins=st.shared_pins, portable=st.portable,
                 generated=st.generated, async_groups=st.async_groups,
@@ -2271,6 +2628,9 @@ def _generate_full_soc_func_or_mode(
                 mount_prefix=rel_bh,
                 used_clk_names=used_names,
                 state=block_st,
+                vc_cdc=vc_cdc,
+                is_stitched_cdc=vc_cdc,
+                target_flow=entry_flow,
             )
             lineages_by_crg[cid] = dict(block_st.lineages)
             lines.extend(body)
@@ -2318,7 +2678,7 @@ def _generate_full_soc_func_or_mode(
                     continue
                 progressed = True
                 rel_h = soc.rel_hier_by_crg.get(cid, (c.spec.config.hier_instance or "").strip("/"))
-                p_str = f"{rel_h}/" if rel_h else ""
+                p_str = "${_hp}" if vc_cdc else (f"{rel_h}/" if rel_h else "")
                 rel_bh = soc.rel_block_hier_by_crg.get(cid, soc.mount_prefix_by_crg.get(cid, c.spec.config.mount_prefix))
                 ext_map = _build_ext_links_for_crg(soc, cid, lineages_by_crg, shared_ext_lin)
                 ext_pmap = shared_ext_pin.get(cid, {})
@@ -2341,6 +2701,8 @@ def _generate_full_soc_func_or_mode(
                         "#------------------------------------------------------------------------------",
                     ]
                 )
+                if vc_cdc:
+                    lines.append(f"set _hp $_cdc_hp_{cid}")
                 block_st = _BlockEmitState(
                     root_targets=st.root_targets, shared_pins=st.shared_pins, portable=st.portable,
                     generated=st.generated, async_groups=st.async_groups,
@@ -2368,6 +2730,9 @@ def _generate_full_soc_func_or_mode(
                     emit_epilogue=emit_ep,
                     port_pin_var_in=ppv_by_crg[cid],
                     local_lineages_in=lins_by_crg[cid],
+                    vc_cdc=vc_cdc,
+                    is_stitched_cdc=vc_cdc,
+                    target_flow=entry_flow,
                 )
                 done_srcs[cid].update(ready_srcs)
                 done_nodes[cid].update(ready_nodes)
@@ -2439,6 +2804,7 @@ def _emit_integ_func_or_mode_tcl(
     pfx_id: str,
     indent: str = "        ",
     single_block_rel_bh: str = "",
+    target_flow: str | None = None,
 ) -> None:
     """Emit Tcl body inside apply_<scope>_crg_sdc for functional or a specific operating mode."""
     links_by_dst: dict[tuple[str, str], tuple[str, str]] = {
@@ -2615,7 +2981,7 @@ def _emit_integ_func_or_mode_tcl(
                 else:
                     mux_mode, active_idxs, excl_idxs = _resolve_mux_sta_policy(c, node, local_lins)
                 for bi in excl_idxs:
-                    lines.append(f"{indent}set_clock_sense -stop_propagation {_tcl_pin(_rpin(_mux_stop(node, bi)))}")
+                    lines.append(f"{indent}{_sense_stop_cmd(cfg, target_flow)} {_tcl_pin(_rpin(_mux_stop(node, bi)))}")
                 if mux_mode == "LOCK":
                     sel_idx = active_idxs[0]
                     for bi in range(n_p):
@@ -2672,7 +3038,7 @@ def _emit_integ_func_or_mode_tcl(
                 if node.cell_type == "SYNC_DIV" and cname in c.sync_div_by_clk:
                     if node.icg_sw_ctrl:
                         grp, ch_idx = c.sync_div_by_clk[cname]
-                        lines.append(f"{indent}set_clock_sense -stop_propagation {_tcl_pin(_rpin(_sync_stop(grp, ch_idx)))}")
+                        lines.append(f"{indent}{_sense_stop_cmd(cfg, target_flow)} {_tcl_pin(_rpin(_sync_stop(grp, ch_idx)))}")
                         if cname in c.clk_anchor_inst:
                             lines.append(f'{indent}set_case_analysis 0 [get_pins -quiet [_crg_p $_hier "{_rpin(f"{c.clk_anchor_inst[cname]}/clk_in")}"]]')
                         else:
@@ -2684,7 +3050,7 @@ def _emit_integ_func_or_mode_tcl(
                         lines.append(f"{indent}# SYNC_DIV '{pub}' gated OFF upstream (no SW ICG; skip constant pin case_analysis)")
                 elif node.sw_ctrl or node.icg_sw_ctrl:
                     icg_rel = f"u_clk_tree/u_{cname}/en" if cname in c.cbc_by_clk else f"u_clk_tree/u_{cname}/u_icg/en"
-                    lines.append(f"{indent}set_clock_sense -stop_propagation {_tcl_pin(_rpin(icg_rel[:-2] + 'clk_in'))}")
+                    lines.append(f"{indent}{_sense_stop_cmd(cfg, target_flow)} {_tcl_pin(_rpin(icg_rel[:-2] + 'clk_in'))}")
                     lines.append(f'{indent}set_case_analysis 0 [get_pins -quiet [_crg_p $_hier "{_rpin(icg_rel)}"]]')
                 else:
                     lines.append(f"{indent}# ICG '{pub}' gated OFF upstream (FIXED_ON; skip constant pin case_analysis)")
@@ -2791,11 +3157,13 @@ def _emit_integ_func_or_mode_tcl(
             lines.append(f'{indent}set_false_path -through [_crg_pin_or_port [_crg_p $_hier "{_rpin(rsrc.name)}"]]')
         for pll in c.locked_plls:
             lines.append(f'{indent}set_false_path -through [_crg_pin_or_port [_crg_p $_hier "{_rpin(pll.name + "_lock")}"]]')
+        if cfg.rst_mask_mode == "DEBUG_GATED" and c.rst_mask_sources:
+            lines.append(f'{indent}set_false_path -through [_crg_pin_or_port [_crg_p $_hier "{_rpin("lcs_debug_en")}"]]')
         if cfg.enable_clk_obs and c.clk_obs_sources:
             obs_sel_w = max(1, (len(c.clk_obs_sources) - 1).bit_length())
             for bi in range(obs_sel_w):
                 lines.append(f'{indent}set_case_analysis 0 [get_pins -quiet [_crg_p $_hier "{_esc_tcl_pin(_rpin(f"u_clk_tree/u_clk_obs/obs_sel[{bi}]"))}"]]')
-            lines.append(f'{indent}set_clock_sense -stop_propagation [get_pins -quiet [_crg_p $_hier "{_rpin("u_clk_tree/u_clk_obs/u_obs_in_icg/clk_in")}"]]')
+            lines.append(f'{indent}{_sense_stop_cmd(cfg, target_flow)} [get_pins -quiet [_crg_p $_hier "{_rpin("u_clk_tree/u_clk_obs/u_obs_in_icg/clk_in")}"]]')
             lines.append(f'{indent}set_case_analysis 0 [get_pins -quiet [_crg_p $_hier "{_rpin("u_clk_tree/u_clk_obs/u_obs_in_icg/en")}"]]')
             lines.append(f'{indent}set_false_path -through [get_pins -quiet [_crg_p $_hier "{_rpin("u_clk_tree/u_clk_obs/clk_obs_out")}"]]')
         lines.extend(_emit_reset_exceptions(c, "", tcl_hier_rel=rel_h, indent=indent))
@@ -2914,14 +3282,10 @@ def generate_top_integ_tcl(target: StitchedSoc | AnalyzedCrg, hier_prefix: str =
         "",
         "proc _crg_detect_pin_clks {pin_path} {",
         "    set obj [_crg_pin_or_port $pin_path]",
-        '    if {[info commands get_db] ne ""} {',
-        '        if {$obj eq ""} { return {} }',
-        "        return [get_db $obj .clocks.base_name]",
-        "    }",
         "    set res {}",
-        "    if {[sizeof_collection $obj] == 0} { return $res }",
-        "    set c_col [get_attribute -quiet $obj clocks]",
-        "    if {[sizeof_collection $c_col] > 0} {",
+        '    if {$obj eq "" || [sizeof_collection $obj] == 0} { return $res }',
+        "    set c_col [get_clocks -quiet -of_objects $obj]",
+        '    if {$c_col ne "" && [sizeof_collection $c_col] > 0} {',
         "        foreach_in_collection c $c_col { lappend res [get_object_name $c] }",
         "    }",
         "    return $res",
@@ -2964,9 +3328,13 @@ def generate_top_integ_tcl(target: StitchedSoc | AnalyzedCrg, hier_prefix: str =
         "",
         '    if {$_mode eq ""} {',
     ]
+    entry_flow = (
+        target.crg_by_mod[target.entry_crg_id].spec.config.cdc_target_flow
+        if is_stitched else target.spec.config.cdc_target_flow
+    )
     _emit_integ_func_or_mode_tcl(
         lines, crgs, rel_hier_by_crg, rel_bh_by_crg, clock_links, reset_links, None, proc_safe, indent="        ",
-        single_block_rel_bh=single_default_bh,
+        single_block_rel_bh=single_default_bh, target_flow=entry_flow,
     )
     for mname in mode_names:
         ml_lookup = mode_map.get(mname) if mode_map else {
@@ -2977,7 +3345,7 @@ def generate_top_integ_tcl(target: StitchedSoc | AnalyzedCrg, hier_prefix: str =
         lines.append(f'    }} elseif {{$_mode eq "{mname.upper()}"}} {{')
         _emit_integ_func_or_mode_tcl(
             lines, crgs, rel_hier_by_crg, rel_bh_by_crg, clock_links, reset_links, clean_lookup, proc_safe, indent="        ",
-            single_block_rel_bh=single_default_bh,
+            single_block_rel_bh=single_default_bh, target_flow=entry_flow,
         )
     lines.extend(
         [
@@ -3026,6 +3394,7 @@ def generate_dft_crg_case_tcl(target: StitchedSoc | AnalyzedCrg, hier_prefix: st
         pfx = target.scope_name
         crgs = target.crgs
         rel_hier_by_crg = dict(target.rel_hier_by_crg)
+        entry_flow = target.crg_by_mod[target.entry_crg_id].spec.config.cdc_target_flow
     else:
         crg = target
         pfx = crg.spec.config.module_name
@@ -3033,6 +3402,7 @@ def generate_dft_crg_case_tcl(target: StitchedSoc | AnalyzedCrg, hier_prefix: st
         crgs = [crg]
         default_hier = hier_prefix.strip("/")
         rel_hier_by_crg = {cid: ""}
+        entry_flow = crg.spec.config.cdc_target_flow
 
     proc_safe = "".join(ch if (ch.isalnum() or ch == "_") else "_" for ch in pfx)
     lines: list[str] = [
@@ -3074,7 +3444,7 @@ def generate_dft_crg_case_tcl(target: StitchedSoc | AnalyzedCrg, hier_prefix: st
         "    # Some pins disappear after mapping. Never broaden an exception by dropping an endpoint.",
         "    set prev {}",
         "    foreach arg $args {",
-        '        if {[lsearch -exact {-from -through -to} $prev] >= 0 || ($cmd in {set_case_analysis set_clock_sense} && $prev ne "")} {',
+        '        if {[lsearch -exact {-from -through -to} $prev] >= 0 || ($cmd eq "set_sense" && $prev eq "-stop_propagation") || ($cmd in {set_case_analysis set_clock_sense} && $prev ne "")} {',
         '            if {[info commands sizeof_collection] eq "" || [catch {sizeof_collection $arg} n]} {',
         "                set n [llength $arg]",
         "            }",
@@ -3157,7 +3527,7 @@ def generate_dft_crg_case_tcl(target: StitchedSoc | AnalyzedCrg, hier_prefix: st
                     fast = _rp(f"u_clk_tree/u_{n.name}/u_occ_fast_icg")
                     scan = _rp(f"u_clk_tree/u_{n.name}/u_occ_scan_icg")
                     lines.extend([
-                        f'        _crg_dft_apply set_clock_sense -stop_propagation [get_pins -quiet [_crg_p $_hier "{fast}/clk_in"]]',
+                        f'        _crg_dft_apply {_sense_stop_cmd(cfg, entry_flow)} [get_pins -quiet [_crg_p $_hier "{fast}/clk_in"]]',
                         f'        _crg_dft_apply set_case_analysis 0 [get_pins -quiet [_crg_p $_hier "{fast}/en"]]',
                         f'        _crg_dft_apply set_case_analysis 1 [get_pins -quiet [_crg_p $_hier "{scan}/en"]]',
                     ])
@@ -3182,7 +3552,7 @@ def generate_dft_crg_case_tcl(target: StitchedSoc | AnalyzedCrg, hier_prefix: st
                 *[
                     f'        _crg_dft_apply {cmd} [get_pins -quiet [_crg_p $_hier "{_rp(f"u_clk_tree/u_{n.name}/u_occ_scan_icg/{pin}")}"]]'
                     for n in c.spec.clk_nodes if cfg.dft_occ_mode == "INTERNAL" and n.cell_type == "OCC"
-                    for cmd, pin in (("set_clock_sense -stop_propagation", "clk_in"), ("set_case_analysis 0", "en"))
+                    for cmd, pin in ((_sense_stop_cmd(cfg, entry_flow), "clk_in"), ("set_case_analysis 0", "en"))
                 ],
                 "    }",
                 '    if {$_mode eq "atspeed_shift" || $_mode eq "atspeed_capture" || $_mode eq "mbist"} {',
@@ -3205,7 +3575,7 @@ def generate_dft_crg_case_tcl(target: StitchedSoc | AnalyzedCrg, hier_prefix: st
                             f'        _crg_dft_apply set_case_analysis {val} [get_pins -quiet [_crg_p $_hier "{_esc_tcl_pin(_rp(f"u_clk_tree/u_{cname}/sel_1hot[{bi}]"))}"]]'
                     )
                     if val == 0:
-                        lines.append(f"        _crg_dft_apply set_clock_sense -stop_propagation {_tcl_pin(_rp(_mux_stop(node, bi)))}")
+                        lines.append(f"        _crg_dft_apply {_sense_stop_cmd(cfg, entry_flow)} {_tcl_pin(_rp(_mux_stop(node, bi)))}")
                     if val == 0 and node.cell_type == "GF_MUX":
                         lines.append(
                             f'        _crg_dft_apply set_case_analysis 0 {_tcl_pin(_rp(f"u_clk_tree/u_{cname}/gen_gf_n/gen_ch[{bi}]/u_ch_icg/en"))}'
@@ -3225,7 +3595,7 @@ def generate_dft_crg_case_tcl(target: StitchedSoc | AnalyzedCrg, hier_prefix: st
                 lines.append(
                     f'    _crg_dft_apply set_case_analysis 0 [get_pins -quiet [_crg_p $_hier "{_esc_tcl_pin(_rp(f"u_clk_tree/u_clk_obs/obs_sel[{bi}]"))}"]]'
                 )
-            lines.append(f'    _crg_dft_apply set_clock_sense -stop_propagation [get_pins -quiet [_crg_p $_hier "{_rp("u_clk_tree/u_clk_obs/u_obs_in_icg/clk_in")}"]]')
+            lines.append(f'    _crg_dft_apply {_sense_stop_cmd(cfg, entry_flow)} [get_pins -quiet [_crg_p $_hier "{_rp("u_clk_tree/u_clk_obs/u_obs_in_icg/clk_in")}"]]')
             lines.append(f'    _crg_dft_apply set_case_analysis 0 [get_pins -quiet [_crg_p $_hier "{_rp("u_clk_tree/u_clk_obs/u_obs_in_icg/en")}"]]')
             lines.append(f'    _crg_dft_apply set_false_path -through [get_pins -quiet [_crg_p $_hier "{_rp("u_clk_tree/u_clk_obs/clk_obs_out")}"]]')
 
@@ -3233,7 +3603,7 @@ def generate_dft_crg_case_tcl(target: StitchedSoc | AnalyzedCrg, hier_prefix: st
 
     lines.append("}")
     lines.append("")
-    return "\n".join(lines)
+    return _timing_text(lines, target) + "\n"
 
 
 # =============================================================================
@@ -3258,25 +3628,27 @@ def write_sdc_files(crg: AnalyzedCrg, out_dir: Path, hier_prefix: str = "", *, e
         if sp.exists():
             sp.unlink()
 
-    p_vc = out_dir / f"{mod}_vc_cdc.sdc"
-    write_script(p_vc, generate_func_sdc(crg, hier_prefix, vc_cdc=True))
-    if not legacy_sdc:
-        files = _portable_files(crg, out_dir, emit_manifest)
-        for old in (p_func, p_integ, *out_dir.glob(f"{mod}_mode_*.sdc")):
-            if old.is_file() and old.read_bytes().startswith(b"# soc_crg "):
-                old.unlink()
-        return [*files, p_vc]
-    _remove_portable(out_dir, mod)
-    functional = generate_func_sdc(crg, hier_prefix=hier_prefix)
-    write_script(p_func, functional)
-    write_script(p_integ, generate_top_integ_tcl(crg, hier_prefix=hier_prefix))
+    sha = get_active_spec_sha256() or compute_spec_sha256(crg.spec.source_file)
+    with provenance_context(sha):
+        p_vc = out_dir / f"{mod}_vc_cdc.sdc"
+        write_script(p_vc, generate_func_sdc(crg, hier_prefix, vc_cdc=True))
+        if not legacy_sdc:
+            files = _portable_files(crg, out_dir, emit_manifest)
+            for old in (p_func, p_integ, *out_dir.glob(f"{mod}_mode_*.sdc")):
+                if old.is_file() and old.read_bytes().startswith(b"# soc_crg "):
+                    old.unlink()
+            return [*files, p_vc]
+        _remove_portable(out_dir, mod)
+        functional = generate_func_sdc(crg, hier_prefix=hier_prefix)
+        write_script(p_func, functional)
+        write_script(p_integ, generate_top_integ_tcl(crg, hier_prefix=hier_prefix))
 
-    written = [p_func, p_integ, p_vc]
-    for fname, content in generate_mode_overlay_sdcs(crg, hier_prefix=hier_prefix):
-        mp = out_dir / fname
-        write_script(mp, content)
-        written.append(mp)
-    return written
+        written = [p_func, p_integ, p_vc]
+        for fname, content in generate_mode_overlay_sdcs(crg, hier_prefix=hier_prefix):
+            mp = out_dir / fname
+            write_script(mp, content)
+            written.append(mp)
+        return written
 
 
 def write_full_soc_sdcs(soc: StitchedSoc, out_dir: Path, *, emit_manifest=True, legacy_sdc=False) -> list[Path]:
@@ -3297,22 +3669,24 @@ def write_full_soc_sdcs(soc: StitchedSoc, out_dir: Path, *, emit_manifest=True, 
     p_func = out_dir / f"{pfx}_func.sdc"
     p_integ = out_dir / f"{pfx}_top_integ.tcl"
 
-    p_vc = out_dir / f"{pfx}_vc_cdc.sdc"
-    write_script(p_vc, _generate_full_soc_func_or_mode(soc, vc_cdc=True))
-    if not legacy_sdc:
-        files = _portable_files(soc, out_dir, emit_manifest)
-        for old in (p_func, p_integ, *out_dir.glob(f"{pfx}_mode_*.sdc")):
-            if old.is_file() and old.read_bytes().startswith(b"# soc_crg "):
-                old.unlink()
-        return [*files, p_vc]
-    _remove_portable(out_dir, pfx)
-    functional = generate_full_soc_sdc(soc)
-    write_script(p_func, functional)
-    write_script(p_integ, generate_top_integ_tcl(soc))
+    sha = get_active_spec_sha256() or compute_soc_provenance(soc.crgs)[0]
+    with provenance_context(sha):
+        p_vc = out_dir / f"{pfx}_vc_cdc.sdc"
+        write_script(p_vc, _generate_full_soc_func_or_mode(soc, vc_cdc=True))
+        if not legacy_sdc:
+            files = _portable_files(soc, out_dir, emit_manifest)
+            for old in (p_func, p_integ, *out_dir.glob(f"{pfx}_mode_*.sdc")):
+                if old.is_file() and old.read_bytes().startswith(b"# soc_crg "):
+                    old.unlink()
+            return [*files, p_vc]
+        _remove_portable(out_dir, pfx)
+        functional = generate_full_soc_sdc(soc)
+        write_script(p_func, functional)
+        write_script(p_integ, generate_top_integ_tcl(soc))
 
-    written = [p_func, p_integ, p_vc]
-    for fname, content in generate_full_soc_mode_sdcs(soc):
-        mp = out_dir / fname
-        write_script(mp, content)
-        written.append(mp)
-    return written
+        written = [p_func, p_integ, p_vc]
+        for fname, content in generate_full_soc_mode_sdcs(soc):
+            mp = out_dir / fname
+            write_script(mp, content)
+            written.append(mp)
+        return written

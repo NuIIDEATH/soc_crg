@@ -126,9 +126,11 @@ module crg_clk_obs #(
         end else begin : gen_tap_multi
             // Constant tap indices after unrolling. Saturate at both endpoints.
             always_comb begin
+                logic [DIV_W-1:0] tap_idx;
                 tap_bit = div_cnt_q[0];
                 for (int i = 1; i < MAX_STAGE; i++) begin
-                    if (obs_div_sync > DIV_W'(i)) tap_bit = div_cnt_q[i];
+                    tap_idx = DIV_W'(i);
+                    if (obs_div_sync > tap_idx) tap_bit = div_cnt_q[i];
                 end
             end
         end

@@ -8,7 +8,7 @@ from collections import defaultdict, deque
 from dataclasses import dataclass, field
 
 from .graph import AnalyzedCrg, ResolvedMode, solve_single_mode
-from .schema import OperatingMode, SpecValidationError
+from .schema import ASIL_RANK, OperatingMode, SpecValidationError
 
 
 @dataclass
@@ -276,6 +276,7 @@ def stitch_soc_crgs(crgs: list[AnalyzedCrg], *, entry_crg_id: str = "") -> Stitc
             cfg_i.enable_clk_en_status,
             cfg_i.enable_rst_status,
             cfg_i.dft_occ_mode,
+            cfg_i.rst_mask_mode,
             cfg_i.cdc_sync_stages,
             cfg_i.default_rst_sync_stages,
             cfg_i.export_hw_status,
@@ -1169,6 +1170,107 @@ def stitch_soc_crgs(crgs: list[AnalyzedCrg], *, entry_crg_id: str = "") -> Stitc
                 rm = table.get(cfg.crg_id)
                 if rm and rm.inherited:
                     warnings.append(f"{cfg.crg_id}: inherited {name} at {rm.mode.voltage_mv} mV, validate LOCAL_PLL and PLL frequency limits")
+
+    # Cross-CRG ISO 26262 FFI Check: lower-ASIL CRG must not drive higher-ASIL CRG without allow_lower_asil waiver
+    ffi_errors: list[str] = []
+    for lk in clock_links + reset_links:
+        if lk.is_shared_root:
+            continue
+        src_c = crg_by_mod.get(lk.src_crg)
+        dst_c = crg_by_mod.get(lk.dst_crg)
+        if src_c is None or dst_c is None:
+            continue
+        src_asil = src_c.spec.config.asil_level
+        dst_asil = dst_c.spec.config.asil_level
+        if ASIL_RANK.get(src_asil, 0) < ASIL_RANK.get(dst_asil, 0):
+            if lk.kind == "CLOCK":
+                dst_src_obj = dst_c.clk_sources_map.get(lk.dst_signal)
+            else:
+                dst_src_obj = dst_c.rst_sources_map.get(lk.dst_signal)
+            waived = bool(getattr(dst_src_obj, "allow_lower_asil", False))
+            if waived:
+                warnings.append(
+                    f"Cross-CRG FFI Warning: lower-ASIL '{lk.src_crg}' ({src_asil}) drives higher-ASIL "
+                    f"'{lk.dst_crg}' ({dst_asil}) {lk.kind} signal '{lk.dst_signal}' "
+                    f"(exempted via allow_lower_asil=true; verify external CMU/safety monitor)"
+                )
+            else:
+                ffi_errors.append(
+                    f"Cross-CRG FFI Violation: lower-ASIL '{lk.src_crg}' ({src_asil}) drives higher-ASIL "
+                    f"'{lk.dst_crg}' ({dst_asil}) {lk.kind} signal '{lk.dst_signal}' "
+                    f"(set allow_lower_asil=true on destination TOP_IN only with external CMU/safety monitor)"
+                )
+    if ffi_errors:
+        raise SpecValidationError(ffi_errors)
+
+    # Cross-CRG warm-reset hazard advisory: warn if a parent warm-reset default-OFF gate feeds a child GF_MUX non-zero branch
+    for lk in clock_links:
+        src_c = crg_by_mod.get(lk.src_crg)
+        dst_c = crg_by_mod.get(lk.dst_crg)
+        if src_c is None or dst_c is None:
+            continue
+        scfg = src_c.spec.config
+        if scfg.apb_rst_name == scfg.por_rst_name:
+            continue
+        # Check whether src_signal has a warm-reset default-OFF gate or SW_HOLD CBC ancestor in src_c
+        reg_cold_by_sig = {
+            f.signal_name: r.cold_reset
+            for r in src_c.registers
+            for f in r.fields
+            if f.signal_name
+        }
+        has_warm_off = False
+        vis_s: set[str] = set()
+        stk_s = [lk.src_signal]
+        while stk_s:
+            cur = stk_s.pop()
+            if cur in vis_s or cur not in src_c.clk_nodes_map:
+                continue
+            vis_s.add(cur)
+            cn = src_c.clk_nodes_map[cur]
+            if cn.name in src_c.cbc_by_clk:
+                cb = src_c.cbc_by_clk[cn.name]
+                rn = src_c.rst_nodes_map[cb.rst_node]
+                if cn.sw_ctrl and cn.default_en == 0 and not reg_cold_by_sig.get(f"reg_en_{cn.name}", False):
+                    has_warm_off = True
+                    break
+                if rn.sw_ctrl and rn.default_deassert == 0 and not reg_cold_by_sig.get(f"reg_sw_rst_n_{rn.name}", False):
+                    has_warm_off = True
+                    break
+            elif ((cn.cell_type == "ICG" and cn.sw_ctrl) or (cn.cell_type == "SYNC_DIV" and cn.icg_sw_ctrl)) and cn.default_en == 0:
+                if not reg_cold_by_sig.get(f"reg_en_{cn.name}", False):
+                    has_warm_off = True
+                    break
+            stk_s.extend(cn.parents)
+        if not has_warm_off:
+            continue
+        # Check whether dst_signal feeds a non-zero branch of any sw_ctrl GF_MUX in dst_c
+        for m in dst_c.spec.clk_nodes:
+            if m.cell_type != "GF_MUX" or not m.sw_ctrl or len(m.parents) < 2:
+                continue
+            for k in range(1, len(m.parents)):
+                vis_d: set[str] = set()
+                stk_d = [m.parents[k]]
+                found_dst = False
+                while stk_d:
+                    cur = stk_d.pop()
+                    if cur == lk.dst_signal:
+                        found_dst = True
+                        break
+                    if cur in vis_d or cur not in dst_c.clk_nodes_map:
+                        continue
+                    vis_d.add(cur)
+                    stk_d.extend(dst_c.clk_nodes_map[cur].parents)
+                if found_dst:
+                    wmsg = (
+                        f"Cross-CRG Warm-Reset Warning: '{lk.src_crg}.{lk.src_signal}' has a warm-reset "
+                        f"SW_OFF gate feeding '{lk.dst_crg}' GF_MUX '{m.name}' branch {k}; coordinate "
+                        f"switch-away before asserting '{scfg.apb_rst_name}' or reset both CRGs together."
+                    )
+                    if wmsg not in warnings:
+                        warnings.append(wmsg)
+                    break
+
     return StitchedSoc(
         crgs=ordered,
         entry_crg_id=entry_crg.spec.config.crg_id,

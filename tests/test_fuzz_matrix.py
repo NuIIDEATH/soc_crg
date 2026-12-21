@@ -113,7 +113,7 @@ def evaluate(directory, fpga):
             proc append_to_collection {name value} {upvar 1 $name c; lappend c $value}
             proc read_sdc {path} {if {![file exists $path]} {error "missing $path"}}
             foreach cmd {create_clock create_generated_clock set_clock_groups set_case_analysis
-                set_clock_sense set_false_path set_max_delay set_input_delay set_output_delay
+                set_clock_sense set_sense set_false_path set_max_delay set_input_delay set_output_delay
                 create_reset create_static configure_cdc_asyncrst_nff_sync configure_cdc_data_sync
                 configure_cdc_glitch configure_cdc_nff_sync define_glitch_free_mux
                 set_rdc_define_assertion_sequence set_rdc_synchronizer config_rtlds check_cdc
@@ -311,7 +311,7 @@ class TestMatrix(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             for label, specs, expected in (
-                ("examples", sorted((ROOT/"examples").glob("*.xlsx")), 4),
+                ("examples", sorted(p for p in (ROOT/"examples").glob("*.xlsx") if not p.name.startswith("~$")), 4),
                 ("flagship", _build_flagship_stress_yamls(base/"inputs"), 7),
             ):
                 with self.subTest(label=label):
@@ -352,3 +352,15 @@ class TestMatrix(unittest.TestCase):
                             verify(out)
                     finally:
                         path.write_text(original)
+            # R7-06: removing or emptying standalone CTS script must fail verification
+            cts_path = next((out / "constraints").glob("*_cts_*.tcl"))
+            orig_cts = cts_path.read_text()
+            try:
+                cts_path.write_text("# empty\n")
+                with self.assertRaises(ValueError):
+                    verify(out)
+                cts_path.unlink()
+                with self.assertRaises(ValueError):
+                    verify(out)
+            finally:
+                cts_path.write_text(orig_cts)

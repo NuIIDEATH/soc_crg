@@ -51,6 +51,10 @@ module crg_cbc #(
                              ? ((EFF_PRE_CYC > POST_CYC) ? EFF_PRE_CYC : POST_CYC)
                              : ((HOLD_CYC > POST_CYC) ? HOLD_CYC : POST_CYC);
     localparam int CNT_W   = (MAX_CYC > 1) ? $clog2(MAX_CYC + 1) : 2;
+    localparam logic [CNT_W-1:0] PRE_LIM  = CNT_W'(EFF_PRE_CYC - 1);
+    localparam logic [CNT_W-1:0] HOLD_LIM = (HOLD_CYC > 0) ? CNT_W'(HOLD_CYC - 1) : '0;
+    localparam logic [CNT_W-1:0] POST_LIM = (POST_CYC > 0) ? CNT_W'(POST_CYC - 1) : '0;
+    localparam logic [CNT_W-1:0] CNT_ONE  = CNT_W'(1);
 
     typedef enum logic [2:0] {
         ST_RST_HOLD = 3'd0,
@@ -189,12 +193,12 @@ module crg_cbc #(
                     clk_gate_ok_q  <= 1'b0;
                     force_clk_on_q <= 1'b0;
                     rst_fsm_n_q    <= 1'b1;
-                    if (cnt_q >= CNT_W'(EFF_PRE_CYC - 1)) begin
+                    if (cnt_q >= PRE_LIM) begin
                         cnt_q       <= '0;
                         rst_fsm_n_q <= 1'b0;
                         state_q     <= ST_RST_HOLD;
                     end else begin
-                        cnt_q <= cnt_q + CNT_W'(1);
+                        cnt_q <= cnt_q + CNT_ONE;
                     end
                 end
 
@@ -203,8 +207,8 @@ module crg_cbc #(
                     force_clk_on_q <= SYNC_RST_IP;
                     rst_fsm_n_q    <= 1'b0;
                     if (!(&boot_q)) cnt_q <= '0;
-                    else if ((HOLD_CYC > 0) && (cnt_q < CNT_W'(HOLD_CYC - 1))) begin
-                        cnt_q <= cnt_q + CNT_W'(1);
+                    else if ((HOLD_CYC > 0) && (cnt_q < HOLD_LIM)) begin
+                        cnt_q <= cnt_q + CNT_ONE;
                     end else if (eff_rst_req_n) begin
                         cnt_q <= '0;
                         if (SYNC_RST_IP && (EFF_PRE_CYC > 0)) begin
@@ -258,7 +262,7 @@ module crg_cbc #(
                         cnt_q          <= '0;
                         force_clk_on_q <= SYNC_RST_IP;
                         state_q        <= ST_RST_HOLD;
-                    end else if (cnt_q >= CNT_W'(EFF_PRE_CYC - 1)) begin
+                    end else if (cnt_q >= PRE_LIM) begin
                         cnt_q       <= '0;
                         rst_fsm_n_q <= 1'b1;
                         state_q     <= (POST_CYC > 0) ? ST_RST_REL : ST_RUN;
@@ -267,7 +271,7 @@ module crg_cbc #(
                             sw_req_ack    <= sw_rst_req_sync_n;
                         end
                     end else begin
-                        cnt_q <= cnt_q + CNT_W'(1);
+                        cnt_q <= cnt_q + CNT_ONE;
                     end
                 end
 
@@ -280,13 +284,13 @@ module crg_cbc #(
                         rst_fsm_n_q    <= 1'b0;
                         force_clk_on_q <= SYNC_RST_IP;
                         state_q        <= ST_RST_HOLD;
-                    end else if (cnt_q >= CNT_W'(POST_CYC - 1)) begin
+                    end else if (cnt_q >= POST_LIM) begin
                         cnt_q         <= '0;
                         clk_gate_ok_q <= 1'b1;
                         sw_req_ack    <= sw_rst_req_sync_n;
                         state_q       <= ST_RUN;
                     end else begin
-                        cnt_q <= cnt_q + CNT_W'(1);
+                        cnt_q <= cnt_q + CNT_ONE;
                     end
                 end
 

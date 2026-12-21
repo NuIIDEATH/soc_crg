@@ -36,6 +36,7 @@ from crg_tool.schema import (
     export_spec_to_xlsx,
     spec_to_yaml,
 )
+from crg_tool.script_io import compute_soc_provenance, compute_spec_sha256, provenance_context
 from crg_tool.soc_stitch import stitch_soc_crgs
 
 
@@ -48,13 +49,15 @@ def _generate_single_crg(
     sdc_options: dict,
 ) -> list[Path]:
     written: list[Path] = []
-    written.extend(write_rdl_files(crg, out_dir / "csr", run_peakrdl=run_peakrdl))
-    written.extend(write_rtl_files(crg, out_dir / "rtl", crg_lib_rel=crg_lib_rel))
-    written.extend(write_sdc_files(crg, out_dir / "sdc", hier_prefix=hier_prefix, **sdc_options))
-    written.extend(write_constraint_files(crg, out_dir / "constraints", hier_prefix=hier_prefix))
-    written.extend(write_diagram_files(crg, out_dir / "diagram"))
-    written.extend(write_docs_files(crg, out_dir / "docs", legacy_sdc=sdc_options["legacy_sdc"]))
-    written.extend(write_sva_files(crg, out_dir / "dv"))
+    sha = compute_spec_sha256(getattr(crg.spec, "source_file", ""))
+    with provenance_context(sha):
+        written.extend(write_rdl_files(crg, out_dir / "csr", run_peakrdl=run_peakrdl))
+        written.extend(write_rtl_files(crg, out_dir / "rtl", crg_lib_rel=crg_lib_rel))
+        written.extend(write_sdc_files(crg, out_dir / "sdc", hier_prefix=hier_prefix, **sdc_options))
+        written.extend(write_constraint_files(crg, out_dir / "constraints", hier_prefix=hier_prefix))
+        written.extend(write_diagram_files(crg, out_dir / "diagram"))
+        written.extend(write_docs_files(crg, out_dir / "docs", legacy_sdc=sdc_options["legacy_sdc"]))
+        written.extend(write_sva_files(crg, out_dir / "dv"))
     return written
 
 
@@ -148,7 +151,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--run-peakrdl",
         action="store_true",
-        help="Invoke installed `peakrdl` CLI automatically after generating SystemRDL (.rdl)",
+        help="Run in-process `soc_csr_gen` + PeakRDL automatically after generating SystemRDL (.rdl)",
     )
     parser.add_argument(
         "--mux-policy",
@@ -368,13 +371,15 @@ def main(argv: list[str] | None = None) -> int:
                         _generate_single_crg(block_crg, mod_dir, block_crg.spec.config.hier_instance if args.legacy_sdc else "", sub_lib_rel, args.run_peakrdl, sdc_options)
                     )
 
-                filelist = write_full_soc_filelist(soc, ov_dir / "rtl", crg_lib_rel=sub_lib_rel)
-                total_written.extend([filelist, filelist.with_name(filelist.stem + "_abs.f")])
-                total_written.extend(write_full_soc_rdl(soc, ov_dir / "csr", run_peakrdl=args.run_peakrdl))
-                total_written.extend(write_full_soc_diagrams(soc, ov_dir / "diagram"))
-                total_written.extend(write_full_soc_sdcs(soc, ov_dir / "sdc", **sdc_options))
-                total_written.extend(write_full_soc_constraints(soc, ov_dir / "constraints"))
-                total_written.extend(write_full_soc_overview(soc, ov_dir / "docs", legacy_sdc=args.legacy_sdc))
+                soc_sha, _ = compute_soc_provenance(soc.crgs)
+                with provenance_context(soc_sha):
+                    filelist = write_full_soc_filelist(soc, ov_dir / "rtl", crg_lib_rel=sub_lib_rel)
+                    total_written.extend([filelist, filelist.with_name(filelist.stem + "_abs.f")])
+                    total_written.extend(write_full_soc_rdl(soc, ov_dir / "csr", run_peakrdl=args.run_peakrdl))
+                    total_written.extend(write_full_soc_diagrams(soc, ov_dir / "diagram"))
+                    total_written.extend(write_full_soc_sdcs(soc, ov_dir / "sdc", **sdc_options))
+                    total_written.extend(write_full_soc_constraints(soc, ov_dir / "constraints"))
+                    total_written.extend(write_full_soc_overview(soc, ov_dir / "docs", legacy_sdc=args.legacy_sdc))
                 _log(f"[OK] Generated {len(total_written)} total files under '{args.out_dir}' (including {ov_folder}/).")
 
       if args.json_report:

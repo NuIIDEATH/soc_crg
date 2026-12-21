@@ -51,15 +51,25 @@ module crg_cdc_sync #(
     generate
         if (EFF_STAGES > 2) begin : gen_extra_asic
             logic [WIDTH-1:0] s_ext_q [0:EFF_STAGES-3];
-            always_ff @(posedge clk or negedge rst_n) begin
-                if (!rst_n) begin
-                    for (int k = 0; k < EFF_STAGES - 2; k++) begin
-                        s_ext_q[k] <= RESET_VAL;
+            if (EFF_STAGES == 3) begin : gen_ext_1
+                always_ff @(posedge clk or negedge rst_n) begin
+                    if (!rst_n) begin
+                        s_ext_q[0] <= RESET_VAL;
+                    end else begin
+                        s_ext_q[0] <= s2_asic;
                     end
-                end else begin
-                    s_ext_q[0] <= s2_asic;
-                    for (int k = 1; k < EFF_STAGES - 2; k++) begin
-                        s_ext_q[k] <= s_ext_q[k - 1];
+                end
+            end else begin : gen_ext_n
+                always_ff @(posedge clk or negedge rst_n) begin
+                    if (!rst_n) begin
+                        for (int k = 0; k < EFF_STAGES - 2; k++) begin
+                            s_ext_q[k] <= RESET_VAL;
+                        end
+                    end else begin
+                        s_ext_q[0] <= s2_asic;
+                        for (int k = 1; k < EFF_STAGES - 2; k++) begin
+                            s_ext_q[k] <= s_ext_q[k - 1];
+                        end
                     end
                 end
             end
@@ -79,15 +89,27 @@ module crg_cdc_sync #(
         (* ASYNC_REG = "TRUE", SHREG_EXTRACT = "NO" *)
 `endif
         logic [EFF_STAGES-2:0] sync_pipe_q;
-        always_ff @(posedge clk or negedge rst_n) begin
-            if (!rst_n) begin
-                sync_ff0_q  <= RESET_VAL[i];
-                sync_pipe_q <= {(EFF_STAGES-1){RESET_VAL[i]}};
-            end else begin
-                sync_ff0_q      <= d_async[i];
-                sync_pipe_q[0] <= sync_ff0_q;
-                for (int k = 1; k < EFF_STAGES - 1; k++) begin
-                    sync_pipe_q[k] <= sync_pipe_q[k-1];
+        if (EFF_STAGES == 2) begin : gen_2stage
+            always_ff @(posedge clk or negedge rst_n) begin
+                if (!rst_n) begin
+                    sync_ff0_q  <= RESET_VAL[i];
+                    sync_pipe_q <= RESET_VAL[i];
+                end else begin
+                    sync_ff0_q     <= d_async[i];
+                    sync_pipe_q[0] <= sync_ff0_q;
+                end
+            end
+        end else begin : gen_nstage
+            always_ff @(posedge clk or negedge rst_n) begin
+                if (!rst_n) begin
+                    sync_ff0_q  <= RESET_VAL[i];
+                    sync_pipe_q <= {(EFF_STAGES-1){RESET_VAL[i]}};
+                end else begin
+                    sync_ff0_q     <= d_async[i];
+                    sync_pipe_q[0] <= sync_ff0_q;
+                    for (int k = 1; k < EFF_STAGES - 1; k++) begin
+                        sync_pipe_q[k] <= sync_pipe_q[k-1];
+                    end
                 end
             end
         end

@@ -53,17 +53,19 @@ Allowed top-level mapping keys:
 | `default_mux_policy` | `EXPAND` \| `LOCK_MAX` \| `LOCK_FIRST` | `"EXPAND"` | Alias: `default_mux_sta_policy` |
 | `auto_clk_anchor` | bool | `true` | Size-only `crg_clk_buf` anchors |
 | `dft_occ_mode` | `PLACEHOLDER` \| `INTERNAL` \| `EXTERNAL` | `"PLACEHOLDER"` | OCC integration mode |
+| `rst_mask_mode` | `ALWAYS` \| `DEBUG_GATED` \| `DISABLED` | `"ALWAYS"` | Software `RST_MASK` lifecycle gating (`DEBUG_GATED` exports `lcs_debug_en`; `DISABLED` omits `RST_MASK`) |
+| `asil_level` | `QM` \| `ASIL_A` \| `ASIL_B` \| `ASIL_C` \| `ASIL_D` | `"QM"` | Safety integrity level for cross-CRG FFI DRC |
 | `dft_*` port overrides | identifier | standard names | `dft_scan_mode`, `dft_atpg_mode`, `dft_atspeed_mode`, `dft_scan_en`, `dft_cg_en`, `dft_rst_bypass`, `dft_rst_n`, `dft_scan_clk`, `dft_occ_bypass`, `dft_pll_bypass` |
 
 ### `clk_sources[]`
-- Allowed keys: `name`, `src_type`, `freq_mhz_max`, `duty_cycle`, `async_group`, `from_crg`, `src_signal`, `ref_clk`, `has_lock`, `source_pin`, `description`
+- Allowed keys: `name`, `src_type`, `freq_mhz_max`, `duty_cycle`, `async_group`, `from_crg`, `src_signal`, `ref_clk`, `has_lock`, `source_pin`, `allow_lower_asil`, `description`
 - `src_type`: `OSC` | `PLL` | `LOCAL_PLL` | `TOP_IN` | `PAD` | `SCAN`
-- `from_crg` / `src_signal`: **only** valid for `TOP_IN`. `ref_clk`: **only** valid for `PLL` | `LOCAL_PLL`. `has_lock`: valid for `PLL` | `LOCAL_PLL` (default `true`) and `PAD` (default `false`; required `true` if feeding a `GF_MUX` non-zero branch).
+- `from_crg` / `src_signal` / `allow_lower_asil`: **only** valid for `TOP_IN` (`allow_lower_asil` defaults to `false`; `true` downgrades lower-ASIL -> higher-ASIL FFI DRC error to a warning). `ref_clk`: **only** valid for `PLL` | `LOCAL_PLL`. `has_lock`: valid for `PLL` | `LOCAL_PLL` (default `true`) and `PAD` (default `false`).
 
 ### `rst_sources[]`
-- Allowed keys: `name`, `src_type`, `active_low`, `from_crg`, `src_signal`, `description`
+- Allowed keys: `name`, `src_type`, `active_low`, `from_crg`, `src_signal`, `allow_lower_asil`, `description`
 - `src_type`: `POR` | `WDT` | `SW_GLB` | `EXT` | `DBG` | `TOP_IN`
-- `from_crg` / `src_signal`: **only** valid for `TOP_IN`.
+- `from_crg` / `src_signal` / `allow_lower_asil`: **only** valid for `TOP_IN`.
 
 ### Clock channel overrides
 

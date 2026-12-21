@@ -83,14 +83,12 @@ Before modifying any generator or `crg_lib` primitive, verify these **4 strict c
 | `u_clk_tree/u_<mux>/gen_gf_n/gen_ch[i]/u_ch_icg/en` | `gen_sdc.py`, `dont_touch.tcl` | `set_case_analysis 0` target for pruned/locked `GF_MUX` branches. |
 | `gen_sync_icg/gen_ch[i]/u_sync_icg` | `gen_sdc.py`, `gen_constraints.py` | Pulse output gate |
 | `gen_sync_50duty/gen_ch[i]/u_sync_out_icg` | `gen_sdc.py`, `gen_constraints.py` | Divided clock gate |
-| `gen_gf_n/gen_ch[i]/gen_chi_dead_mask/u_ch_dead_mask` | `gen_sdc.py`, `gen_constraints.py` | Dead clock recovery mask |
 | `gen_hw_req/u_sync_hw_req` | `gen_sdc.py`, `gen_constraints.py` | Hardware request synchronizer |
 | `gen_dynamic/u_sync_load_tgl` | `gen_sdc.py` | Dynamic CLKEN load toggle |
 | `gen_dynamic/u_sync_upd_tgl` | `gen_sdc.py` | Atomic group update toggle |
-| `gen_gf_n/dead_clr_force_n_q` | `gen_sdc.py` | Active-low recovery mask. Also check gen_ch[0]/gen_ch0_ctrl after synthesis. |
 | `u_clk_tree/u_<div >/u_div_out_mux/sel`, `u_odd_even_mux/sel` | `gen_sdc.py`, `dont_touch.tcl` | Static `/1` and even/odd `case_analysis` targets for dynamic integer dividers. |
 | `u_clk_tree/u_sync_grp_<g>/gen_sync_50duty/gen_ch[i]/u_div_mux/sel` | `gen_sdc.py`, `dont_touch.tcl` | Static `case_analysis` targets for `SYNC_50DUTY` divider group channels. |
-| `u_clk_tree/u_pll_gate_*/u_sync_{pll_lock,pll_en}/*` | `dont_touch.tcl` | CTS ignore-pin targets for pre-gate PLL lock synchronizers. |
+| `u_clk_tree/u_pll_gate_*/u_sync_{pll_lock,pll_en}/*` | `constraints/*_cts_*.tcl` | CTS ignore-pin targets for pre-gate PLL lock synchronizers (loaded during PnR/CTS after clocks are built). |
 | `u_clk_tree/u_dft_scan_mux_*`, `u_clk_tree/u_dft_pll_bypass_*` | `gen_rtl.py`, `gen_constraints.py` | DFT clock selection and hierarchy preservation |
 | `load_pending` / `upd_pending` / `do_atomic_upd` | `gen_constraints.py` | CDC destination-domain qualifier nets. |
 
@@ -156,7 +154,7 @@ Every change to the toolchain or `crg_lib` must pass:
 3. **EDA Signoff Checkpoints** (before major releases):
    * **Synthesis**: Verify post-synthesis `generate` hierarchy paths (`gen_gf_n/gen_ch[i]`, `gen_sync_50duty/gen_ch[i]`) match SDC pin paths.
    * Verify standalone and nested loads with multiple masters and clock prefixes.
-   * **CDC / RDC**: Confirm expected waivers for `crg_clk_mux_n` multi-bit reconvergence (`other_en_sync`, `sel_1hot_sync_ch0 & dead_clr_sync_ch0`) and `crg_rst_cause` dual POR synchronizers.
+   * **CDC / RDC**: Confirm expected waivers for `crg_clk_mux_n` multi-bit reconvergence (`other_en_sync`, `sel_1hot_sync_ch0`) and `crg_rst_cause` dual POR synchronizers.
 
 
 ## CDC timing regression
@@ -169,7 +167,7 @@ Reset synchronizers use structural detection by default. For explicit mappings, 
 
 Use `_compute_sdc_lineages()` for blocks and `_generate_full_soc_func_or_mode(..., lineages_out=...)` for stitched names. Review each post-MUX exclusion against its generated descendants.
 
-Keep GF_MUX channel zero running at or below the monitored branch frequency for the two-cycle loss detector. Hold the OCC mask stable until the final fast falling edge and completion have settled. A parked-low scan clock is supported.
+Keep GF_MUX channel zero continuously running as the arbitration reference; firmware/PMU must confirm `switch_busy == 0` and `active_sel == (1 << sel)` before gating or relocking an old clock source. Hold the OCC mask stable until the final fast falling edge and completion have settled. A parked-low scan clock is supported.
 
 After `SYNC_50DUTY` reports disabled, the output must be low at the falling parent edge. Review half-cycle timing for four or more channels above 2 GHz. For high-speed FPGA ports, map clock AND, OR and gating logic to dedicated resources. Check buffer limits before enabling `CRG_FPGA_BUF_USE_BUFG`, `CRG_FPGA_ICG_USE_BUFGCE` or `CRG_FPGA_MUX_USE_BUFGMUX`.
 

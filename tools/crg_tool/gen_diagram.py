@@ -1217,8 +1217,8 @@ def _render_interactive_html(lg: LayoutGraph) -> str:
     edges_json = json.dumps([[e.src, e.dst] for e in lg.edges])
     if lg.csr_map:
         nodes_meta["$csr"] = lg.csr_map
-    meta_json = json.dumps(nodes_meta, ensure_ascii=False)
-    modes_json = json.dumps(lg.dvfs_modes, ensure_ascii=False)
+    meta_json = json.dumps(nodes_meta, ensure_ascii=False).replace("<", "\\u003c")
+    modes_json = json.dumps(lg.dvfs_modes, ensure_ascii=False).replace("<", "\\u003c")
     subsystems = [lane.subsystem for lane in lg.lanes if lane.subsystem != "SOURCES"]
     subsys_btns = "".join(
         f'<button class="chip" data-subsys="{html_esc(s)}">{html_esc(s)}</button>'

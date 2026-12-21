@@ -69,6 +69,8 @@ module crg_occ #(
 `else
     localparam int CNT_W  = (CAPTURE_PULSES > 1) ? ($clog2(CAPTURE_PULSES + 1)) : 2;
     localparam int MASK_W = (CAPTURE_PULSES > 0) ? CAPTURE_PULSES : 1;
+    localparam logic [CNT_W-1:0] CAP_LIM = CNT_W'(CAPTURE_PULSES);
+    localparam logic [CNT_W-1:0] CAP_ONE = CNT_W'(1);
 
     logic rst_fast_sync_n;
     logic rst_scan_sync_n;
@@ -170,8 +172,8 @@ module crg_occ #(
                     capture_armed_q <= 1'b1;
                     capture_done_q <= 1'b0;
                 end
-            end else if (cap_cnt_q < CNT_W'(CAPTURE_PULSES)) begin
-                cap_cnt_q     <= cap_cnt_q + CNT_W'(1);
+            end else if (cap_cnt_q < CAP_LIM) begin
+                cap_cnt_q     <= cap_cnt_q + CAP_ONE;
                 fast_cap_en_q <= cap_mask_q[IDX_W'(cap_cnt_q)];
             end else begin
                 capture_done_q <= !fast_cap_en_q;
@@ -205,10 +207,10 @@ module crg_occ #(
     // and the last falling edge, including when scan_clk is parked low.
     reg [5:0] low_age = 0;
     always @($global_clock) begin
-        if (!rst_n || shift_active) low_age <= 0;
-        else if (low_age < 32) low_age <= low_age + 1;
+        if (!rst_n || shift_active) low_age <= 6'd0;
+        else if (low_age < 6'd32) low_age <= low_age + 6'd1;
         if (rst_n && $rose(shift_active) && $past(rst_n))
-            assume (low_age >= 24);
+            assume (low_age >= 6'd24);
     end
     always @($global_clock) if (rst_n) begin
         assert (!(fast_gated && scan_gated));
