@@ -2275,7 +2275,7 @@ def analyze_crg(spec: CrgSpec) -> AnalyzedCrg:
             [f"{mod}: Allocated CSR space 0x{max_end:X} exceeds apb_addr_width={spec.config.apb_addr_width} bits"]
         )
 
-    return AnalyzedCrg(
+    result = AnalyzedCrg(
         spec=spec,
         clk_sources_map=clk_sources_map,
         clk_nodes_map=clk_nodes_map,
@@ -2305,3 +2305,85 @@ def analyze_crg(spec: CrgSpec) -> AnalyzedCrg:
         node_reg_fields=node_reg_fields,
         warnings=warnings,
     )
+
+    check_warm_mux_branches({spec.config.crg_id: result})
+    return result
+
+
+def check_warm_mux_branches(crgs: dict[str, AnalyzedCrg], *, clocks=None, resets=None, partial=False):
+    """Every warm shutoff in the upstream cone must be held by this exact consumer."""
+    from .gen_rtl import _warm_gf_mux_hold_map
+
+    warm = {cid: c.spec.config.apb_rst_name != c.spec.config.por_rst_name for cid, c in crgs.items()}
+    cold = {cid: {f.signal_name for r in c.registers if r.cold_reset for f in r.fields}
+            for cid, c in crgs.items()}
+    errors = []
+
+    def cone(start, links, *, reset=False):
+        stack = [(start, ())]
+        seen = set()
+        while stack:
+            key, path = stack.pop()
+            if key in seen:
+                continue
+            seen.add(key)
+            cid, name = key
+            block = crgs[cid]
+            node = (block.rst_nodes_map if reset else block.clk_nodes_map).get(name)
+            path = path + (f"{cid}.{name}",)
+            yield cid, name, node, path
+            if node:
+                stack.extend(((cid, parent), path) for parent in node.parents)
+            elif links and key in links:
+                if reset and name == block.spec.config.por_rst_name:
+                    continue
+                link = links[key]
+                stack.append(((link.src_crg, link.src_signal), path))
+
+    for dst, block in crgs.items():
+        holds = _warm_gf_mux_hold_map(block, warm[dst])
+        for mux in block.spec.clk_nodes:
+            if mux.cell_type != "GF_MUX" or not mux.sw_ctrl or len(mux.parents) < 2:
+                continue
+            for k, parent in enumerate(mux.parents):
+                held = {sig for sig, users in holds.items() if k and (mux.name, k) in users}
+
+                def reject(path, reason):
+                    prefix = "Cross-CRG " if clocks is not None else ""
+                    errors.append(
+                        f"{prefix}Warm-Reset GF_MUX Deadlock: {dst} GF_MUX '{mux.name}' branch {k} "
+                        f"via {' -> '.join(path)}: {reason}. Tap upstream of the gate/CBC "
+                        "or move the disabling control to cold POR."
+                    )
+
+                for cid, name, cn, path in cone((dst, parent), clocks):
+                    if not cn:
+                        continue
+                    gate = f"reg_en_{name}"
+                    controlled = ((cn.cell_type == "ICG" and cn.sw_ctrl)
+                                  or (cn.cell_type == "SYNC_DIV" and cn.icg_sw_ctrl))
+                    if (controlled and not cn.default_en and warm[cid] and gate not in cold[cid]
+                            and not (cid == dst and gate in held)):
+                        reject(path, "warm-reset SW_OFF gate")
+                    cb = crgs[cid].cbc_by_clk.get(name)
+                    if not cb:
+                        continue
+                    for rid, rst, rn, trail in cone((cid, cb.rst_node), resets, reset=True):
+                        if rn:
+                            sig = f"reg_sw_rst_n_{rst}"
+                            protected = rid == cid == dst and rst == cb.rst_node and sig in held
+                            if (rn.sw_ctrl and not rn.default_deassert and warm[rid]
+                                    and sig not in cold[rid] and not protected):
+                                reject(path + trail, "warm-reset SW_HOLD reset")
+                            continue
+                        cfg = crgs[rid].spec.config
+                        src = crgs[rid].rst_sources_map.get(rst)
+                        if not src or src.src_type == "POR" or rst == cfg.por_rst_name:
+                            continue
+                        external = (src.src_type == "TOP_IN" and
+                                    ((resets is None and warm[rid] and rst == cfg.apb_rst_name)
+                                     or (partial and (rid, rst) not in resets)))
+                        if external or src.src_type in {"WDT", "DBG", "EXT", "SW_GLB"}:
+                            reject(path + trail, f"non-POR {src.src_type} reset can stop CBC clock")
+    if errors:
+        raise SpecValidationError(errors)

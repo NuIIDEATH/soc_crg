@@ -92,7 +92,7 @@ StitchedSoc（多 CRG 拓扑序、CrossLink、Partial Stitch 外部边界引脚�
 | `u_clk_tree/u_sync_grp_<g>/gen_sync_50duty/gen_ch[i]/u_div_mux/sel` | `gen_sdc.py`, `dont_touch.tcl` | `SYNC_50DUTY` 分频组各通道的静态 `case_analysis` 路径。 |
 | `u_clk_tree/u_pll_gate_*/u_sync_{pll_lock,pll_en}/*` | `constraints/*_cts_*.tcl` | PLL 预门控同步器的 CTS ignore pin 路径（布局布线建钟后加载）。 |
 | `u_clk_tree/u_dft_scan_mux_*`, `u_clk_tree/u_dft_pll_bypass_*` | `gen_rtl.py`, `gen_constraints.py` | 测试时钟选择与层次保护 |
-| `load_pending` / `upd_pending` / `do_atomic_upd` | `gen_constraints.py` | CDC 绑定的接收端使能网名。 |
+| `div_cap_en` / `grp_cap_en` / `div_latched_q` | `gen_constraints.py`、`gen_sdc.py` | 动态分频器 CDC 接收端纯使能网与两拍捕获寄存器名。 |
 
 ### 3.2 PeakRDL `hwif` 与冷/暖复位契约（`gen_rdl.py` $\leftrightarrow$ `gen_rtl.py`）
 * `gen_rtl.py` 通过 `has_hwif_in` / `has_hwif_out` 条件决定是否在 `u_csr` 端口列表声明 `.hwif_in` / `.hwif_out`，必须与 `gen_rdl.py` 中实际生成的字段方向（`hw = r/w/na`、`hwset`/`hwclr`、`cold_arst_n`）严格一致。

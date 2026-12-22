@@ -56,7 +56,14 @@ def _generate_single_crg(
         written.extend(write_sdc_files(crg, out_dir / "sdc", hier_prefix=hier_prefix, **sdc_options))
         written.extend(write_constraint_files(crg, out_dir / "constraints", hier_prefix=hier_prefix))
         written.extend(write_diagram_files(crg, out_dir / "diagram"))
-        written.extend(write_docs_files(crg, out_dir / "docs", legacy_sdc=sdc_options["legacy_sdc"]))
+        written.extend(
+            write_docs_files(
+                crg,
+                out_dir / "docs",
+                legacy_sdc=sdc_options["legacy_sdc"],
+                applied_hier=hier_prefix,
+            )
+        )
         written.extend(write_sva_files(crg, out_dir / "dv"))
     return written
 

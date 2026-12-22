@@ -13,7 +13,7 @@ from typing import Any
 
 from . import __version__
 from .gen_rtl import TopPortSpec, collect_top_ports
-from .gen_sdc import _generate_full_soc_func_or_mode, _SdcLineage, _compute_sdc_lineages
+from .gen_sdc import _block_mount_prefix, _generate_full_soc_func_or_mode, _portable_view, _SdcLineage, _compute_sdc_lineages
 from .graph import AnalyzedCrg
 from .script_io import compute_soc_provenance, compute_spec_sha256
 from .soc_stitch import StitchedSoc
@@ -540,16 +540,26 @@ def _build_provenance(spec_sha: str, source_files: dict[str, str]) -> dict[str, 
     return prov
 
 
-def analyzed_crg_to_ir_dict(crg: AnalyzedCrg) -> dict[str, Any]:
+def analyzed_crg_to_ir_dict(crg: AnalyzedCrg, *, applied_hier: str | None = None) -> dict[str, Any]:
     """Build complete post-analysis IR dictionary (serialized to human-readable YAML)."""
     cfg = crg.spec.config
     sdc_lineages = _compute_sdc_lineages(crg)
     sdc_clocks = _build_ir_sdc_clocks(crg, sdc_lineages)
+    _, sdc_manifest = _portable_view(crg, None)
     spec_sha = compute_spec_sha256(getattr(crg.spec, "source_file", ""))
+    prov = _build_provenance(spec_sha, {cfg.crg_id: spec_sha})
+    if applied_hier is not None:
+        prov["applied_hier"] = applied_hier.strip("/")
+        prov["applied_block_hier"] = _block_mount_prefix(cfg, prov["applied_hier"])
+    blk_ext_pins = sorted({
+        s.source_pin.strip()
+        for s in crg.spec.clk_sources
+        if s.source_pin.strip() and s.source_pin.strip().upper() != "CRG_PIN" and "/" in s.source_pin
+    })
     return {
         "schema_version": cfg.schema_version,
         "ir_kind": "crg_block_ir",
-        "provenance": _build_provenance(spec_sha, {cfg.crg_id: spec_sha}),
+        "provenance": prov,
         "config": {
             "module_name": cfg.module_name,
             "instance_name": cfg.crg_id,
@@ -590,9 +600,12 @@ def analyzed_crg_to_ir_dict(crg: AnalyzedCrg) -> dict[str, Any]:
                 "src_signal": s.src_signal or s.name,
                 "ref_clk": s.ref_clk,
                 "has_lock": s.has_lock,
+                "source_pin": s.source_pin,
             }
             for s in crg.spec.clk_sources
         ],
+        **({"external_source_pins": blk_ext_pins} if blk_ext_pins else {}),
+        "sdc_clock_inputs": list(sdc_manifest.get("clock_inputs", [])),
         "clk_nodes": [
             {
                 "name": cname,
@@ -748,6 +761,10 @@ def stitched_soc_to_ir_dict(soc: StitchedSoc) -> dict[str, Any]:
     all_lins: dict[str, dict[str, list[_SdcLineage]]] = {}
     if soc.crgs:
         _generate_full_soc_func_or_mode(soc, lineages_out=all_lins)
+        _, soc_sdc_manifest = _portable_view(soc, None)
+        soc_sdc_clock_inputs = list(soc_sdc_manifest.get("clock_inputs", []))
+    else:
+        soc_sdc_clock_inputs = []
     soc_sdc_clocks: list[dict[str, Any]] = []
     for c in soc.crgs:
         cid = c.spec.config.crg_id
@@ -762,6 +779,20 @@ def stitched_soc_to_ir_dict(soc: StitchedSoc) -> dict[str, Any]:
                 mode_map.setdefault(resolved.mode.name, {})[block.spec.config.crg_id] = resolved
     entry = soc.crg_by_mod[soc.entry_crg_id].spec.config if soc.crgs else None
     soc_sha, per_crg_sha = compute_soc_provenance(soc.crgs)
+    linked = {(link.dst_crg, link.dst_signal) for link in soc.clock_links}
+    pins = []
+    aliases = []
+    for block in soc.crgs:
+        cid = block.spec.config.crg_id
+        prefix = soc.rel_block_hier_by_crg.get(cid, "").strip("/")
+        for src in block.spec.clk_sources:
+            sp = src.source_pin.strip()
+            if (cid, src.name) in linked or src.src_type == "SCAN" or not sp or sp.upper() == "CRG_PIN":
+                continue
+            if "/" in sp:
+                pins.append({"crg_id": cid, "port": src.name, "pin": f"{prefix}/{sp}" if prefix else sp})
+            else:
+                aliases.append({"alias": sp, "crg_id": cid, "port": src.name})
     return {
         "entry_crg_id": soc.entry_crg_id,
         "provenance": _build_provenance(soc_sha, per_crg_sha),
@@ -793,6 +824,7 @@ def stitched_soc_to_ir_dict(soc: StitchedSoc) -> dict[str, Any]:
                 "csr_cpuif": c.spec.config.csr_cpuif,
                 "apb_addr_width": c.spec.config.apb_addr_width,
                 "asil_level": c.spec.config.asil_level,
+                "rst_mask_mode": c.spec.config.rst_mask_mode,
                 "clk_count": len(c.spec.clk_nodes),
                 "rst_count": len(c.spec.rst_nodes),
                 "reg_count": len(c.registers),
@@ -842,6 +874,10 @@ def stitched_soc_to_ir_dict(soc: StitchedSoc) -> dict[str, Any]:
         },
         "boundary_ports": _collect_soc_boundary_ports(soc),
         "sdc_clocks": soc_sdc_clocks,
+        "sdc_clock_inputs": soc_sdc_clock_inputs,
+        **({"external_source_pins": sorted({item["pin"] for item in pins}),
+            "external_pin_bindings": pins} if pins else {}),
+        **({"external_port_aliases": aliases} if aliases else {}),
         "warnings": list(soc.warnings),
     }
 
@@ -1145,7 +1181,13 @@ def generate_full_soc_overview_md(soc: StitchedSoc, *, legacy_sdc=False) -> str:
     return "\n".join(lines)
 
 
-def write_docs_files(crg: AnalyzedCrg, out_dir: Path, *, legacy_sdc=False) -> list[Path]:
+def write_docs_files(
+    crg: AnalyzedCrg,
+    out_dir: Path,
+    *,
+    legacy_sdc=False,
+    applied_hier: str | None = None,
+) -> list[Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     mod = crg.spec.config.module_name
 
@@ -1158,7 +1200,10 @@ def write_docs_files(crg: AnalyzedCrg, out_dir: Path, *, legacy_sdc=False) -> li
         f"Module: {mod} | Instance: {crg.spec.config.crg_id} | Role: {crg.spec.config.crg_role}/{crg.spec.config.subsys_name}\n"
         "AUTO-GENERATED BY soc_crg TOOLCHAIN — Machine-readable & human-reviewable truth for DV / FW / BE."
     )
-    p_ir.write_text(dump_yaml(analyzed_crg_to_ir_dict(crg), header_comment=ir_header), encoding="utf-8")
+    p_ir.write_text(
+        dump_yaml(analyzed_crg_to_ir_dict(crg, applied_hier=applied_hier), header_comment=ir_header),
+        encoding="utf-8",
+    )
     return [p_md, p_ir]
 
 

@@ -755,9 +755,9 @@ class TestSocCrgFullSuite(unittest.TestCase):
             self.assertIn('u_clk_tree/u_clk_obs/clk_obs_out', full_vc)
             self.assertIn('u_clk_tree.u_clk_obs.clk_obs_out', full_jg)
             self.assertIn('reg_rst_mask_wdt_rst_req', full_vc)
-            self.assertIn('configure_cdc_data_sync -des_qual "${_hp}u_clk_tree/u_clk_ddr_ctrl_div/load_pending"', full_vc)
+            self.assertIn('configure_cdc_data_sync -des_qual "${_hp}u_clk_tree/u_clk_ddr_ctrl_div/div_cap_en"', full_vc)
             self.assertIn('reg_rst_mask_wdt_rst_req', full_jg)
-            self.assertIn('u_clk_tree.u_clk_ddr_ctrl_div.load_pending', full_jg)
+            self.assertIn('u_clk_tree.u_clk_ddr_ctrl_div.div_cap_en', full_jg)
             # Shared-root chip-top por_rst_n aggregated across ALL 4 CRGs in VC SpyGlass & JasperGold (STA-P0-2)
             self.assertEqual(full_vc.count("-name por_rst_n"), 1)
             self.assertIn("create_reset -name por_rst_n -async -sense low $_shared_rst_pins", full_vc)
@@ -2303,7 +2303,7 @@ class TestSocCrgFullSuite(unittest.TestCase):
             self._verify_sdc_clock_integrity(out_dir / "sdc" / "inv_crg_func.sdc")
 
             jg_tcl = (out_dir / "constraints" / "inv_crg_jaspergold_cdc.tcl").read_text(encoding="utf-8")
-            self.assertIn('u_clk_tree.u_clk_occ_test_div.load_pending', jg_tcl)
+            self.assertIn('u_clk_tree.u_clk_occ_test_div.div_cap_en', jg_tcl)
 
             # BUG-04 & P1-3: crg_rst_and2 / crg_rst_or2 preserved as size_only
             dt_tcl = (out_dir / "constraints" / "inv_crg_dont_touch.tcl").read_text(encoding="utf-8")

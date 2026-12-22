@@ -103,13 +103,26 @@ module crg_clk_div_int #(
         end
     endgenerate
 
-    assign load_pending = (load_tgl_sync != load_ack_q);
-    // Register wrap lookahead before falling-edge selection.
+    logic [DIV_W-1:0] div_latched_q;
+    logic             div_cap_q;
+    logic             div_cap_en;
 
+    assign load_pending = (load_tgl_sync != load_ack_q);
+    assign div_cap_en   = load_pending & (~div_cap_q);
+
+    always_ff @(posedge clk_in or negedge rst_sync_n) begin
+        if (!rst_sync_n) begin
+            div_latched_q <= DEF_DIV_VAL;
+        end else if (div_cap_en) begin
+            div_latched_q <= div_norm;
+        end
+    end
+
+    // Register wrap lookahead before falling-edge selection.
     always_comb begin
         if (at_wrap) begin
-            next_cnt = '0;
-            next_div = load_pending ? div_norm : div_active;
+            next_cnt = DIV_W'(0);
+            next_div = div_cap_q ? div_latched_q : div_active;
         end else begin
             next_cnt = cnt + ONE_VAL;
             next_div = div_active;
@@ -126,12 +139,16 @@ module crg_clk_div_int #(
             cnt        <= DEF_WRAP;
             at_wrap    <= 1'b1;
             clk_pos_q  <= 1'b0;
+            div_cap_q  <= 1'b0;
             load_ack_q <= 1'b0;
         end else begin
             cnt        <= next_cnt;
             at_wrap    <= (next_cnt >= (next_div - ONE_VAL));
             div_active <= next_div;
-            if (at_wrap && load_pending) begin
+            if (div_cap_en) begin
+                div_cap_q <= 1'b1;
+            end else if (at_wrap && div_cap_q) begin
+                div_cap_q  <= 1'b0;
                 load_ack_q <= load_tgl_sync;
             end
             clk_pos_q  <= next_is_div1 ? 1'b0 : (next_cnt < next_half_cnt);

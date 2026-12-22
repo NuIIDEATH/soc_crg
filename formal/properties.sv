@@ -4,12 +4,24 @@
 // Inputs are unconstrained unless noted.
 `ifdef JASPER
 module properties (
-    input logic gclk
+    input logic gclk,
+    input logic grst_n
 );
     global clocking @(posedge gclk); endclocking
+    reg clk;
+    reg [5:0] age;
+    always @(posedge gclk) begin
+        if (!grst_n) begin
+            clk <= 1'b0;
+            age <= 6'd0;
+        end else begin
+            clk <= !clk;
+            if (age != 6'd63) age <= age + 6'd1;
+        end
+    end
+    wire rst_n = grst_n && (age >= 6'd4);
 `else
 module properties;
-`endif
     reg clk = 0;
     reg [5:0] age = 0;
     always @($global_clock) begin
@@ -17,6 +29,7 @@ module properties;
         if (age != 63) age <= age+1;
     end
     wire rst_n = age >= 3;
+`endif
 
 `ifdef CHECK_clk_mux_n
     (* anyseq *) reg [1:0] other;

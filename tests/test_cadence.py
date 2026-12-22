@@ -55,8 +55,8 @@ class TestCadenceHandoff(unittest.TestCase):
             for line in cdc.splitlines():
                 if "-waiver -add" in line:
                     self.assertTrue(line.startswith("# "))
-                    self.assertIn('-reason "CRG architectural waiver"', line)
-                    self.assertRegex(line, r" -(destination_unit|local_source_reset|source_unit) \{[^*]+\}")
+                    self.assertIn("-reason SEE_COMMENTS", line)
+                    self.assertRegex(line, r" -(destination_unit|local_source_reset|source_unit|occurrence) \{")
                     self.assertNotRegex(line, r" -(from|to) \{")
             lint = path.with_name(base + "_jg_superlint_waiver.tcl").read_text()
             self.assertIn("-tag RST_IS_DCMB -module crg_dft_rst_mux", lint)
@@ -125,18 +125,16 @@ class TestCadenceHandoff(unittest.TestCase):
         tcl.call("source", str(cons / "soc_full_jaspergold_cdc.tcl"))
         self.assertIn(("config_rtlds", "-reset", "-async", "chip.cpu.u0.por_rst_n", "-polarity", "low"), calls)
         self.assertTrue(any(c[-1] == "high" and c[1] == "-reset" for c in calls))
-        self.assertEqual([c[1] for c in calls if c[-1] == "-find"],
-                         ["-clock_domain", "-pair", "-scheme", "-reset", "-group"])
-        clk_dom = calls.index(("check_cdc", "-clock_domain", "-find"))
-        pairs = calls.index(("check_cdc", "-pair", "-find"))
-        # ndff, reset, and -set_order must precede -clock_domain -find (no WCDC248)
-        self.assertTrue(any("ndff" in c and "crg_cdc_sync" in c for c in calls[:clk_dom]))
-        self.assertTrue(any("reset" in c and "crg_rst_sync" in c for c in calls[:clk_dom]))
-        self.assertTrue(any("-set_order" in c for c in calls[:clk_dom]))
-        # sync_enabler must run between -clock_domain -find and -pair -find with root clock domains
-        maps = [c[-1] for c in calls[clk_dom+1:pairs] if "sync_enabler" in c]
-        self.assertTrue(any("chip.cpu.u0.u_clk_tree." in m and "srcdomain pll_sys" in m for m in maps))
-        self.assertTrue(any("do_atomic_upd" in m for m in maps))
+        self.assertEqual([c for c in calls if c == ("check_cdc", "-extract")], [("check_cdc", "-extract")])
+        extract_idx = calls.index(("check_cdc", "-extract"))
+        # ndff, reset, -set_order, and sync_enabler must all precede check_cdc -extract (no WCDC248/WCD010)
+        self.assertTrue(any("ndff" in c and "crg_cdc_sync" in c for c in calls[:extract_idx]))
+        self.assertTrue(any("reset" in c and "crg_rst_sync" in c for c in calls[:extract_idx]))
+        self.assertTrue(any("-set_order" in c for c in calls[:extract_idx]))
+        maps = [c[-1] for c in calls[:extract_idx] if "sync_enabler" in c]
+        self.assertTrue(any("chip.cpu.u0.u_clk_tree." in m and "srcdomain clk_cpu_apb" in m for m in maps), maps)
+        self.assertTrue(any("grp_cap_en" in m for m in maps), maps)
+        self.assertTrue(any("div_cap_en" in m for m in maps), maps)
         self.assertTrue(all("/" not in m for m in maps))
         func = cons.parent / "sdc/soc_full_vc_cdc.sdc"
         self.assertIn(("read_sdc", str(func)), calls)
@@ -413,18 +411,44 @@ class TestCadenceHandoff(unittest.TestCase):
                               lambda *args: pins.append(args) or "")
             tcl.eval("""
                 proc get_pins {args} {return [lindex $args end]}
-                proc get_clocks {args} {return [lindex $args end]}
+                proc get_clocks {args} {
+                    if {[lsearch -exact $args -of_objects] >= 0 && [info commands create_skew_group] ne ""} {
+                        error "TCLCMD-1268: Unsupported extra argument '-of_objects' in command 'get_clocks'"
+                    }
+                    return [lindex $args end]
+                }
                 proc get_object_name {obj} {return $obj}
                 proc sizeof_collection {obj} {return [llength $obj]}
                 proc foreach_in_collection {var objs body} {
                     uplevel 1 [list foreach $var $objs $body]
                 }
-                proc get_db {obj attr args} {
-                    if {$obj eq "pins" || $obj eq "clocks"} {return $attr}
+                set ::_mock_clks {
+                    clk_ahb_fab u_top_crg/u_clk_tree/u_anchor_clk_ahb_fab/clk_out
+                    clk_apb_sys u_top_crg/u_clk_tree/u_anchor_clk_apb_sys/clk_out
+                    clk_axi_fab u_top_crg/u_clk_tree/u_anchor_clk_axi_fab/clk_out
+                }
+                proc get_db {obj args} {
+                    if {$obj eq "clocks" && [llength $args] == 0} {
+                        return [dict keys $::_mock_clks]
+                    }
+                    if {$obj eq "pins" && [llength $args] == 2 && [lindex $args 0] eq "-if"} {
+                        return {}
+                    }
+                    if {$obj eq "hpins" && [llength $args] == 2 && [lindex $args 0] eq "-if"} {
+                        upvar 1 _p target_p
+                        return [list "hpin:$target_p"]
+                    }
+                    if {$obj eq "pins" || $obj eq "clocks"} {return [lindex $args 0]}
+                    set attr [lindex $args 0]
                     if {$attr eq ".clocks.base_name"} {
                         error "IMPDBTCL-248: 'clocks' is not a recognized attribute for 'hpin'"
                     }
-                    if {$attr eq ".sources.name"} {return $obj}
+                    if {$attr eq ".base_name"} {return $obj}
+                    if {$attr eq ".sources.name"} {return [list [dict get $::_mock_clks $obj]]}
+                    if {$attr eq ".net.driver_pins.name"} {
+                        set raw [string range $obj 5 end]
+                        return [list "${raw}_u_clk_buf/Z"]
+                    }
                     return $obj
                 }
             """)
@@ -432,6 +456,10 @@ class TestCadenceHandoff(unittest.TestCase):
             self.assertTrue(any("sg_top_crg_sys_fab" in row for row in groups))
             self.assertTrue(any("ignore" in row for row in pins))
             self.assertTrue(all(len(tcl.splitlist(row[-1])) >= 2 for row in groups))
+            if not legacy:
+                # Stylus CUI must resolve hierarchical anchor hpins to leaf driver pins
+                sg_top = [row for row in groups if "sg_top_crg_sys_fab" in row][0]
+                self.assertTrue(all(s.endswith("_u_clk_buf/Z") for s in tcl.splitlist(sg_top[-1])), sg_top)
 
     def test_dont_touch_before_portable_sdc_and_top_integ_hpin(self):
         """Regression for P0-1 (CRG_HIER array vs scalar) & Sibling-1 (_crg_detect_pin_clks hpin)."""
@@ -568,7 +596,7 @@ class TestCadenceHandoff(unittest.TestCase):
             p_sp2 = t / "split2.yaml"
             p_sp2.write_text(dump_yaml(split_grp), encoding="utf-8")
             jg2 = generate_jaspergold_cdc_tcl(analyze_crg(load_crg_spec(p_sp2)))
-            self.assertIn("[list srcdomain osc] [list dstdomain cb]", jg2)
+            self.assertIn("[list srcdomain ca] [list dstdomain cb]", jg2)
 
             same_dom = {**split_base, "clock_groups": []}
             p_sp3 = t / "split_same.yaml"
@@ -670,20 +698,17 @@ class TestCadenceHandoff(unittest.TestCase):
                                     proc create_generated_clock {{args}} {{
                                         set n [lindex $args [expr {{[lsearch $args -name]+1}}]]
                                         set p [lindex $args end]
-                                        lappend ::clks($p) $n
+                                        lappend ::all_clks $n
                                         set ::src($n) $p
                                     }}
-                                    proc get_clocks {{args}} {{
-                                        if {{[lsearch $args -of_objects] >= 0}} {{
-                                            set p [lindex $args end]
-                                            if {{[info exists ::clks($p)]}} {{return $::clks($p)}}
-                                            return {{}}
-                                        }}
-                                        return [lindex $args end]
-                                    }}
+                                    set ::all_clks {{}}
+                                    proc get_clocks {{args}} {{return [lindex $args end]}}
                                     proc get_db {{obj args}} {{
+                                        if {{$obj eq "clocks" && [llength $args] == 0}} {{return $::all_clks}}
+                                        if {{$obj eq "pins" && [lindex $args 0] eq "-if"}} {{upvar 1 _p tp; return [list $tp]}}
                                         if {{$obj eq "clocks"}} {{return [lindex $args 0]}}
-                                        if {{[lindex $args 0] eq ".sources.name"}} {{return $::src($obj)}}
+                                        if {{[lindex $args 0] eq ".base_name"}} {{return $obj}}
+                                        if {{[lindex $args 0] eq ".sources.name"}} {{return [list $::src($obj)]}}
                                         if {{$obj eq "program_name"}} {{return place}}
                                         return {{}}
                                     }}
@@ -872,7 +897,7 @@ class TestCadenceHandoff(unittest.TestCase):
                 out_603 = t / f"out_603_{int(dup)}"
                 self.assertEqual(main([str(d_r603 / "p_crg.yaml"), "-o", str(out_603)]), 0)
                 jg_txt = (out_603 / "soc_overview/constraints/soc_full_jaspergold_cdc.tcl").read_text(encoding="utf-8")
-                enablers = [ln for ln in jg_txt.splitlines() if "u_cc.load_pending" in ln and "sync_enabler" in ln]
+                enablers = [ln for ln in jg_txt.splitlines() if "u_cc.div_cap_en" in ln and "sync_enabler" in ln]
                 self.assertEqual(len(enablers), 1, f"dup={dup}: {enablers}")
                 self.assertIn("[list srcdomain ca] [list dstdomain cb]", enablers[0])
                 jg_outputs.append(enablers)
@@ -921,20 +946,17 @@ class TestCadenceHandoff(unittest.TestCase):
                                 proc create_generated_clock {{args}} {{
                                     set n [lindex $args [expr {{[lsearch $args -name]+1}}]]
                                     set p [lindex $args end]
-                                    lappend ::clks($p) $n
+                                    lappend ::all_clks $n
                                     set ::src($n) $p
                                 }}
-                                proc get_clocks {{args}} {{
-                                    if {{[lsearch $args -of_objects] >= 0}} {{
-                                        set p [lindex $args end]
-                                        if {{[info exists ::clks($p)]}} {{return $::clks($p)}}
-                                        return {{}}
-                                    }}
-                                    return [lindex $args end]
-                                }}
+                                set ::all_clks {{}}
+                                proc get_clocks {{args}} {{return [lindex $args end]}}
                                 proc get_db {{obj args}} {{
+                                    if {{$obj eq "clocks" && [llength $args] == 0}} {{return $::all_clks}}
+                                    if {{$obj eq "pins" && [lindex $args 0] eq "-if"}} {{upvar 1 _p tp; return [list $tp]}}
                                     if {{$obj eq "clocks"}} {{return [lindex $args 0]}}
-                                    if {{[lindex $args 0] eq ".sources.name"}} {{return $::src($obj)}}
+                                    if {{[lindex $args 0] eq ".base_name"}} {{return $obj}}
+                                    if {{[lindex $args 0] eq ".sources.name"}} {{return [list $::src($obj)]}}
                                     if {{$obj eq "program_name"}} {{return place}}
                                     return {{}}
                                 }}
@@ -1029,20 +1051,17 @@ class TestCadenceHandoff(unittest.TestCase):
                     proc create_generated_clock {args} {
                         set n [lindex $args [expr {[lsearch $args -name]+1}]]
                         set p [lindex $args end]
-                        lappend ::clks($p) $n
+                        lappend ::all_clks $n
                         set ::src($n) $p
                     }
-                    proc get_clocks {args} {
-                        if {[lsearch $args -of_objects] >= 0} {
-                            set p [lindex $args end]
-                            if {[info exists ::clks($p)]} {return $::clks($p)}
-                            return {}
-                        }
-                        return [lindex $args end]
-                    }
+                    set ::all_clks {}
+                    proc get_clocks {args} {return [lindex $args end]}
                     proc get_db {obj args} {
+                        if {$obj eq "clocks" && [llength $args] == 0} {return $::all_clks}
+                        if {$obj eq "pins" && [lindex $args 0] eq "-if"} {upvar 1 _p tp; return [list $tp]}
                         if {$obj eq "clocks"} {return [lindex $args 0]}
-                        if {[lindex $args 0] eq ".sources.name"} {return $::src($obj)}
+                        if {[lindex $args 0] eq ".base_name"} {return $obj}
+                        if {[lindex $args 0] eq ".sources.name"} {return [list $::src($obj)]}
                         if {$obj eq "program_name"} {return place}
                         return {}
                     }
@@ -1373,20 +1392,17 @@ class TestCadenceHandoff(unittest.TestCase):
                     proc create_generated_clock {args} {
                         set n [lindex $args [expr {[lsearch $args -name]+1}]]
                         set p [lindex $args end]
-                        lappend ::clks($p) $n
+                        lappend ::all_clks $n
                         set ::src($n) $p
                     }
-                    proc get_clocks {args} {
-                        if {[lsearch $args -of_objects] >= 0} {
-                            set p [lindex $args end]
-                            if {[info exists ::clks($p)]} {return $::clks($p)}
-                            return {}
-                        }
-                        return [lindex $args end]
-                    }
+                    set ::all_clks {}
+                    proc get_clocks {args} {return [lindex $args end]}
                     proc get_db {obj args} {
+                        if {$obj eq "clocks" && [llength $args] == 0} {return $::all_clks}
+                        if {$obj eq "pins" && [lindex $args 0] eq "-if"} {upvar 1 _p tp; return [list $tp]}
                         if {$obj eq "clocks"} {return [lindex $args 0]}
-                        if {[lindex $args 0] eq ".sources.name"} {return $::src($obj)}
+                        if {[lindex $args 0] eq ".base_name"} {return $obj}
+                        if {[lindex $args 0] eq ".sources.name"} {return [list $::src($obj)]}
                         if {$obj eq "program_name"} {return place}
                         return {}
                     }
@@ -1816,3 +1832,1168 @@ class TestCadenceHandoff(unittest.TestCase):
             self.assertNotIn("u_dft_apb_clk_mux", (o3 / "constraints/occ_apb_crg_dont_touch.tcl").read_text(encoding="utf-8"))
             if verilator:
                 verify_artifacts.verify(o3)
+
+    def test_wp1_to_wp5_cadence_signoff_regressions(self):
+        """Verify WP2 u_csr protection + guarded SDC, WP3 JG waivers/FPV, WP5 verify_artifacts --tool none & crg_diff legacy IR."""
+        import crg_diff
+        import verify_artifacts
+        from crg_tool.yaml_io import load_yaml
+
+        # WP2 P0-4: u_csr preserved in dont_touch, guarded _sw_csr with u_csr_* in portable/soc_full SDC, single-line in dft_crg_case
+        dt_top = (self.out / "top_crg/constraints/top_crg_dont_touch.tcl").read_text(encoding="utf-8")
+        self.assertIn('"u_csr"', dt_top)
+        with tempfile.TemporaryDirectory() as tmp_p:
+            out_p = Path(tmp_p) / "portable"
+            specs = sorted(p for p in (ROOT / "examples").glob("*.xlsx") if not p.name.startswith("~$"))
+            self.assertEqual(main([*map(str, specs), "--run-peakrdl", "-o", str(out_p)]), 0)
+            sdc_top = (out_p / "top_crg/sdc/top_crg.sdc").read_text(encoding="utf-8")
+            sdc_soc = (out_p / "soc_overview/sdc/soc_full.sdc").read_text(encoding="utf-8")
+            for label, s in (("block", sdc_top), ("soc_full", sdc_soc)):
+                self.assertIn("set _sw_csr ", s, label)
+                self.assertIn("set _sw_rst ", s, label)
+                self.assertIn("u_csr_*", s, label)
+                self.assertIn("set_false_path -from $_sw_csr -through $_sw_rst", s, label)
+                self.assertIn("_sw_csr _sw_rst", s, label)
+            self.assertIn('"${_hier}u_csr_*"', sdc_top)
+            # WP5 P2-4: verify_artifacts --tool none works purely in Python without Verilator
+            mods, lookups = verify_artifacts.verify(out_p, tool="none")
+            self.assertEqual(mods, 4)
+            self.assertEqual(lookups, 0)
+        dft_case = (self.out / "top_crg/constraints/top_crg_dft_crg_case.tcl").read_text(encoding="utf-8")
+        self.assertIn("_crg_dft_apply set_false_path -from [get_cells", dft_case)
+        self.assertNotIn("set _sw_csr", dft_case)
+
+        # WP3 P1-3-R2: standalone *_vc_cdc.sdc has zero set_false_path -from [get_ports ...]
+        vc_top = (self.out / "top_crg/sdc/top_crg_vc_cdc.sdc").read_text(encoding="utf-8")
+        self.assertNotIn("set_false_path -from [get_ports", vc_top)
+
+        # WP3 P1-4: formal/properties.sv JASPER branch exposes grst_n
+        prop_txt = (ROOT / "formal/properties.sv").read_text(encoding="utf-8")
+        self.assertIn("input logic grst_n", prop_txt)
+        self.assertIn("wire rst_n = grst_n && (age >= 6'd4);", prop_txt)
+
+        # WP5 P2-5: crg_diff flags asil_level/rst_mask_mode drift even against legacy IRs lacking those keys
+        ir_new = load_yaml((self.out / "top_crg/docs/top_crg_ir.yaml").read_text(encoding="utf-8"))
+        ir_old = load_yaml((self.out / "top_crg/docs/top_crg_ir.yaml").read_text(encoding="utf-8"))
+        ir_old["config"].pop("asil_level", None)
+        ir_old["config"].pop("rst_mask_mode", None)
+        self.assertEqual(crg_diff.diff_ir_dicts(ir_old, ir_new)[0], [])
+        ir_new["config"]["asil_level"] = "ASIL_B"
+        ir_new["config"]["rst_mask_mode"] = "DEBUG_GATED"
+        brk, _ = crg_diff.diff_ir_dicts(ir_old, ir_new)
+        self.assertTrue(any("asil_level" in b for b in brk), brk)
+        self.assertTrue(any("rst_mask_mode" in b for b in brk), brk)
+
+    def test_soc_md_2026_12_22_regressions(self):
+        """Lock down all 7 items (T-01..T-07) from soc.md."""
+        import shutil
+        import subprocess
+        import openpyxl
+        import crg_diff
+        from crg_tool.graph import analyze_crg
+        from crg_tool.schema import SpecValidationError, load_crg_spec
+        from crg_tool.soc_stitch import stitch_soc_crgs
+        from crg_tool.yaml_io import dump_yaml, load_yaml
+        import verify_artifacts
+
+        verilator = shutil.which("verilator")
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+
+            # T-01: Warm-reset GF_MUX cold serialized commit + extended hold_sig + no switch_busy bounce
+            warm_doc = {
+                "config": {
+                    "module_name": "warm_gf_crg", "crg_role": "TOP", "subsys_name": "SYS",
+                    "apb_clk_name": "refclk", "apb_rst_name": "warm_rst_n", "por_rst_name": "por_rst_n",
+                },
+                "clk_sources": [
+                    {"name": "refclk", "src_type": "OSC", "freq_mhz_max": 1000, "async_group": "dom_ref"},
+                    {"name": "slowclk", "src_type": "OSC", "freq_mhz_max": 100, "async_group": "dom_remote"},
+                    {"name": "auxclk", "src_type": "OSC", "freq_mhz_max": 50, "async_group": "dom_aux"},
+                ],
+                "rst_sources": [
+                    {"name": "por_rst_n", "src_type": "POR", "active_low": True},
+                    {"name": "warm_rst_n", "src_type": "EXT", "active_low": True},
+                ],
+                "clock_tree": [
+                    {"subsystem": "SYS", "clk_name": "clk_fast", "clk_src": "refclk", "icg_mode": "SW_OFF", "export_port": True},
+                    {"subsystem": "SYS", "clk_name": "clk_out", "clk_src": "slowclk,clk_fast,auxclk", "mux_type": "GF_MUX", "export_port": True},
+                ],
+                "reset_tree": [],
+            }
+            p_w = t / "warm_gf.yaml"
+            p_w.write_text(dump_yaml(warm_doc), encoding="utf-8")
+            out_w = t / "out_w"
+            self.assertEqual(main([str(p_w), "-o", str(out_w), "--run-peakrdl"]), 0)
+            rtl_w = (out_w / "rtl/warm_gf_crg.sv").read_text(encoding="utf-8")
+            self.assertIn("mux_sel_1hot_warm_q_clk_out", rtl_w)
+            self.assertIn("u_sync_warm_mux_sel_clk_out", rtl_w)
+            self.assertIn("mux_sel_1hot_cold_sync_clk_out", rtl_w)
+            self.assertIn("mux_sel_1hot_clk_out[1]", rtl_w)
+            self.assertNotIn("$onehot", rtl_w)
+            sva_w = (out_w / "dv/warm_gf_crg_sva.sv").read_text(encoding="utf-8")
+            self.assertIn("mux_sel_1hot_warm_q_clk_out", sva_w)
+            ns_w = (out_w / "constraints/warm_gf_crg_dft_nonscan.tcl").read_text(encoding="utf-8")
+            self.assertIn("apb_post_rst_*", ns_w)
+            if verilator:
+                verify_artifacts.verify(out_w)
+                ir_w = load_yaml((out_w / "docs/warm_gf_crg_ir.yaml").read_text(encoding="utf-8"))
+                regs_w = {r["name"]: int(r["offset"], 16) for r in ir_w["registers"]}
+                en_off = regs_w["CLK_EN_SYS"]
+                sel_off = regs_w["CLK_SEL_CLK_OUT"]
+                st_off = regs_w["MUX_STATUS_CLK_OUT"]
+                tb = t / "tb_t01.sv"
+                tb.write_text(
+                    "`timescale 1ps/1ps\n"
+                    "module tb_t01;\n"
+                    "  bit refclk, slowclk, auxclk, por_n, warm_n, psel, pen, pwr;\n"
+                    "  bit [11:0] addr; bit [31:0] wdata;\n"
+                    "  wire ready, err, fast_o, outclk; wire [31:0] rdata;\n"
+                    "  int phase, delay_ps, rst_w_ps, cnt;\n"
+                    "  bit prev_busy, seen_zero, bounce, monitor_bounce = 0;\n"
+                    "  always #500 refclk = !refclk;\n"
+                    "  initial begin\n"
+                    "    if (!$value$plusargs(\"phase=%d\", phase)) phase = 400;\n"
+                    "    #(phase); forever #5000 slowclk = !slowclk;\n"
+                    "  end\n"
+                    "  initial begin #250; forever #10000 auxclk = !auxclk; end\n"
+                    "  warm_gf_crg dut(.refclk, .slowclk, .auxclk, .por_rst_n(por_n), .warm_rst_n(warm_n),\n"
+                    "    .dft_scan_clk(0), .dft_scan_mode(0), .dft_atpg_mode(0), .dft_atspeed_mode(0),\n"
+                    "    .dft_scan_en(0), .dft_cg_en(0), .dft_occ_bypass(0), .dft_pll_bypass(0),\n"
+                    "    .dft_rst_bypass(0), .dft_rst_n(1), .s_apb_psel(psel), .s_apb_penable(pen),\n"
+                    "    .s_apb_pwrite(pwr), .s_apb_paddr(addr), .s_apb_pwdata(wdata), .s_apb_pready(ready),\n"
+                    "    .s_apb_pslverr(err), .s_apb_prdata(rdata), .clk_fast(fast_o), .clk_out(outclk));\n"
+                    "  always @(posedge outclk) cnt++;\n"
+                    "  always @(posedge refclk) begin\n"
+                    "    if (monitor_bounce) begin\n"
+                    "      if (dut.mux_switch_busy_clk_out && seen_zero) bounce = 1;\n"
+                    "      if (prev_busy && !dut.mux_switch_busy_clk_out) seen_zero = 1;\n"
+                    "      prev_busy = dut.mux_switch_busy_clk_out;\n"
+                    "    end\n"
+                    "  end\n"
+                    "  task automatic apb_wr(input bit [11:0] a, input bit [31:0] d);\n"
+                    "    @(negedge refclk); addr=a; wdata=d; pwr=1; psel=1; pen=0;\n"
+                    "    @(negedge refclk); pen=1;\n"
+                    "    @(posedge refclk); assert(ready && !err);\n"
+                    "    @(negedge refclk); pen=0; psel=0;\n"
+                    "  endtask\n"
+                    "  task automatic apb_rd(input bit [11:0] a, output bit [31:0] d);\n"
+                    "    @(negedge refclk); addr=a; pwr=0; psel=1; pen=0;\n"
+                    "    @(negedge refclk); pen=1;\n"
+                    "    @(posedge refclk); assert(ready && !err); d=rdata;\n"
+                    "    @(negedge refclk); pen=0; psel=0;\n"
+                    "  endtask\n"
+                    "  initial begin\n"
+                    "    bit [31:0] st; int w;\n"
+                    "    if (!$value$plusargs(\"delay_ps=%d\", delay_ps)) delay_ps = 10000;\n"
+                    "    if (!$value$plusargs(\"rst_w_ps=%d\", rst_w_ps)) rst_w_ps = 6000;\n"
+                    "    #20000 por_n = 1; warm_n = 1; #60000;\n"
+                    f"    apb_wr(12'h{en_off:03x}, 32'd1); #100000;\n"
+                    f"    apb_wr(12'h{sel_off:03x}, 32'd1);\n"
+                    "    #(delay_ps);\n"
+                    "    warm_n = 0; #(rst_w_ps); warm_n = 1;\n"
+                    "    prev_busy = 1; seen_zero = 0; bounce = 0; monitor_bounce = 1;\n"
+                    "    #400000; monitor_bounce = 0;\n"
+                    f"    apb_rd(12'h{st_off:03x}, st);\n"
+                    "    cnt = 0; #100000; w = cnt;\n"
+                    "    if (st !== 32'h0000_0001 || w < 9 || bounce)\n"
+                    "      $fatal(1, \"T-01 failed delay=%0d rst=%0d phase=%0d st=%h edges=%0d bounce=%0d\", delay_ps, rst_w_ps, phase, st, w, bounce);\n"
+                    "    $finish;\n"
+                    "  end\n"
+                    "endmodule\n",
+                    encoding="utf-8",
+                )
+                bld = subprocess.run(
+                    [verilator, "--binary", "--timing", "--assert", "--no-sched-zero-delay",
+                     "-Wno-MULTIDRIVEN", "-Wno-UNUSEDSIGNAL", "-Wno-UNUSEDPARAM",
+                     "--top-module", "tb_t01", "--Mdir", str(t / "bld_t01"),
+                     "-f", str(out_w / "rtl/crg_filelist_abs.f"), str(tb)],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(bld.returncode, 0, bld.stderr[:1600])
+                sim_bin = t / "bld_t01/Vtb_t01"
+                for phase in (100, 500, 990):
+                    for d_ps in (100, 10000, 25000, 55000):
+                        for rw_ps in (2000, 6000, 10000):
+                            r = subprocess.run(
+                                [str(sim_bin), f"+phase={phase}", f"+delay_ps={d_ps}", f"+rst_w_ps={rw_ps}"],
+                                capture_output=True, text=True, check=False,
+                            )
+                            self.assertEqual(r.returncode, 0, f"{r.stdout}\n{r.stderr}")
+
+            # T-02: Cross-CRG boot deadlock DRC (modeless specs) for GF_MUX ch0 & apb_clk
+            p_top_off = t / "t02_top.yaml"
+            p_sub_mux = t / "t02_sub_mux.yaml"
+            p_sub_apb = t / "t02_sub_apb.yaml"
+            p_top_off.write_text(dump_yaml({
+                "config": {
+                    "module_name": "t02_top", "crg_role": "TOP", "subsys_name": "TOP",
+                    "apb_clk_name": "osc", "apb_rst_name": "rst_apb_n", "por_rst_name": "por_rst_n",
+                },
+                "clk_sources": [{"name": "osc", "src_type": "OSC", "freq_mhz_max": 100, "async_group": "g0"}],
+                "rst_sources": [{"name": "por_rst_n", "src_type": "POR", "active_low": True}],
+                "clock_tree": [
+                    {"subsystem": "TOP", "clk_name": "clk_off_gate", "clk_src": "osc", "icg_mode": "SW_OFF", "export_port": True},
+                    {"subsystem": "TOP", "clk_name": "clk_safe", "clk_src": "osc", "icg_mode": "FIXED_ON", "export_port": True},
+                ],
+                "reset_tree": [{"subsystem": "TOP", "rst_name": "rst_apb_n", "rst_src": "por_rst_n", "sync_clk": "osc", "rst_mode": "SYNC", "export_port": True}],
+            }), encoding="utf-8")
+            p_sub_mux.write_text(dump_yaml({
+                "config": {
+                    "module_name": "t02_sub_mux", "crg_role": "SUBSYS", "subsys_name": "SUB",
+                    "apb_base_addr": "0x1000", "apb_clk_name": "clk_safe", "apb_rst_name": "rst_sub_n", "por_rst_name": "por_rst_n",
+                },
+                "clk_sources": [
+                    {"name": "clk_off_gate", "src_type": "TOP_IN", "freq_mhz_max": 100, "async_group": "g0", "from_crg": "t02_top"},
+                    {"name": "clk_safe", "src_type": "TOP_IN", "freq_mhz_max": 100, "async_group": "g0", "from_crg": "t02_top"},
+                ],
+                "rst_sources": [{"name": "por_rst_n", "src_type": "POR", "active_low": True}],
+                "clock_tree": [{"subsystem": "SUB", "clk_name": "clk_mx", "clk_src": "clk_off_gate,clk_safe", "mux_type": "GF_MUX", "export_port": True}],
+                "reset_tree": [{"subsystem": "SUB", "rst_name": "rst_sub_n", "rst_src": "por_rst_n", "sync_clk": "clk_safe", "rst_mode": "SYNC", "export_port": True}],
+            }), encoding="utf-8")
+            with self.assertRaisesRegex(SpecValidationError, "Cross-CRG Boot Deadlock.*clk_mx.*t02_top\\.clk_off_gate"):
+                stitch_soc_crgs([analyze_crg(load_crg_spec(p_top_off)), analyze_crg(load_crg_spec(p_sub_mux))])
+
+            p_sub_apb.write_text(dump_yaml({
+                "config": {
+                    "module_name": "t02_sub_apb", "crg_role": "SUBSYS", "subsys_name": "SUB",
+                    "apb_base_addr": "0x1000", "apb_clk_name": "clk_off_gate", "apb_rst_name": "rst_sub_n", "por_rst_name": "por_rst_n",
+                },
+                "clk_sources": [
+                    {"name": "clk_off_gate", "src_type": "TOP_IN", "freq_mhz_max": 100, "async_group": "g0", "from_crg": "t02_top"},
+                ],
+                "rst_sources": [{"name": "por_rst_n", "src_type": "POR", "active_low": True}],
+                "clock_tree": [{"subsystem": "SUB", "clk_name": "clk_s", "clk_src": "clk_off_gate", "icg_mode": "SW_ON", "export_port": True}],
+                "reset_tree": [{"subsystem": "SUB", "rst_name": "rst_sub_n", "rst_src": "por_rst_n", "sync_clk": "clk_off_gate", "rst_mode": "SYNC", "export_port": True}],
+            }), encoding="utf-8")
+            with self.assertRaisesRegex(SpecValidationError, "Cross-CRG CSR Boot Deadlock.*clk_off_gate.*t02_top\\.clk_off_gate"):
+                stitch_soc_crgs([analyze_crg(load_crg_spec(p_top_off)), analyze_crg(load_crg_spec(p_sub_apb))])
+
+            # T-03: Empty <v/> formula cache in visible spec sheet must raise ValueError
+            wb_src = ROOT / "examples/top_crg.xlsx"
+            wb_dst = t / "uncached_formula.xlsx"
+            wb = openpyxl.load_workbook(wb_src)
+            ws = wb["1_Overview"]
+            target_row = None
+            for r_i in range(1, ws.max_row + 1):
+                if str(ws.cell(r_i, 1).value or "").strip() == "cdc_sync_stages":
+                    target_row = r_i
+                    break
+            self.assertIsNotNone(target_row)
+            ws.cell(target_row, 2).value = "=2+2"
+            wb.save(wb_dst)
+            wb.close()
+            with self.assertRaisesRegex(ValueError, rf"1_Overview.*B{target_row}"):
+                load_crg_spec(wb_dst)
+
+            # T-04: Full-chip IR exports rst_mask_mode & crg_diff flags change as BREAKING
+            t04_top = t / "t04_top.yaml"
+            t04_sub = t / "t04_sub.yaml"
+            t04_top_doc = {
+                "config": {
+                    "module_name": "t04_top", "crg_role": "TOP", "subsys_name": "TOP",
+                    "apb_clk_name": "osc", "apb_rst_name": "rst_apb_n", "por_rst_name": "por_rst_n",
+                    "rst_mask_mode": "ALWAYS",
+                },
+                "clk_sources": [{"name": "osc", "src_type": "OSC", "freq_mhz_max": 100, "async_group": "g0"}],
+                "rst_sources": [
+                    {"name": "por_rst_n", "src_type": "POR", "active_low": True},
+                    {"name": "wdt_rst_n", "src_type": "WDT", "active_low": True},
+                ],
+                "clock_tree": [{"subsystem": "TOP", "clk_name": "clk_s", "clk_src": "osc", "icg_mode": "FIXED_ON", "export_port": True}],
+                "reset_tree": [{"subsystem": "TOP", "rst_name": "rst_apb_n", "rst_src": "por_rst_n", "sync_clk": "osc", "rst_mode": "SYNC", "export_port": True}],
+            }
+            t04_sub_doc = {
+                "config": {
+                    "module_name": "t04_sub", "crg_role": "SUBSYS", "subsys_name": "SUB",
+                    "apb_base_addr": "0x1000", "apb_clk_name": "clk_s", "apb_rst_name": "rst_sub_n", "por_rst_name": "por_rst_n",
+                },
+                "clk_sources": [{"name": "clk_s", "src_type": "TOP_IN", "freq_mhz_max": 100, "async_group": "g0", "from_crg": "t04_top"}],
+                "rst_sources": [{"name": "por_rst_n", "src_type": "POR", "active_low": True}],
+                "clock_tree": [{"subsystem": "SUB", "clk_name": "clk_sub", "clk_src": "clk_s", "icg_mode": "SW_ON", "export_port": True}],
+                "reset_tree": [{"subsystem": "SUB", "rst_name": "rst_sub_n", "rst_src": "por_rst_n", "sync_clk": "clk_s", "rst_mode": "SYNC", "export_port": True}],
+            }
+            t04_sub.write_text(dump_yaml(t04_sub_doc), encoding="utf-8")
+            t04_top.write_text(dump_yaml(t04_top_doc), encoding="utf-8")
+            out_04_a = t / "out_04_a"
+            self.assertEqual(main([str(t04_top), str(t04_sub), "-o", str(out_04_a)]), 0)
+            t04_top_doc["config"]["rst_mask_mode"] = "DISABLED"
+            t04_top.write_text(dump_yaml(t04_top_doc), encoding="utf-8")
+            out_04_b = t / "out_04_b"
+            self.assertEqual(main([str(t04_top), str(t04_sub), "-o", str(out_04_b)]), 0)
+            ir_04_a = out_04_a / "soc_overview/docs/soc_full_ir.yaml"
+            ir_04_b = out_04_b / "soc_overview/docs/soc_full_ir.yaml"
+            self.assertEqual(
+                crg_diff.main([str(ir_04_a), str(ir_04_b), "--fail-on-breaking"]),
+                1,
+            )
+            brk_04, _ = crg_diff.diff_ir_dicts(load_yaml(ir_04_a.read_text()), load_yaml(ir_04_b.read_text()))
+            self.assertTrue(any("instances: 't04_top' rst_mask_mode changed (ALWAYS -> DISABLED)" in b for b in brk_04), brk_04)
+
+            # T-05 & T-06: Module name containing '_cts_' + strict CTS skew group / member validation
+            p_cts_mod = t / "io_cts_crg.yaml"
+            p_cts_mod.write_text(dump_yaml({
+                "config": {
+                    "module_name": "io_cts_crg", "crg_role": "TOP", "subsys_name": "IO",
+                    "apb_clk_name": "osc", "apb_rst_name": "rst_apb_n", "por_rst_name": "por_rst_n",
+                },
+                "clk_sources": [{"name": "osc", "src_type": "OSC", "freq_mhz_max": 100, "async_group": "g0"}],
+                "rst_sources": [{"name": "por_rst_n", "src_type": "POR", "active_low": True}],
+                "clock_tree": [
+                    {"subsystem": "IO", "clk_name": "clk_g0", "clk_src": "osc", "div_type": "SYNC_ICG", "div_ratio": "2-4 2", "sync_group": "io_grp", "export_port": True},
+                    {"subsystem": "IO", "clk_name": "clk_g1", "clk_src": "osc", "div_type": "SYNC_ICG", "div_ratio": "2-4 4", "sync_group": "io_grp", "export_port": True},
+                ],
+                "reset_tree": [{"subsystem": "IO", "rst_name": "rst_apb_n", "rst_src": "por_rst_n", "sync_clk": "osc", "rst_mode": "SYNC", "export_port": True}],
+            }), encoding="utf-8")
+            out_cts = t / "out_cts"
+            self.assertEqual(main([str(p_cts_mod), "-o", str(out_cts), "--run-peakrdl"]), 0)
+            if verilator:
+                verify_artifacts.verify(out_cts)
+                cts_p = out_cts / "constraints/io_cts_crg_cts_innovus.tcl"
+                orig_cts = cts_p.read_text(encoding="utf-8")
+                # Drop 1 member pin -> must fail
+                cts_p.write_text(orig_cts.replace(' "${_hp}u_clk_tree/u_anchor_clk_g1/clk_out"', ""), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "member mismatch"):
+                    verify_artifacts.verify(out_cts)
+                # Drop entire skew group -> must fail
+                cts_p.write_text("\n".join(ln for ln in orig_cts.splitlines() if not ln.startswith("_crg_create_sync_skew_group ")) + "\n", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "skew group mismatch"):
+                    verify_artifacts.verify(out_cts)
+                cts_p.write_text(orig_cts, encoding="utf-8")
+
+            # T-07: Partial stitch with external macro source_pin + --external-pins validation
+            p_p1 = t / "t07_a.yaml"
+            p_p2 = t / "t07_b.yaml"
+            p_p1.write_text(dump_yaml({
+                "config": {
+                    "module_name": "t07_a_crg", "crg_role": "SUBSYS", "subsys_name": "A",
+                    "apb_base_addr": "0x0", "apb_clk_name": "clk_ext", "apb_rst_name": "rst_a_n", "por_rst_name": "por_rst_n",
+                },
+                "clk_sources": [{"name": "clk_ext", "src_type": "TOP_IN", "freq_mhz_max": 100, "async_group": "g0", "source_pin": "u_top_pll/OUT"}],
+                "rst_sources": [{"name": "por_rst_n", "src_type": "POR", "active_low": True}],
+                "clock_tree": [{"subsystem": "A", "clk_name": "clk_a", "clk_src": "clk_ext", "icg_mode": "SW_ON", "export_port": True}],
+                "reset_tree": [{"subsystem": "A", "rst_name": "rst_a_n", "rst_src": "por_rst_n", "sync_clk": "clk_ext", "rst_mode": "SYNC", "export_port": True}],
+            }), encoding="utf-8")
+            p_p2.write_text(dump_yaml({
+                "config": {
+                    "module_name": "t07_b_crg", "crg_role": "SUBSYS", "subsys_name": "B",
+                    "apb_base_addr": "0x1000", "apb_clk_name": "clk_a", "apb_rst_name": "rst_b_n", "por_rst_name": "por_rst_n",
+                },
+                "clk_sources": [{"name": "clk_a", "src_type": "TOP_IN", "freq_mhz_max": 100, "async_group": "g0", "from_crg": "t07_a_crg"}],
+                "rst_sources": [{"name": "por_rst_n", "src_type": "POR", "active_low": True}],
+                "clock_tree": [{"subsystem": "B", "clk_name": "clk_b", "clk_src": "clk_a", "icg_mode": "SW_ON", "export_port": True}],
+                "reset_tree": [{"subsystem": "B", "rst_name": "rst_b_n", "rst_src": "por_rst_n", "sync_clk": "clk_a", "rst_mode": "SYNC", "export_port": True}],
+            }), encoding="utf-8")
+            out_07 = t / "out_07"
+            self.assertEqual(main([str(p_p1), str(p_p2), "-o", str(out_07), "--run-peakrdl"]), 0)
+            ov_ir_07 = load_yaml((out_07 / "t07_a_crg_overview/docs/t07_a_crg_ir.yaml").read_text(encoding="utf-8"))
+            self.assertEqual(ov_ir_07.get("external_source_pins"), ["u_top_pll/OUT"])
+            if verilator:
+                # Default verify passes with pending external pin notice
+                verify_artifacts.verify(out_07)
+                # Empty external-pins manifest must fail
+                with self.assertRaisesRegex(ValueError, "u_top_pll/OUT"):
+                    verify_artifacts.verify(out_07, external_pins=set())
+                # Matching external-pins manifest passes
+                verify_artifacts.verify(out_07, external_pins={"u_top_pll/OUT"})
+                # Undeclared typo macro pin must fail
+                sdc_07 = out_07 / "t07_a_crg_overview/sdc/t07_a_crg.sdc"
+                sdc_07.write_text(sdc_07.read_text(encoding="utf-8").replace("u_top_pll/OUT", "u_top_pll/TYPO"), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "u_top_pll/TYPO"):
+                    verify_artifacts.verify(out_07)
+
+    def test_r2_2026_12_22_regressions(self):
+        """Lock down R2-01..R2-05 fixes."""
+        import shutil
+        import zipfile
+        import xml.etree.ElementTree as ET
+        import openpyxl
+        from crg_tool.graph import analyze_crg
+        from crg_tool.schema import SpecValidationError, load_crg_spec
+        from crg_tool.soc_stitch import stitch_soc_crgs
+        from crg_tool.xlsx_io import read_xlsx
+        from crg_tool.yaml_io import dump_yaml, load_yaml
+        import verify_artifacts
+
+        verilator = shutil.which("verilator")
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+
+            # R2-01: Single-block warm-reset parent SW_HOLD -> CBC (SW_REL) -> clk_fast -> GF_MUX ch1
+            def _make_r201_doc(parent_sub: str, parent_sw: str) -> dict:
+                return {
+                    "config": {
+                        "module_name": "r201_crg", "crg_role": "TOP", "subsys_name": "SYS",
+                        "apb_clk_name": "refclk", "apb_rst_name": "warm_rst_n", "por_rst_name": "por_rst_n",
+                    },
+                    "clk_sources": [
+                        {"name": "refclk", "src_type": "OSC", "freq_mhz_max": 100, "async_group": "g0"},
+                        {"name": "auxclk", "src_type": "OSC", "freq_mhz_max": 50, "async_group": "g1"},
+                    ],
+                    "rst_sources": [
+                        {"name": "por_rst_n", "src_type": "POR", "active_low": True},
+                        {"name": "warm_rst_n", "src_type": "EXT", "active_low": True},
+                    ],
+                    "clock_tree": [
+                        {"subsystem": "SYS", "clk_name": "clk_fast", "clk_src": "refclk", "icg_mode": "SW_ON", "export_port": True},
+                        {"subsystem": "SYS", "clk_name": "clk_out", "clk_src": "auxclk,clk_fast", "mux_type": "GF_MUX", "export_port": True},
+                    ],
+                    "reset_tree": [
+                        {"subsystem": parent_sub, "rst_name": "rst_parent_n", "rst_src": "por_rst_n", "sync_clk": "refclk",
+                         "rst_mode": "SYNC", "sw_rst": parent_sw, "export_port": True},
+                        {"subsystem": "SYS", "rst_name": "rst_fast_n", "rst_src": "rst_parent_n", "sync_clk": "clk_fast",
+                         "rst_mode": "CBC_ASYNC", "sw_rst": "SW_REL", "export_port": True},
+                    ],
+                }
+
+            p_r201_bad = t / "r201_bad.yaml"
+            p_r201_bad.write_text(dump_yaml(_make_r201_doc("SYS", "SW_HOLD")), encoding="utf-8")
+            with self.assertRaisesRegex(SpecValidationError, "GF_MUX 'clk_out'.*rst_parent_n.*warm-reset SW_HOLD"):
+                analyze_crg(load_crg_spec(p_r201_bad))
+
+            for label, sub, sw in (("sw_rel", "SYS", "SW_REL"), ("cold_aon", "AON", "SW_HOLD")):
+                p_ok = t / f"r201_{label}.yaml"
+                p_ok.write_text(dump_yaml(_make_r201_doc(sub, sw)), encoding="utf-8")
+                analyze_crg(load_crg_spec(p_ok))
+
+            # R2-01 cross-CRG: parent warm SW_HOLD -> child CBC (SW_REL) -> GF_MUX ch1
+            p_r201_pt = t / "r201_pt.yaml"
+            p_r201_ch = t / "r201_ch.yaml"
+            p_r201_pt.write_text(dump_yaml({
+                "config": {
+                    "module_name": "r201_pt", "crg_role": "TOP", "subsys_name": "TOP",
+                    "apb_clk_name": "osc", "apb_rst_name": "warm_rst_n", "por_rst_name": "por_rst_n",
+                },
+                "clk_sources": [{"name": "osc", "src_type": "OSC", "freq_mhz_max": 100, "async_group": "g0"}],
+                "rst_sources": [
+                    {"name": "por_rst_n", "src_type": "POR", "active_low": True},
+                    {"name": "warm_rst_n", "src_type": "EXT", "active_low": True},
+                ],
+                "clock_tree": [{"subsystem": "TOP", "clk_name": "clk_s", "clk_src": "osc", "icg_mode": "FIXED_ON", "export_port": True}],
+                "reset_tree": [{"subsystem": "TOP", "rst_name": "rst_parent_n", "rst_src": "por_rst_n", "sync_clk": "osc",
+                                "rst_mode": "SYNC", "sw_rst": "SW_HOLD", "export_port": True}],
+            }), encoding="utf-8")
+            p_r201_ch.write_text(dump_yaml({
+                "config": {
+                    "module_name": "r201_ch", "crg_role": "SUBSYS", "subsys_name": "SUB",
+                    "apb_base_addr": "0x1000", "apb_clk_name": "osc_ch", "apb_rst_name": "rst_ch_apb_n", "por_rst_name": "por_rst_n",
+                },
+                "clk_sources": [
+                    {"name": "osc_ch", "src_type": "OSC", "freq_mhz_max": 100, "async_group": "g1"},
+                    {"name": "aux_ch", "src_type": "OSC", "freq_mhz_max": 50, "async_group": "g2"},
+                ],
+                "rst_sources": [
+                    {"name": "por_rst_n", "src_type": "POR", "active_low": True},
+                    {"name": "rst_parent_n", "src_type": "TOP_IN", "active_low": True, "from_crg": "r201_pt"},
+                ],
+                "clock_tree": [
+                    {"subsystem": "SUB", "clk_name": "clk_ch_fast", "clk_src": "osc_ch", "icg_mode": "SW_ON", "export_port": True},
+                    {"subsystem": "SUB", "clk_name": "clk_ch_mux", "clk_src": "aux_ch,clk_ch_fast", "mux_type": "GF_MUX", "export_port": True},
+                ],
+                "reset_tree": [
+                    {"subsystem": "SUB", "rst_name": "rst_ch_apb_n", "rst_src": "por_rst_n", "sync_clk": "osc_ch", "rst_mode": "SYNC", "export_port": True},
+                    {"subsystem": "SUB", "rst_name": "rst_fast_n", "rst_src": "rst_parent_n", "sync_clk": "clk_ch_fast",
+                     "rst_mode": "CBC_ASYNC", "sw_rst": "SW_REL", "export_port": True},
+                ],
+            }), encoding="utf-8")
+            with self.assertRaisesRegex(SpecValidationError, "Cross-CRG Warm-Reset GF_MUX Deadlock.*r201_pt\\.rst_parent_n"):
+                stitch_soc_crgs([analyze_crg(load_crg_spec(p_r201_pt)), analyze_crg(load_crg_spec(p_r201_ch))])
+
+            # R2-02: Cross-CRG boot deadlock when ONLY reset crosses CRG boundary (local clock CBC -> upstream SW_HOLD)
+            p_r202_ch = t / "r202_ch.yaml"
+            p_r202_ch.write_text(dump_yaml({
+                "config": {
+                    "module_name": "r202_ch", "crg_role": "SUBSYS", "subsys_name": "SUB",
+                    "apb_base_addr": "0x1000", "apb_clk_name": "clk_ch_fast", "apb_rst_name": "rst_ch_apb_n", "por_rst_name": "por_rst_n",
+                },
+                "clk_sources": [
+                    {"name": "osc_ch", "src_type": "OSC", "freq_mhz_max": 100, "async_group": "g1"},
+                    {"name": "aux_ch", "src_type": "OSC", "freq_mhz_max": 50, "async_group": "g2"},
+                ],
+                "rst_sources": [
+                    {"name": "por_rst_n", "src_type": "POR", "active_low": True},
+                    {"name": "rst_parent_n", "src_type": "TOP_IN", "active_low": True, "from_crg": "r201_pt"},
+                ],
+                "clock_tree": [
+                    {"subsystem": "SUB", "clk_name": "clk_ch_fast", "clk_src": "osc_ch", "icg_mode": "SW_ON", "export_port": True},
+                    {"subsystem": "SUB", "clk_name": "clk_ch_mux", "clk_src": "clk_ch_fast,aux_ch", "mux_type": "GF_MUX", "export_port": True},
+                ],
+                "reset_tree": [
+                    {"subsystem": "SUB", "rst_name": "rst_ch_apb_n", "rst_src": "por_rst_n", "sync_clk": "osc_ch", "rst_mode": "SYNC", "export_port": True},
+                    {"subsystem": "SUB", "rst_name": "rst_fast_n", "rst_src": "rst_parent_n", "sync_clk": "clk_ch_fast",
+                     "rst_mode": "CBC_ASYNC", "sw_rst": "SW_REL", "export_port": True},
+                ],
+            }), encoding="utf-8")
+            with self.assertRaisesRegex(SpecValidationError, "Cross-CRG (CSR )?Boot Deadlock.*r201_pt\\.rst_parent_n"):
+                stitch_soc_crgs([analyze_crg(load_crg_spec(p_r201_pt)), analyze_crg(load_crg_spec(p_r202_ch))])
+
+            # R2-03: Boolean formula cell missing/empty/whitespace <v> must raise ValueError; 0/1 parse cleanly
+            wb_src = ROOT / "examples/top_crg.xlsx"
+            wb_ro = openpyxl.load_workbook(wb_src, read_only=True, data_only=True)
+            ws_ro = wb_ro["1_Overview"]
+            en_row = next(r_i for r_i, row in enumerate(ws_ro.iter_rows(values_only=True), 1) if row and str(row[0] or "").strip() == "enable_clk_en_status")
+            wb_ro.close()
+            ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+            ET.register_namespace("", ns)
+            with zipfile.ZipFile(wb_src, "r") as zin:
+                files = {n: zin.read(n) for n in zin.namelist()}
+            for mode, inner_xml, expect_err in (
+                ("missing_v", "<f>1=1</f>", True),
+                ("empty_v", "<f>1=1</f><v/>", True),
+                ("ws_v", "<f>1=1</f><v> </v>", True),
+                ("val_0", "<f>1=0</f><v>0</v>", False),
+                ("val_1", "<f>1=1</f><v>1</v>", False),
+            ):
+                xml = ET.fromstring(files["xl/worksheets/sheet1.xml"])
+                cell = xml.find(f".//{{{ns}}}c[@r='B{en_row}']")
+                cell.clear()
+                cell.attrib.update(r=f"B{en_row}", t="b")
+                for child in ET.fromstring(f"<r xmlns='{ns}'>{inner_xml}</r>"):
+                    cell.append(child)
+                out_x = t / f"r203_{mode}.xlsx"
+                with zipfile.ZipFile(out_x, "w") as zout:
+                    for k, v in files.items():
+                        zout.writestr(k, ET.tostring(xml, encoding="utf-8") if k == "xl/worksheets/sheet1.xml" else v)
+                if expect_err:
+                    with self.assertRaisesRegex(ValueError, rf"1_Overview.*B{en_row}"):
+                        load_crg_spec(out_x)
+                else:
+                    sp = load_crg_spec(out_x)
+                    self.assertEqual(sp.config.enable_clk_en_status, mode == "val_1")
+
+            # R2-04: External macro pin in shared list / ${_cdc_outer} must be checked (no any() short-circuit)
+            cpu_y = load_yaml((ROOT / "examples/hierarchical/subsys_cpu_crg.yaml").read_text(encoding="utf-8"))
+            npu_y = load_yaml((ROOT / "examples/hierarchical/subsys_npu_crg.yaml").read_text(encoding="utf-8"))
+            cpu_y["config"]["apb_base_addr"] = "0x0"
+            npu_y["config"]["apb_base_addr"] = "0x1000"
+            for s in cpu_y["clk_sources"]:
+                if s["name"] == "clk_sys_root":
+                    s["source_pin"] = "u_top_pll/OUT"
+            for s in npu_y["clk_sources"]:
+                if s["name"] == "osc_24m_buf":
+                    s["source_pin"] = "u_osc/OUT"
+            pc, pn = t / "r204_cpu.yaml", t / "r204_npu.yaml"
+            pc.write_text(dump_yaml(cpu_y), encoding="utf-8")
+            pn.write_text(dump_yaml(npu_y), encoding="utf-8")
+            out_204 = t / "out_204"
+            self.assertEqual(main([str(pc), str(pn), "-o", str(out_204), "--run-peakrdl"]), 0)
+            if verilator:
+                with self.assertRaisesRegex(ValueError, "missing external_source_pins"):
+                    verify_artifacts.verify(out_204, external_pins={"u_unrelated/clk"})
+                verify_artifacts.verify(out_204, external_pins={"u_top_pll/OUT", "u_osc/OUT"})
+                vc_204 = next((out_204 / "cpu_subsys_crg_overview/sdc").glob("*_vc_cdc.sdc"))
+                vc_orig = vc_204.read_text(encoding="utf-8")
+                self.assertIn("u_top_pll/OUT", vc_orig)
+                vc_204.write_text(vc_orig.replace("u_top_pll/OUT", "u_top_pll/TYPO"), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "u_top_pll/TYPO"):
+                    verify_artifacts.verify(out_204, external_pins={"u_top_pll/OUT", "u_osc/OUT"})
+
+            # R2-05: CTS verifier checks script's own _CRG_DEFAULT_HIER against IR
+            if verilator:
+                out_205 = t / "out_205"
+                self.assertEqual(main([str(ROOT / "examples/hierarchical/top_crg.yaml"), "--run-peakrdl", "-o", str(out_205)]), 0)
+                cts_205 = out_205 / "soc_overview/constraints/soc_full_cts_innovus.tcl"
+                cts_orig = cts_205.read_text(encoding="utf-8")
+                cts_bad, n_sub = re.subn(
+                    r'(set\s+_CRG_DEFAULT_HIER\(cpu_cluster1\)\s+")[^"]+(")',
+                    r'\1u_cpu_sub/u_cluster0/u_cpu_crg\2',
+                    cts_orig,
+                )
+                self.assertEqual(n_sub, 1, "Expected _CRG_DEFAULT_HIER(cpu_cluster1) in CTS script")
+                cts_205.write_text(cts_bad, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "_CRG_DEFAULT_HIER\\(cpu_cluster1\\)"):
+                    verify_artifacts.verify(out_205)
+
+    def test_r3_2026_12_22_regressions(self):
+        """Lock down R3-01..R3-06 fixes."""
+        import shutil
+        import subprocess
+        import verify_artifacts
+        from crg_gen import main
+        from crg_tool.graph import analyze_crg
+        from crg_tool.soc_stitch import stitch_soc_crgs
+        from crg_tool.schema import SpecValidationError, load_crg_spec
+        from crg_tool.yaml_io import dump_yaml, load_yaml
+
+        def _make_r301_pair(t: Path, mode: str, *, parent_sw: str = "SW_HOLD", parent_sub: str = "SYS"):
+            """Build parent+child specs for clock_only / rst_only / both cross-CRG warm-reset tests."""
+            if mode == "clock_only":
+                parent = {
+                    "schema_version": "2.0",
+                    "config": {
+                        "module_name": "p_r301", "crg_role": "TOP", "subsys_name": "SYS",
+                        "apb_base_addr": "0x0", "apb_clk_name": "clk_ref",
+                        "apb_rst_name": "rst_warm_n", "por_rst_name": "por_rst_n",
+                    },
+                    "clk_sources": [
+                        {"name": "clk_ref", "src_type": "OSC", "freq_mhz_max": 24, "async_group": "dom_ref"},
+                        {"name": "clk_fast_src", "src_type": "OSC", "freq_mhz_max": 200, "async_group": "dom_fast"},
+                    ],
+                    "clock_tree": [
+                        {"subsystem": "SYS", "clk_name": "clk_fast", "clk_src": "clk_fast_src", "icg_mode": "SW_ON", "export_port": True},
+                    ],
+                    "rst_sources": [
+                        {"name": "por_rst_n", "src_type": "POR", "active_low": True},
+                        {"name": "rst_warm_n", "src_type": "EXT", "active_low": True},
+                    ],
+                    "reset_tree": [
+                        {"subsystem": parent_sub, "rst_name": "rst_parent_n", "rst_src": "por_rst_n",
+                         "rst_mode": "SYNC", "sync_clk": "clk_ref", "sw_rst": parent_sw, "export_port": True},
+                        {"subsystem": "SYS", "rst_name": "rst_fast_n", "rst_src": "rst_parent_n",
+                         "rst_mode": "CBC_ASYNC", "sync_clk": "clk_fast", "sw_rst": "SW_REL", "export_port": True},
+                    ],
+                    "sub_crgs": [{"mount_id": "sub", "spec_file": "c_r301.yaml", "hier_path": "u_sub"}],
+                }
+                child = {
+                    "schema_version": "2.0",
+                    "config": {
+                        "module_name": "c_r301", "crg_role": "SUBSYS", "subsys_name": "SUB",
+                        "apb_base_addr": "0x1000", "apb_clk_name": "clk_ref",
+                        "apb_rst_name": "por_rst_n", "por_rst_name": "por_rst_n",
+                    },
+                    "clk_sources": [
+                        {"name": "clk_ref", "src_type": "TOP_IN", "from_crg": "p_r301", "src_signal": "clk_ref", "freq_mhz_max": 24, "async_group": "dom_ref"},
+                        {"name": "clk_fast", "src_type": "TOP_IN", "from_crg": "p_r301", "src_signal": "clk_fast", "freq_mhz_max": 200, "async_group": "dom_fast"},
+                    ],
+                    "clock_tree": [
+                        {"subsystem": "SUB", "clk_name": "clk_mux", "clk_src": "clk_ref,clk_fast", "mux_type": "GF_MUX", "export_port": True},
+                    ],
+                    "rst_sources": [
+                        {"name": "por_rst_n", "src_type": "POR", "active_low": True},
+                    ],
+                    "reset_tree": [],
+                }
+            else:
+                parent_clk_export = mode == "both"
+                parent = {
+                    "schema_version": "2.0",
+                    "config": {
+                        "module_name": "p_r301", "crg_role": "TOP", "subsys_name": "SYS",
+                        "apb_base_addr": "0x0", "apb_clk_name": "clk_ref",
+                        "apb_rst_name": "rst_warm_n", "por_rst_name": "por_rst_n",
+                    },
+                    "clk_sources": [
+                        {"name": "clk_ref", "src_type": "OSC", "freq_mhz_max": 24, "async_group": "dom_ref"},
+                        *([{"name": "clk_fast_src", "src_type": "OSC", "freq_mhz_max": 200, "async_group": "dom_fast"}] if parent_clk_export else []),
+                    ],
+                    "clock_tree": (
+                        [{"subsystem": "SYS", "clk_name": "clk_fast", "clk_src": "clk_fast_src", "export_port": True}]
+                        if parent_clk_export else []
+                    ),
+                    "rst_sources": [
+                        {"name": "por_rst_n", "src_type": "POR", "active_low": True},
+                        {"name": "rst_warm_n", "src_type": "EXT", "active_low": True},
+                    ],
+                    "reset_tree": [
+                        {"subsystem": parent_sub, "rst_name": "rst_parent_n", "rst_src": "por_rst_n",
+                         "rst_mode": "SYNC", "sync_clk": "clk_ref", "sw_rst": parent_sw, "export_port": True},
+                    ],
+                    "sub_crgs": [{"mount_id": "sub", "spec_file": "c_r301.yaml", "hier_path": "u_sub"}],
+                }
+                child = {
+                    "schema_version": "2.0",
+                    "config": {
+                        "module_name": "c_r301", "crg_role": "SUBSYS", "subsys_name": "SUB",
+                        "apb_base_addr": "0x1000", "apb_clk_name": "clk_ref",
+                        "apb_rst_name": "por_rst_n", "por_rst_name": "por_rst_n",
+                    },
+                    "clk_sources": [
+                        {"name": "clk_ref", "src_type": "TOP_IN", "from_crg": "p_r301", "src_signal": "clk_ref", "freq_mhz_max": 24, "async_group": "dom_ref"},
+                        (
+                            {"name": "clk_fast", "src_type": "TOP_IN", "from_crg": "p_r301", "src_signal": "clk_fast", "freq_mhz_max": 200, "async_group": "dom_fast"}
+                            if parent_clk_export else
+                            {"name": "clk_fast_loc", "src_type": "OSC", "freq_mhz_max": 200, "async_group": "dom_fast"}
+                        ),
+                    ],
+                    "clock_tree": [
+                        (
+                            {"subsystem": "SUB", "clk_name": "clk_fast_g", "clk_src": "clk_fast", "icg_mode": "SW_ON", "export_port": True}
+                            if parent_clk_export else
+                            {"subsystem": "SUB", "clk_name": "clk_fast_g", "clk_src": "clk_fast_loc", "icg_mode": "SW_ON", "export_port": True}
+                        ),
+                        {"subsystem": "SUB", "clk_name": "clk_mux", "clk_src": "clk_ref,clk_fast_g", "mux_type": "GF_MUX", "export_port": True},
+                    ],
+                    "rst_sources": [
+                        {"name": "por_rst_n", "src_type": "POR", "active_low": True},
+                        {"name": "rst_parent_n", "src_type": "TOP_IN", "from_crg": "p_r301", "src_signal": "rst_parent_n", "active_low": True},
+                    ],
+                    "reset_tree": [
+                        {"subsystem": "SUB", "rst_name": "rst_fast_n", "rst_src": "rst_parent_n",
+                         "rst_mode": "CBC_ASYNC", "sync_clk": "clk_fast_g", "sw_rst": "SW_REL", "export_port": True},
+                    ],
+                }
+            d = t / f"r301_{mode}_{parent_sw}_{parent_sub}"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "p_r301.yaml").write_text(dump_yaml(parent), encoding="utf-8")
+            (d / "c_r301.yaml").write_text(dump_yaml(child), encoding="utf-8")
+            return d
+
+        verilator = shutil.which("verilator") is not None
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+
+            # R3-01: clock_only, rst_only, both must fail; SW_REL and AON cold controls must pass
+            for mode in ("clock_only", "rst_only", "both"):
+                d_bad = _make_r301_pair(t, mode, parent_sw="SW_HOLD", parent_sub="SYS")
+                with self.assertRaisesRegex(SpecValidationError, "Cross-CRG Warm-Reset GF_MUX Deadlock"):
+                    stitch_soc_crgs([analyze_crg(load_crg_spec(d_bad / "p_r301.yaml")),
+                                     analyze_crg(load_crg_spec(d_bad / "c_r301.yaml"))])
+            for kw in ({"parent_sw": "SW_REL", "parent_sub": "SYS"}, {"parent_sw": "SW_HOLD", "parent_sub": "AON"}):
+                d_ok = _make_r301_pair(t, "clock_only", **kw)
+                stitch_soc_crgs([analyze_crg(load_crg_spec(d_ok / "p_r301.yaml")),
+                                 analyze_crg(load_crg_spec(d_ok / "c_r301.yaml"))])
+
+            # R3-02: partial stitch external_port_aliases (no slash)
+            cpu_y = load_yaml((ROOT / "examples/hierarchical/subsys_cpu_crg.yaml").read_text(encoding="utf-8"))
+            npu_y = load_yaml((ROOT / "examples/hierarchical/subsys_npu_crg.yaml").read_text(encoding="utf-8"))
+            cpu_y["config"]["apb_base_addr"] = "0x0"
+            npu_y["config"]["apb_base_addr"] = "0x1000"
+            for s in cpu_y["clk_sources"]:
+                if s["name"] == "clk_sys_root":
+                    s["source_pin"] = "board_sys_clk"
+            cpu_302 = t / "r302_cpu.yaml"
+            npu_302 = t / "r302_npu.yaml"
+            cpu_302.write_text(dump_yaml(cpu_y), encoding="utf-8")
+            npu_302.write_text(dump_yaml(npu_y), encoding="utf-8")
+            out_302 = t / "out_302"
+            self.assertEqual(main([str(cpu_302), str(npu_302), "--run-peakrdl", "-o", str(out_302)]), 0)
+            ov_ir_302 = load_yaml((out_302 / "cpu_subsys_crg_overview/docs/cpu_subsys_crg_ir.yaml").read_text(encoding="utf-8"))
+            self.assertTrue(any(a["alias"] == "board_sys_clk" for a in ov_ir_302.get("external_port_aliases", [])))
+            if verilator:
+                verify_artifacts.verify(out_302)
+                vc_302 = next((out_302 / "cpu_subsys_crg_overview/sdc").glob("*_vc_cdc.sdc"))
+                vc_orig = vc_302.read_text(encoding="utf-8")
+                self.assertIn("board_sys_clk", vc_orig)
+                vc_302.write_text(vc_orig.replace("board_sys_clk", "board_sys_clk_TYPO"), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "board_sys_clk_TYPO"):
+                    verify_artifacts.verify(out_302)
+
+            # R3-03: missing block IR & --tool none must still enforce external_source_pins
+            cpu_y3 = load_yaml((ROOT / "examples/hierarchical/subsys_cpu_crg.yaml").read_text(encoding="utf-8"))
+            npu_y3 = load_yaml((ROOT / "examples/hierarchical/subsys_npu_crg.yaml").read_text(encoding="utf-8"))
+            cpu_y3["config"]["apb_base_addr"] = "0x0"
+            npu_y3["config"]["apb_base_addr"] = "0x1000"
+            for s in npu_y3["clk_sources"]:
+                if s["name"] == "osc_24m_buf":
+                    s["source_pin"] = "u_osc/OUT"
+            cpu_303 = t / "r303_cpu.yaml"
+            npu_303 = t / "r303_npu.yaml"
+            cpu_303.write_text(dump_yaml(cpu_y3), encoding="utf-8")
+            npu_303.write_text(dump_yaml(npu_y3), encoding="utf-8")
+            out_303 = t / "out_303"
+            self.assertEqual(main([str(cpu_303), str(npu_303), "--run-peakrdl", "-o", str(out_303)]), 0)
+            npu_ir_p = out_303 / "npu_subsys_crg/docs/npu_subsys_crg_ir.yaml"
+            npu_ir_bak = npu_ir_p.read_text(encoding="utf-8")
+            npu_ir_p.unlink()
+            with self.assertRaisesRegex(ValueError, "missing block IR.*npu_subsys_crg"):
+                verify_artifacts.verify(out_303, tool="none", external_pins=set())
+            npu_ir_p.write_text(npu_ir_bak, encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "u_osc/OUT"):
+                verify_artifacts.verify(out_303, tool="none", external_pins=set())
+            verify_artifacts.verify(out_303, tool="none", external_pins={"u_osc/OUT"})
+
+            # R3-04: missing _CRG_DEFAULT_HIER in dft_nonscan / dont_touch must fail
+            if verilator:
+                out_304 = t / "out_304"
+                self.assertEqual(main([str(ROOT / "examples/hierarchical/top_crg.yaml"), "--run-peakrdl", "-o", str(out_304)]), 0)
+                for fname in ("soc_full_dft_nonscan.tcl", "soc_full_dont_touch.tcl"):
+                    fp = out_304 / "soc_overview/constraints" / fname
+                    orig = fp.read_text(encoding="utf-8")
+                    bad, n_del = re.subn(r'^set\s+_CRG_DEFAULT_HIER\(cpu_cluster1\).*\n', '', orig, flags=re.M)
+                    self.assertEqual(n_del, 1, f"Expected _CRG_DEFAULT_HIER(cpu_cluster1) in {fname}")
+                    fp.write_text(bad, encoding="utf-8")
+                    try:
+                        with self.assertRaisesRegex(ValueError, rf"{re.escape(fname)}:\d+:.*cpu_cluster1"):
+                            verify_artifacts.verify(out_304)
+                    finally:
+                        fp.write_text(orig, encoding="utf-8")
+
+            # R3-05: provenance.applied_hier for standalone --hier runs + crg_diff clean
+            if verilator:
+                out_def = t / "r305_def"
+                out_u = t / "r305_u"
+                out_c = t / "r305_c"
+                cpu_xlsx = str(ROOT / "examples/subsys_cpu_crg.xlsx")
+                self.assertEqual(main([cpu_xlsx, "--run-peakrdl", "-o", str(out_def)]), 0)
+                self.assertEqual(main([cpu_xlsx, "--hier", "u_cpu_crg", "--run-peakrdl", "-o", str(out_u)]), 0)
+                self.assertEqual(main([cpu_xlsx, "--hier", "chip/inst1", "--run-peakrdl", "-o", str(out_c)]), 0)
+                verify_artifacts.verify(out_def)
+                verify_artifacts.verify(out_u)
+                verify_artifacts.verify(out_c)
+                ir_def = out_def / "docs/cpu_subsys_crg_ir.yaml"
+                ir_c = out_c / "docs/cpu_subsys_crg_ir.yaml"
+                self.assertEqual(load_yaml(ir_c.read_text(encoding="utf-8"))["provenance"]["applied_hier"], "chip/inst1")
+                diff_run = subprocess.run(
+                    [sys.executable, str(ROOT / "tools/crg_diff.py"), "--fail-on-breaking", str(ir_def), str(ir_c)],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(diff_run.returncode, 0, diff_run.stdout + diff_run.stderr)
+
+            # R3-06: block-level external_source_pins with --legacy-sdc
+            if verilator:
+                cpu_y6 = load_yaml((ROOT / "examples/hierarchical/subsys_cpu_crg.yaml").read_text(encoding="utf-8"))
+                npu_y6 = load_yaml((ROOT / "examples/hierarchical/subsys_npu_crg.yaml").read_text(encoding="utf-8"))
+                cpu_y6["config"]["apb_base_addr"] = "0x0"
+                npu_y6["config"]["apb_base_addr"] = "0x1000"
+                for s in cpu_y6["clk_sources"]:
+                    if s["name"] == "clk_sys_root":
+                        s["source_pin"] = "u_top_pll/OUT"
+                cpu_306 = t / "r306_cpu.yaml"
+                npu_306 = t / "r306_npu.yaml"
+                cpu_306.write_text(dump_yaml(cpu_y6), encoding="utf-8")
+                npu_306.write_text(dump_yaml(npu_y6), encoding="utf-8")
+                out_306 = t / "out_306"
+                self.assertEqual(main([str(cpu_306), str(npu_306), "--legacy-sdc", "--run-peakrdl", "-o", str(out_306)]), 0)
+                verify_artifacts.verify(out_306, external_pins={"u_top_pll/OUT"})
+                with self.assertRaisesRegex(ValueError, "u_top_pll/OUT"):
+                    verify_artifacts.verify(out_306, external_pins=set())
+                func_306 = out_306 / "cpu_subsys_crg/sdc/cpu_subsys_crg_func.sdc"
+                func_orig = func_306.read_text(encoding="utf-8")
+                self.assertIn("u_top_pll/OUT", func_orig)
+                func_306.write_text(func_orig.replace("u_top_pll/OUT", "u_top_pll/TYPO"), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "u_top_pll/TYPO"):
+                    verify_artifacts.verify(out_306, external_pins={"u_top_pll/OUT"})
+
+    def test_r5_2026_12_22_regressions(self):
+        """Lock down R5-01..R5-06 fixes."""
+        import shutil
+        import subprocess
+        import verify_artifacts
+        from crg_gen import main
+        from crg_tool.yaml_io import dump_yaml, load_yaml
+
+        verilator = shutil.which("verilator") is not None
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+
+            # R5-01: shared external root clock `internal` flag & target order independent of module name
+            def _run_r501(npu_mod: str) -> tuple[dict, str]:
+                cpu_y = load_yaml((ROOT / "examples/hierarchical/subsys_cpu_crg.yaml").read_text(encoding="utf-8"))
+                npu_y = load_yaml((ROOT / "examples/hierarchical/subsys_npu_crg.yaml").read_text(encoding="utf-8"))
+                cpu_y["config"]["apb_base_addr"] = "0x0"
+                npu_y["config"]["apb_base_addr"] = "0x1000"
+                npu_y["config"]["module_name"] = npu_mod
+                for s in npu_y["clk_sources"]:
+                    if s["name"] == "osc_24m_buf":
+                        s["source_pin"] = "u_osc/OUT"
+                p_cpu = t / f"r501_{npu_mod}_cpu.yaml"
+                p_npu = t / f"r501_{npu_mod}_npu.yaml"
+                p_cpu.write_text(dump_yaml(cpu_y), encoding="utf-8")
+                p_npu.write_text(dump_yaml(npu_y), encoding="utf-8")
+                out = t / f"out_r501_{npu_mod}"
+                self.assertEqual(main([str(p_cpu), str(p_npu), "--run-peakrdl", "-o", str(out)]), 0)
+                ov_sdc = (out / "cpu_subsys_crg_overview/sdc/cpu_subsys_crg.sdc").read_text(encoding="utf-8")
+                ov_man = load_yaml((out / "cpu_subsys_crg_overview/sdc/cpu_subsys_crg_sdc_manifest.yaml").read_text(encoding="utf-8"))
+                return ov_man, ov_sdc
+
+            man_a, sdc_a = _run_r501("npu_subsys_crg")
+            man_b, sdc_b = _run_r501("a_npu_subsys_crg")
+            for man in (man_a, man_b):
+                osc_entries = [c for c in man["clock_inputs"] if c["port"] == "osc_24m_buf"]
+                self.assertEqual(len(osc_entries), 1)
+                self.assertFalse(osc_entries[0].get("internal", False))
+            self.assertIn('[get_pins [list "u_cpu_crg/osc_24m_buf" "u_osc/OUT"]]', sdc_a)
+            self.assertIn('[get_pins [list "u_cpu_crg/osc_24m_buf" "u_osc/OUT"]]', sdc_b)
+            if shutil.which("tclsh"):
+                for lbl, sdc_txt in (("npu_subsys_crg", sdc_a), ("a_npu_subsys_crg", sdc_b)):
+                    sdc_p = t / f"r501_{lbl}.sdc"
+                    sdc_p.write_text(sdc_txt, encoding="utf-8")
+                    drv_p = t / f"r501_{lbl}_drv.tcl"
+                    drv_p.write_text(
+                        "set CRG_HIER u_top\n"
+                        "array set CRG_IN_CLKS {clk_sys_div2 c2 clk_sys_div4 c4 clk_sys_root cr}\n"
+                        "array set CRG_IN_PERIOD {clk_sys_div2 1.6 clk_sys_div4 3.3 clk_sys_root 0.8}\n"
+                        "proc get_ports {args} { return $args }\n"
+                        "proc get_pins {args} { return $args }\n"
+                        "proc get_cells {args} { return {} }\n"
+                        "proc sizeof_collection {x} { return 0 }\n"
+                        "proc create_clock {args} {}\n"
+                        "proc create_generated_clock {args} {}\n"
+                        "proc set_clock_groups {args} {}\n"
+                        "proc set_false_path {args} {}\n"
+                        "proc set_max_delay {args} {}\n"
+                        "proc set_multicycle_path {args} {}\n"
+                        "proc set_case_analysis {args} {}\n"
+                        "proc set_clock_sense {args} {}\n"
+                        "proc set_sense {args} {}\n"
+                        f"source {{{sdc_p}}}\n",
+                        encoding="utf-8",
+                    )
+                    run = subprocess.run(["tclsh", str(drv_p)], text=True, capture_output=True, check=False)
+                    self.assertNotEqual(run.returncode, 0, f"{lbl}: expected missing CRG_IN_CLKS(osc_24m_buf) error")
+                    self.assertIn("osc_24m_buf", run.stderr + run.stdout)
+
+            # R5-02: per-clock external macro pin binding check in full hierarchical SoC
+            if verilator:
+                hier_dir = t / "r502_hier"
+                shutil.copytree(ROOT / "examples/hierarchical", hier_dir)
+                cpu_h = load_yaml((hier_dir / "subsys_cpu_crg.yaml").read_text(encoding="utf-8"))
+                for s in cpu_h["clk_sources"]:
+                    if s["name"] == "pll_cpu":
+                        s["source_pin"] = "u_pll/OUT"
+                (hier_dir / "subsys_cpu_crg.yaml").write_text(dump_yaml(cpu_h), encoding="utf-8")
+                out_502 = t / "out_502"
+                self.assertEqual(main([str(hier_dir / "top_crg.yaml"), "--run-peakrdl", "-o", str(out_502)]), 0)
+                ext_502 = {"u_pll/OUT", "u_cpu_sub/u_cluster0/u_pll/OUT", "u_cpu_sub/u_cluster1/u_pll/OUT"}
+                verify_artifacts.verify(out_502, external_pins=ext_502)
+                sdc_502 = out_502 / "soc_overview/sdc/soc_full.sdc"
+                orig_502 = sdc_502.read_text(encoding="utf-8")
+                self.assertIn("u_cpu_sub/u_cluster1/u_pll/OUT", orig_502)
+                sdc_502.write_text(
+                    orig_502.replace("u_cpu_sub/u_cluster1/u_pll/OUT", "u_cpu_sub/u_cluster0/u_pll/OUT"),
+                    encoding="utf-8",
+                )
+                with self.assertRaisesRegex(ValueError, "unauthorized external macro pin"):
+                    verify_artifacts.verify(out_502, external_pins=ext_502)
+
+            # R5-03 & R5-04: set _src_* validation, CDC root clock completeness, and read_sdc forms
+            if verilator:
+                cpu_y3 = load_yaml((ROOT / "examples/hierarchical/subsys_cpu_crg.yaml").read_text(encoding="utf-8"))
+                npu_y3 = load_yaml((ROOT / "examples/hierarchical/subsys_npu_crg.yaml").read_text(encoding="utf-8"))
+                cpu_y3["config"]["apb_base_addr"] = "0x0"
+                npu_y3["config"]["apb_base_addr"] = "0x1000"
+                for s in cpu_y3["clk_sources"]:
+                    if s["name"] == "clk_sys_root":
+                        s["source_pin"] = "u_top_pll/OUT"
+                p_cpu3 = t / "r503_cpu.yaml"
+                p_npu3 = t / "r503_npu.yaml"
+                p_cpu3.write_text(dump_yaml(cpu_y3), encoding="utf-8")
+                p_npu3.write_text(dump_yaml(npu_y3), encoding="utf-8")
+                out_503 = t / "out_503"
+                self.assertEqual(main([str(p_cpu3), str(p_npu3), "--run-peakrdl", "-o", str(out_503)]), 0)
+                verify_artifacts.verify(out_503, external_pins={"u_top_pll/OUT"})
+
+                vc_sdc = out_503 / "cpu_subsys_crg/sdc/cpu_subsys_crg_vc_cdc.sdc"
+                vc_orig = vc_sdc.read_text(encoding="utf-8")
+                # R5-03 (1): unknown var ${_cdc_blx} + typo pin
+                self.assertIn("${_cdc_blk}u_top_pll/OUT", vc_orig)
+                vc_sdc.write_text(vc_orig.replace("${_cdc_blk}u_top_pll/OUT", "${_cdc_blx}u_top_pll/TYPO"), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "_cdc_blx.*no such variable"):
+                    verify_artifacts.verify(out_503, external_pins={"u_top_pll/OUT"})
+                # R5-03 (2): bad port in standalone branch
+                vc_sdc.write_text(vc_orig.replace("get_ports clk_sys_root", "get_ports bad_root"), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "bad_root"):
+                    verify_artifacts.verify(out_503, external_pins={"u_top_pll/OUT"})
+                # R5-04 (1): truncated vc_cdc.sdc missing root clocks
+                vc_sdc.write_text('set _hp ""\n', encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "missing expected root clock"):
+                    verify_artifacts.verify(out_503, external_pins={"u_top_pll/OUT"})
+                vc_sdc.write_text(vc_orig, encoding="utf-8")
+                # R5-04 (2): quoted TYPO.sdc in vc_cdc.tcl
+                vc_tcl = out_503 / "cpu_subsys_crg/constraints/cpu_subsys_crg_vc_cdc.tcl"
+                tcl_orig = vc_tcl.read_text(encoding="utf-8")
+                self.assertIn("{cpu_subsys_crg_vc_cdc.sdc}", tcl_orig)
+                vc_tcl.write_text(tcl_orig.replace("{cpu_subsys_crg_vc_cdc.sdc}", '"TYPO.sdc"'), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "TYPO\\.sdc"):
+                    verify_artifacts.verify(out_503, external_pins={"u_top_pll/OUT"})
+
+            # R5-05: multi-port alias list [get_ports [list cpu_ref_ext npu_ref_ext]]
+            if verilator:
+                cpu_y5 = load_yaml((ROOT / "examples/hierarchical/subsys_cpu_crg.yaml").read_text(encoding="utf-8"))
+                npu_y5 = load_yaml((ROOT / "examples/hierarchical/subsys_npu_crg.yaml").read_text(encoding="utf-8"))
+                cpu_y5["config"]["apb_base_addr"] = "0x0"
+                npu_y5["config"]["apb_base_addr"] = "0x1000"
+                for s in cpu_y5["clk_sources"]:
+                    if s["name"] == "osc_24m_buf":
+                        s["source_pin"] = "cpu_ref_ext"
+                for s in npu_y5["clk_sources"]:
+                    if s["name"] == "osc_24m_buf":
+                        s["source_pin"] = "npu_ref_ext"
+                p_cpu5 = t / "r505_cpu.yaml"
+                p_npu5 = t / "r505_npu.yaml"
+                p_cpu5.write_text(dump_yaml(cpu_y5), encoding="utf-8")
+                p_npu5.write_text(dump_yaml(npu_y5), encoding="utf-8")
+                out_505 = t / "out_505"
+                self.assertEqual(main([str(p_cpu5), str(p_npu5), "--run-peakrdl", "-o", str(out_505)]), 0)
+                verify_artifacts.verify(out_505)
+                ov_vc5 = out_505 / "cpu_subsys_crg_overview/sdc/cpu_subsys_crg_vc_cdc.sdc"
+                ov_vc5_orig = ov_vc5.read_text(encoding="utf-8")
+                self.assertIn("npu_ref_ext", ov_vc5_orig)
+                ov_vc5.write_text(ov_vc5_orig.replace("npu_ref_ext", "npu_ref_bad"), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "npu_ref_bad"):
+                    verify_artifacts.verify(out_505)
+
+            # R5-06: module named `*_overview` must not be confused with an overview directory
+            if verilator:
+                cpu_y6 = load_yaml((ROOT / "examples/hierarchical/subsys_cpu_crg.yaml").read_text(encoding="utf-8"))
+                npu_y6 = load_yaml((ROOT / "examples/hierarchical/subsys_npu_crg.yaml").read_text(encoding="utf-8"))
+                cpu_y6["config"]["apb_base_addr"] = "0x0"
+                npu_y6["config"]["apb_base_addr"] = "0x1000"
+                npu_y6["config"]["module_name"] = "npu_overview"
+                p_cpu6 = t / "r506_cpu.yaml"
+                p_npu6 = t / "r506_npu.yaml"
+                p_cpu6.write_text(dump_yaml(cpu_y6), encoding="utf-8")
+                p_npu6.write_text(dump_yaml(npu_y6), encoding="utf-8")
+                out_506 = t / "out_506"
+                self.assertEqual(main([str(p_cpu6), str(p_npu6), "--run-peakrdl", "-o", str(out_506)]), 0)
+                verify_artifacts.verify(out_506)
+                real_ov_ir = out_506 / "cpu_subsys_crg_overview/docs/cpu_subsys_crg_ir.yaml"
+                real_ov_ir.unlink()
+                with self.assertRaisesRegex(ValueError, "missing overview IR"):
+                    verify_artifacts.verify(out_506)
+
+    def test_r6_2026_12_23_regressions(self):
+        """Lock down R6-01..R6-03 fixes."""
+        import shutil
+        import subprocess
+        import verify_artifacts
+        from crg_gen import main
+        from crg_tool.graph import analyze_crg
+        from crg_tool.schema import SpecValidationError, load_crg_spec
+        from crg_tool.soc_stitch import stitch_soc_crgs
+        from crg_tool.yaml_io import dump_yaml, load_yaml
+
+        verilator = shutil.which("verilator") is not None
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+
+            # R6-01 (1): pll_sys.duty_cycle = 40 -> 0.3333 falling edge in all 4 SDCs
+            hier_40 = t / "hier_40"
+            shutil.copytree(ROOT / "examples/hierarchical", hier_40)
+            top_y40 = load_yaml((hier_40 / "top_crg.yaml").read_text(encoding="utf-8"))
+            for s in top_y40["clk_sources"]:
+                if s["name"] == "pll_sys":
+                    s["duty_cycle"] = 40
+            (hier_40 / "top_crg.yaml").write_text(dump_yaml(top_y40), encoding="utf-8")
+            out_40 = t / "out_40"
+            self.assertEqual(main([str(hier_40 / "top_crg.yaml"), "--run-peakrdl", "-o", str(out_40)]), 0)
+            for rel_sdc in (
+                "top_crg/sdc/top_crg.sdc",
+                "top_crg/sdc/top_crg_vc_cdc.sdc",
+                "soc_overview/sdc/soc_full_vc_cdc.sdc",
+                "soc_overview/sdc/soc_full.sdc",
+            ):
+                txt = (out_40 / rel_sdc).read_text(encoding="utf-8")
+                self.assertRegex(
+                    txt,
+                    r'create_clock\s+-name\s+(?:\$\{_pfx\})?pll_sys\s+.*-waveform\s+\{0\.0000\s+0\.3333\}',
+                    f"{rel_sdc}: expected pll_sys 40% duty waveform 0.3333",
+                )
+
+            # R6-01 (2): unmodified top_crg.yaml -> soc_full_sdc_manifest.yaml keeps pll_sys (not clk_sys_root)
+            out_orig = t / "out_orig"
+            self.assertEqual(main([str(ROOT / "examples/hierarchical/top_crg.yaml"), "--run-peakrdl", "-o", str(out_orig)]), 0)
+            soc_man = load_yaml((out_orig / "soc_overview/sdc/soc_full_sdc_manifest.yaml").read_text(encoding="utf-8"))
+            in_ports = [c["port"] for c in soc_man["clock_inputs"]]
+            self.assertIn("pll_sys", in_ports)
+            self.assertNotIn("clk_sys_root", in_ports)
+            for co in soc_man["clock_outputs"]:
+                if co["port"] == "clk_sys_root":
+                    self.assertNotIn("clk_sys_root", co["derived_from"])
+
+            # R6-01 (3): internal linked TOP_IN must keep parent `internal: true` even if renamed `aa_clk`
+            for rx_name in ("clk_fast", "aa_clk"):
+                d_r6 = t / f"r601_int_{rx_name}"
+                d_r6.mkdir(parents=True, exist_ok=True)
+                p_doc = {
+                    "schema_version": "2.0",
+                    "config": {
+                        "module_name": "p_r601", "crg_role": "TOP", "subsys_name": "SYS",
+                        "apb_base_addr": "0x0", "apb_clk_name": "refclk",
+                        "apb_rst_name": "por_rst_n", "por_rst_name": "por_rst_n",
+                    },
+                    "clk_sources": [
+                        {"name": "refclk", "src_type": "OSC", "freq_mhz_max": 24, "source_pin": "u_osc/OUT", "async_group": "dom_ref"},
+                    ],
+                    "clock_tree": [
+                        {"subsystem": "SYS", "clk_name": "clk_fast", "clk_src": "refclk", "icg_mode": "SW_ON", "export_port": True},
+                    ],
+                    "rst_sources": [{"name": "por_rst_n", "src_type": "POR", "active_low": True}],
+                    "reset_tree": [],
+                    "sub_crgs": [{"mount_id": "sub", "spec_file": "c_r601.yaml", "hier_path": "u_sub"}],
+                }
+                c_doc = {
+                    "schema_version": "2.0",
+                    "config": {
+                        "module_name": "c_r601", "crg_role": "SUBSYS", "subsys_name": "SUB",
+                        "apb_base_addr": "0x1000", "apb_clk_name": "refclk",
+                        "apb_rst_name": "por_rst_n", "por_rst_name": "por_rst_n",
+                    },
+                    "clk_sources": [
+                        {"name": "refclk", "src_type": "TOP_IN", "from_crg": "p_r601", "src_signal": "refclk", "freq_mhz_max": 24, "async_group": "dom_ref"},
+                        {"name": rx_name, "src_type": "TOP_IN", "from_crg": "p_r601", "src_signal": "clk_fast", "freq_mhz_max": 24, "async_group": "dom_ref"},
+                    ],
+                    "clock_tree": [
+                        {"subsystem": "SUB", "clk_name": "clk_sub", "clk_src": rx_name, "export_port": True},
+                    ],
+                    "rst_sources": [{"name": "por_rst_n", "src_type": "POR", "active_low": True}],
+                    "reset_tree": [],
+                }
+                (d_r6 / "p_r601.yaml").write_text(dump_yaml(p_doc), encoding="utf-8")
+                (d_r6 / "c_r601.yaml").write_text(dump_yaml(c_doc), encoding="utf-8")
+                out_r6 = t / f"out_r601_int_{rx_name}"
+                self.assertEqual(main([str(d_r6 / "p_r601.yaml"), "-o", str(out_r6)]), 0)
+                m_r6 = load_yaml((out_r6 / "soc_overview/sdc/soc_full_sdc_manifest.yaml").read_text(encoding="utf-8"))
+                by_p = {c["port"]: c for c in m_r6["clock_inputs"]}
+                self.assertTrue(by_p["refclk"].get("internal", False))
+                self.assertNotIn("clk_fast", by_p)
+                self.assertNotIn("aa_clk", by_p)
+
+            # R6-01 (4): partial stitch duty_cycle conflict across shared external TOP_IN -> SpecValidationError
+            cpu_dc = load_yaml((ROOT / "examples/hierarchical/subsys_cpu_crg.yaml").read_text(encoding="utf-8"))
+            npu_dc = load_yaml((ROOT / "examples/hierarchical/subsys_npu_crg.yaml").read_text(encoding="utf-8"))
+            cpu_dc["config"]["apb_base_addr"] = "0x0"
+            npu_dc["config"]["apb_base_addr"] = "0x1000"
+            for s in cpu_dc["clk_sources"]:
+                if s["name"] == "osc_24m_buf":
+                    s["duty_cycle"] = 40
+            for s in npu_dc["clk_sources"]:
+                if s["name"] == "osc_24m_buf":
+                    s["duty_cycle"] = 50
+            p_cdc = t / "r601_dc_cpu.yaml"
+            p_ndc = t / "r601_dc_npu.yaml"
+            p_cdc.write_text(dump_yaml(cpu_dc), encoding="utf-8")
+            p_ndc.write_text(dump_yaml(npu_dc), encoding="utf-8")
+            with self.assertRaisesRegex(SpecValidationError, "duty_cycle conflict"):
+                stitch_soc_crgs([analyze_crg(load_crg_spec(p_cdc)), analyze_crg(load_crg_spec(p_ndc))])
+
+            # R6-02: commenting out all create_generated_clock in vc_cdc.sdc must fail verify_artifacts
+            if verilator:
+                cpu_vc = out_orig / "cpu_subsys_crg/sdc/cpu_subsys_crg_vc_cdc.sdc"
+                cpu_vc_orig = cpu_vc.read_text(encoding="utf-8")
+                cpu_vc_bad = "\n".join(
+                    ("# " + ln if "create_generated_clock" in ln else ln)
+                    for ln in cpu_vc_orig.splitlines()
+                ) + "\n"
+                cpu_vc.write_text(cpu_vc_bad, encoding="utf-8")
+                try:
+                    with self.assertRaisesRegex(ValueError, "missing expected generated clock|undefined clock clk_cpu_bus_mux"):
+                        verify_artifacts.verify(out_orig)
+                finally:
+                    cpu_vc.write_text(cpu_vc_orig, encoding="utf-8")
+
+            # R6-03: crg_diff detects duty_cycle change & sdc_clock_inputs contract drift, ignores --hier
+            top_ir_50 = out_orig / "top_crg/docs/top_crg_ir.yaml"
+            top_ir_40 = out_40 / "top_crg/docs/top_crg_ir.yaml"
+            soc_ir_50 = out_orig / "soc_overview/docs/soc_full_ir.yaml"
+            soc_ir_40 = out_40 / "soc_overview/docs/soc_full_ir.yaml"
+            for old_p, new_p in ((top_ir_50, top_ir_40), (soc_ir_50, soc_ir_40)):
+                dr = subprocess.run(
+                    [sys.executable, str(ROOT / "tools/crg_diff.py"), "--fail-on-breaking", str(old_p), str(new_p)],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(dr.returncode, 1, dr.stdout + dr.stderr)
+                self.assertIn("duty_cycle", dr.stdout + dr.stderr)
+            # Simulated sdc_clock_inputs port rename / internal flip
+            soc_tamper = load_yaml(soc_ir_50.read_text(encoding="utf-8"))
+            for ci in soc_tamper["sdc_clock_inputs"]:
+                if ci["port"] == "pll_sys":
+                    ci["port"] = "clk_sys_root"
+            soc_ir_tamper = t / "soc_ir_tamper.yaml"
+            soc_ir_tamper.write_text(dump_yaml(soc_tamper), encoding="utf-8")
+            dr_t = subprocess.run(
+                [sys.executable, str(ROOT / "tools/crg_diff.py"), "--fail-on-breaking", str(soc_ir_50), str(soc_ir_tamper)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(dr_t.returncode, 1, dr_t.stdout + dr_t.stderr)
+            # --hier runtime change only -> return 0
+            out_h1 = t / "out_r603_h1"
+            out_h2 = t / "out_r603_h2"
+            self.assertEqual(main([str(ROOT / "examples/subsys_cpu_crg.xlsx"), "-o", str(out_h1)]), 0)
+            self.assertEqual(main([str(ROOT / "examples/subsys_cpu_crg.xlsx"), "--hier", "chip/inst1", "-o", str(out_h2)]), 0)
+            dr_h = subprocess.run(
+                [sys.executable, str(ROOT / "tools/crg_diff.py"), "--fail-on-breaking",
+                 str(out_h1 / "docs/cpu_subsys_crg_ir.yaml"), str(out_h2 / "docs/cpu_subsys_crg_ir.yaml")],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(dr_h.returncode, 0, dr_h.stdout + dr_h.stderr)

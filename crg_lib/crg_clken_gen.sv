@@ -141,7 +141,12 @@ module crg_clken_gen #(
     logic [DIV_W-1:0] next_cnt;
     logic             next_pulse;
 
+    logic [DIV_W-1:0] div_latched_q;
+    logic             div_cap_q;
+    logic             div_cap_en;
+
     assign upd_pending = (load_tgl_sync != ack_tgl_q);
+    assign div_cap_en  = upd_pending & (~div_cap_q);
     assign at_wrap     = (cnt_q >= (div_act_q - ONE_VAL));
 
     generate
@@ -156,10 +161,18 @@ module crg_clken_gen #(
         end
     endgenerate
 
+    always_ff @(posedge clk_in or negedge rst_sync_n) begin
+        if (!rst_sync_n) begin
+            div_latched_q <= DEF_DIV_VAL;
+        end else if (div_cap_en) begin
+            div_latched_q <= clamped_req;
+        end
+    end
+
     always_comb begin
         if (at_wrap) begin
-            next_cnt = '0;
-            next_div = upd_pending ? clamped_req : div_act_q;
+            next_cnt = DIV_W'(0);
+            next_div = div_cap_q ? div_latched_q : div_act_q;
         end else begin
             next_cnt = cnt_q + ONE_VAL;
             next_div = div_act_q;
@@ -168,7 +181,7 @@ module crg_clken_gen #(
         if (LEADING_EDGE) begin
             next_pulse = (next_cnt == (next_div - ONE_VAL));
         end else begin
-            next_pulse = (next_cnt == '0);
+            next_pulse = (next_cnt == DIV_W'(0));
         end
     end
 
@@ -179,14 +192,18 @@ module crg_clken_gen #(
     always_ff @(posedge clk_in or negedge rst_sync_n) begin
         if (!rst_sync_n) begin
             div_act_q   <= DEF_DIV_VAL;
-            cnt_q       <= '0;
+            cnt_q       <= DIV_W'(0);
+            div_cap_q   <= 1'b0;
             ack_tgl_q   <= 1'b0;
             clken_q     <= INIT_CLKEN;
             clk_en_stat <= DEFAULT_EN;
         end else begin
             div_act_q   <= next_div;
             cnt_q       <= next_cnt;
-            if (at_wrap && upd_pending) begin
+            if (div_cap_en) begin
+                div_cap_q <= 1'b1;
+            end else if (at_wrap && div_cap_q) begin
+                div_cap_q <= 1'b0;
                 ack_tgl_q <= load_tgl_sync;
             end
             clken_q     <= en_eff & next_pulse;

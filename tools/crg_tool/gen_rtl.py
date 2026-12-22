@@ -1886,8 +1886,15 @@ def _apb_reset_plan(crg: AnalyzedCrg) -> _ApbResetPlan:
                 if reg.cold_reset:
                     cold_targets.add(field.target_node)
     resync = warm and bool(targets - cold_targets)
+    has_warm_gf_mux = warm and any(
+        (not reg.cold_reset)
+        and field.kind == "MUX_SEL"
+        and crg.clk_nodes_map[field.target_node].cell_type == "GF_MUX"
+        for reg in crg.registers
+        for field in reg.fields
+    )
     warm_holds = _warm_gf_mux_hold_map(crg, warm)
-    por_sync = has_cold_csr_regs(crg) or resync or bool(cold_status) or bool(warm_holds) or not warm
+    por_sync = has_cold_csr_regs(crg) or resync or bool(cold_status) or bool(warm_holds) or has_warm_gf_mux or not warm
     return _ApbResetPlan(apb, external, warm, resync, por_sync, cold_targets, cold_status, cold_cbc)
 
 
@@ -2165,32 +2172,15 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
                     f"    /* verilator lint_off UNUSEDSIGNAL */ logic cbc_sw_ack_{cb.rst_node}; /* verilator lint_on UNUSEDSIGNAL */"
                 )
 
-        # Registered 1-hot select per MUX in APB domain (zero Ac_glitch03 combo CDC!)
-        for f, is_cold_mux in mux_sel_fields:
-            cname = f.target_node
-            n_clk = len(crg.clk_nodes_map[cname].parents)
-            decode = f"({n_clk}'d1 << {f.signal_name})"
-            if n_clk < (1 << f.width):
-                decode = f"({f.signal_name} < {f.width}'d{n_clk}) ? {decode} : {n_clk}'d1"
-            lines.append(f"    wire [{n_clk-1}:0] mux_sel_1hot_next_{cname} = {decode};")
-            mux_rst = "por_rst_apb_sync_n" if (is_cold_mux and use_cold_csr) else apb_rst_eff
-            lines.extend(
-                [
-                    f"    // Registered 1-hot select for MUX '{cname}' (clamps out-of-range sel to ch0)",
-                    f"    always_ff @(posedge {apb_clk_eff} or negedge {mux_rst}) begin",
-                    f"        if (!{mux_rst}) begin",
-                    f"            mux_sel_1hot_{cname} <= {n_clk}'d1;",
-                    "        end else begin",
-                    f"            mux_sel_1hot_{cname} <= mux_sel_1hot_next_{cname};",
-                    "        end",
-                    "    end",
-                ]
-            )
-
         # RDC-clean warm-reset release detector & post-release resync pulse
         warm_mux_holds = _warm_gf_mux_hold_map(crg, resets.warm)
+        warm_gf_mux_names: set[str] = {
+            f.target_node
+            for f, is_cold_mux in mux_sel_fields
+            if resets.warm and (not is_cold_mux) and crg.clk_nodes_map[f.target_node].cell_type == "GF_MUX"
+        }
         warm_hold_eff_map: dict[str, str] = {}
-        if need_warm_resync or warm_mux_holds:
+        if need_warm_resync or warm_mux_holds or warm_gf_mux_names:
             lines.extend(
                 [
                     "    // RDC-clean warm-reset release sync into cold-POR APB domain",
@@ -2206,6 +2196,60 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
                     "    );",
                 ]
             )
+        # Registered 1-hot select per MUX in APB domain (zero Ac_glitch03 combo CDC!)
+        for f, is_cold_mux in mux_sel_fields:
+            cname = f.target_node
+            n_clk = len(crg.clk_nodes_map[cname].parents)
+            decode = f"({n_clk}'d1 << {f.signal_name})"
+            if n_clk < (1 << f.width):
+                decode = f"({f.signal_name} < {f.width}'d{n_clk}) ? {decode} : {n_clk}'d1"
+            lines.append(f"    wire [{n_clk-1}:0] mux_sel_1hot_next_{cname} = {decode};")
+            if cname in warm_gf_mux_names:
+                lines.extend(
+                    [
+                        f"    // Warm-reset GF_MUX '{cname}': warm register -> cold sync -> cold serialized commit",
+                        f"    logic [{n_clk-1}:0] mux_sel_1hot_warm_q_{cname};",
+                        f"    logic [{n_clk-1}:0] mux_sel_1hot_cold_sync_{cname};",
+                        f"    always_ff @(posedge {apb_clk_eff} or negedge {apb_rst_eff}) begin",
+                        f"        if (!{apb_rst_eff}) begin",
+                        f"            mux_sel_1hot_warm_q_{cname} <= {n_clk}'d1;",
+                        "        end else begin",
+                        f"            mux_sel_1hot_warm_q_{cname} <= mux_sel_1hot_next_{cname};",
+                        "        end",
+                        "    end",
+                        f"    crg_cdc_sync #(.WIDTH({n_clk}), .SYNC_STAGES({cfg.cdc_sync_stages}), .RESET_VAL({n_clk}'d1)) "
+                        f"u_sync_warm_mux_sel_{cname} (",
+                        f"        .clk     ({apb_clk_eff}),",
+                        "        .rst_n   (por_rst_apb_sync_n),",
+                        f"        .d_async (mux_sel_1hot_warm_q_{cname}),",
+                        f"        .q_sync  (mux_sel_1hot_cold_sync_{cname})",
+                        "    );",
+                        f"    always_ff @(posedge {apb_clk_eff} or negedge por_rst_apb_sync_n) begin",
+                        "        if (!por_rst_apb_sync_n) begin",
+                        f"            mux_sel_1hot_{cname} <= {n_clk}'d1;",
+                        "        end else if (apb_post_rst_cold_sync &&",
+                        f"                     (mux_active_sel_{cname}_apb_sync == mux_sel_1hot_{cname}) &&",
+                        f"                     (|mux_sel_1hot_cold_sync_{cname}) &&",
+                        f"                     ((mux_sel_1hot_cold_sync_{cname} & (mux_sel_1hot_cold_sync_{cname} - {n_clk}'d1)) == {n_clk}'d0)) begin",
+                        f"            mux_sel_1hot_{cname} <= mux_sel_1hot_cold_sync_{cname};",
+                        "        end",
+                        "    end",
+                    ]
+                )
+            else:
+                mux_rst = "por_rst_apb_sync_n" if (is_cold_mux and use_cold_csr) else apb_rst_eff
+                lines.extend(
+                    [
+                        f"    // Registered 1-hot select for MUX '{cname}' (clamps out-of-range sel to ch0)",
+                        f"    always_ff @(posedge {apb_clk_eff} or negedge {mux_rst}) begin",
+                        f"        if (!{mux_rst}) begin",
+                        f"            mux_sel_1hot_{cname} <= {n_clk}'d1;",
+                        "        end else begin",
+                        f"            mux_sel_1hot_{cname} <= mux_sel_1hot_next_{cname};",
+                        "        end",
+                        "    end",
+                    ]
+                )
         if need_warm_resync:
             lines.extend(
                 [
@@ -2240,6 +2284,9 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
             for m_name, b_idx in consumers:
                 act_s = f"mux_active_sel_{m_name}_apb_sync"
                 active_terms.append(f"{act_s}[{b_idx}]")
+                active_terms.append(f"mux_sel_1hot_{m_name}[{b_idx}]")
+                if m_name in warm_gf_mux_names:
+                    active_terms.append(f"mux_sel_1hot_cold_sync_{m_name}[{b_idx}]")
                 if m_name not in seen_mid:
                     seen_mid.add(m_name)
                     active_terms.append(f"(~(|{act_s}))")
@@ -2400,9 +2447,17 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
         # Compute MUX switch_busy against clamped registered 1-hot select (zero OOB deadlock!)
         for f in mux_busy_fields:
             cname = f.target_node
-            lines.append(
-                f"    assign {f.signal_name} = (mux_active_sel_{cname}_apb_sync != mux_sel_1hot_{cname}) | (mux_sel_1hot_{cname} != mux_sel_1hot_next_{cname});"
-            )
+            if cname in warm_gf_mux_names:
+                lines.append(
+                    f"    assign {f.signal_name} = (mux_active_sel_{cname}_apb_sync != mux_sel_1hot_{cname}) | "
+                    f"(mux_sel_1hot_{cname} != mux_sel_1hot_warm_q_{cname}) | "
+                    f"(mux_sel_1hot_warm_q_{cname} != mux_sel_1hot_next_{cname});"
+                )
+            else:
+                lines.append(
+                    f"    assign {f.signal_name} = (mux_active_sel_{cname}_apb_sync != mux_sel_1hot_{cname}) | "
+                    f"(mux_sel_1hot_{cname} != mux_sel_1hot_next_{cname});"
+                )
 
     def cbc_busy(name):
         cb = crg.cbc_by_rst[name]
@@ -2597,7 +2652,7 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
                 "    endgenerate",
                 "    assign csr_psel      = s_apb_psel & (~apb_addr_oob);",
                 "    assign s_apb_pready  = apb_addr_oob ? 1'b1 : csr_pready;",
-                "    assign s_apb_prdata  = apb_addr_oob ? '0   : csr_prdata;",
+                f"    assign s_apb_prdata  = apb_addr_oob ? {dw}'d0 : csr_prdata;",
                 "    assign s_apb_pslverr = apb_addr_oob ? (s_apb_psel & s_apb_penable) : csr_pslverr;",
                 "",
                 f"    {mod_csr} u_csr (",

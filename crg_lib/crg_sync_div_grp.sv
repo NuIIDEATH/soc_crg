@@ -146,15 +146,22 @@ module crg_sync_div_grp #(
     logic [DIV_W-1:0]  next_cnt    [NUM_CH];
     logic [NUM_CH-1:0] ch_at_wrap;
     logic              all_wrap;
+    logic              grp_cap_q;
+    logic              grp_cap_en;
     logic              do_atomic_upd;
 
     assign all_wrap      = &ch_at_wrap;
-    assign do_atomic_upd = upd_pending & all_wrap;
+    assign grp_cap_en    = upd_pending & (~grp_cap_q);
+    assign do_atomic_upd = grp_cap_q & all_wrap;
 
     always_ff @(posedge clk_in or negedge rst_sync_n) begin
         if (!rst_sync_n) begin
+            grp_cap_q <= 1'b0;
             upd_ack_q <= 1'b0;
+        end else if (grp_cap_en) begin
+            grp_cap_q <= 1'b1;
         end else if (do_atomic_upd) begin
+            grp_cap_q <= 1'b0;
             upd_ack_q <= upd_tgl_sync;
         end
     end
@@ -189,15 +196,24 @@ module crg_sync_div_grp #(
                 end
             end
 
+            logic [DIV_W-1:0] div_latched_q;
+            always_ff @(posedge clk_in or negedge rst_sync_n) begin
+                if (!rst_sync_n) begin
+                    div_latched_q <= DEF_CLAMP;
+                end else if (grp_cap_en) begin
+                    div_latched_q <= req_clamped;
+                end
+            end
+
             assign ch_at_wrap[i] = (cnt_q[i] >= (div_act_q[i] - ONE_VAL));
 
             always_comb begin
                 if (do_atomic_upd) begin
-                    next_div[i] = req_clamped;
-                    next_cnt[i] = '0;
+                    next_div[i] = div_latched_q;
+                    next_cnt[i] = DIV_W'(0);
                 end else begin
                     next_div[i] = div_act_q[i];
-                    next_cnt[i] = ch_at_wrap[i] ? '0 : (cnt_q[i] + ONE_VAL);
+                    next_cnt[i] = ch_at_wrap[i] ? DIV_W'(0) : (cnt_q[i] + ONE_VAL);
                 end
             end
 

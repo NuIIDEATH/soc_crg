@@ -63,7 +63,7 @@ module crg_clk_div_fixed #(
             logic             clk_div_wave;
             logic             dft_bypass;
 
-            assign next_cnt = (cnt_q >= WRAP_VAL) ? '0 : (cnt_q + CNT_W'(1));
+            assign next_cnt = (cnt_q >= WRAP_VAL) ? CNT_W'(0) : (cnt_q + CNT_W'(1));
 
             // Reset cnt_q to WRAP_VAL so the first posedge after reset enters cnt=0
             // and drives clk_pos_q=1 (rising on master edge 1 with full 50% pulse).

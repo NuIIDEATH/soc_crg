@@ -185,8 +185,29 @@ def read_xlsx(path: str | Path, *, include_hidden: bool = False) -> dict[str, li
 
                     cell_type = c_el.attrib.get("t", "")
                     val = ""
+                    v_el = c_el.find(f"{{{_MAIN_NS}}}v")
+                    if (
+                        cell_type != "e"
+                        and c_el.find(f"{{{_MAIN_NS}}}f") is not None
+                        and name in {"1_Overview", "2_Clock_Tree", "3_Reset_Tree"}
+                        and not (col_idx < len(headers) and headers[col_idx].lower().startswith("default freq"))
+                    ):
+                        if v_el is None:
+                            raise ValueError(f"Uncached formula in {xlsx_path.name} sheet '{name}' cell {ref or row_num}")
+                        v_txt = (v_el.text or "").strip()
+                        if cell_type == "b":
+                            if v_txt not in {"0", "1"}:
+                                raise ValueError(
+                                    f"Uncached or invalid boolean formula value in {xlsx_path.name} sheet '{name}' cell "
+                                    f"{ref or f'row {row_num}'}: open and re-save the workbook in Excel/LibreOffice to evaluate formulas."
+                                )
+                        elif cell_type not in {"str", "s", "inlineStr"}:
+                            if not v_txt:
+                                raise ValueError(
+                                    f"Uncached or empty formula value in {xlsx_path.name} sheet '{name}' cell "
+                                    f"{ref or f'row {row_num}'}: open and re-save the workbook in Excel/LibreOffice to evaluate formulas."
+                                )
                     if cell_type == "s":
-                        v_el = c_el.find(f"{{{_MAIN_NS}}}v")
                         if v_el is not None and v_el.text is not None:
                             s_idx = int(v_el.text)
                             if 0 <= s_idx < len(shared_strings):
@@ -196,10 +217,8 @@ def read_xlsx(path: str | Path, *, include_hidden: bool = False) -> dict[str, li
                         if is_el is not None:
                             val = _extract_rich_text(is_el)
                     elif cell_type == "b":
-                        v_el = c_el.find(f"{{{_MAIN_NS}}}v")
-                        val = "TRUE" if (v_el is not None and v_el.text == "1") else "FALSE"
+                        val = "TRUE" if (v_el is not None and (v_el.text or "").strip() == "1") else "FALSE"
                     elif cell_type == "e":
-                        v_el = c_el.find(f"{{{_MAIN_NS}}}v")
                         err_tok = v_el.text if (v_el is not None and v_el.text) else "#ERR"
                         if name not in {"1_Overview", "2_Clock_Tree", "3_Reset_Tree"}:
                             continue
@@ -213,19 +232,8 @@ def read_xlsx(path: str | Path, *, include_hidden: bool = False) -> dict[str, li
                             f"Excel formula error '{err_tok}' in {xlsx_path.name} sheet '{name}' cell {ref or f'row {row_num}'}"
                         )
                     else:
-                        v_el = c_el.find(f"{{{_MAIN_NS}}}v")
                         if v_el is not None:
                             val = v_el.text or ""
-                        elif c_el.find(f"{{{_MAIN_NS}}}f") is not None and name in {"1_Overview", "2_Clock_Tree", "3_Reset_Tree"}:
-                            if not headers or (
-                                col_idx < len(headers)
-                                and headers[col_idx]
-                                and not headers[col_idx].lower().startswith("default freq")
-                            ):
-                                raise ValueError(
-                                    f"Excel uncached formula cell in {xlsx_path.name} sheet '{name}' cell {ref or f'row {row_num}'} "
-                                    "(re-save workbook in Excel/LibreOffice to populate cached formula values)"
-                                )
 
                     cell_map[col_idx] = val.strip()
 

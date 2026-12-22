@@ -7,7 +7,7 @@ import sys
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 
-from .graph import AnalyzedCrg, ResolvedMode, solve_single_mode
+from .graph import AnalyzedCrg, ResolvedMode, check_warm_mux_branches, solve_single_mode
 from .schema import ASIL_RANK, OperatingMode, SpecValidationError
 
 
@@ -999,6 +999,23 @@ def stitch_soc_crgs(crgs: list[AnalyzedCrg], *, entry_crg_id: str = "") -> Stitc
         rel_block_hier_by_crg[cid] = _strip_lca(c.spec.config.block_hier)
         mount_prefix_by_crg[cid] = _strip_lca(c.spec.config.mount_prefix)
 
+    if is_partial and external_clk_ins:
+        ext_duty_by_root: dict[tuple[str, str], list[tuple[str, str, float]]] = defaultdict(list)
+        for ep in external_clk_ins:
+            dst_c = crg_by_mod.get(ep.dst_crg)
+            src_obj = dst_c.clk_sources_map.get(ep.dst_signal) if dst_c else None
+            if src_obj is not None:
+                ext_duty_by_root[(ep.from_crg or "", ep.up_sig)].append((ep.dst_crg, ep.dst_signal, src_obj.duty_cycle))
+        duty_errs: list[str] = []
+        for (f_crg, u_sig), d_entries in sorted(ext_duty_by_root.items()):
+            duties = {round(d, 4) for _, _, d in d_entries}
+            if max(d for _, _, d in d_entries) - min(d for _, _, d in d_entries) > 1e-4:
+                detail = ", ".join(f"{cid}.{sig}={dc:g}%" for cid, sig, dc in d_entries)
+                duty_errs.append(
+                    f"Shared external clock '{f_crg}.{u_sig}' duty_cycle conflict across consumers: {detail}"
+                )
+        if duty_errs:
+            raise SpecValidationError(duty_errs)
     if is_partial and (external_clk_ins or external_rst_ins):
         print(f"[PARTIAL STITCH] scope='{scope_name}' external boundary pins:", file=sys.stderr)
         for ep in external_clk_ins:
@@ -1203,73 +1220,122 @@ def stitch_soc_crgs(crgs: list[AnalyzedCrg], *, entry_crg_id: str = "") -> Stitc
     if ffi_errors:
         raise SpecValidationError(ffi_errors)
 
-    # Cross-CRG warm-reset hazard advisory: warn if a parent warm-reset default-OFF gate feeds a child GF_MUX non-zero branch
-    for lk in clock_links:
-        src_c = crg_by_mod.get(lk.src_crg)
-        dst_c = crg_by_mod.get(lk.dst_crg)
-        if src_c is None or dst_c is None:
-            continue
-        scfg = src_c.spec.config
-        if scfg.apb_rst_name == scfg.por_rst_name:
-            continue
-        # Check whether src_signal has a warm-reset default-OFF gate or SW_HOLD CBC ancestor in src_c
-        reg_cold_by_sig = {
-            f.signal_name: r.cold_reset
-            for r in src_c.registers
-            for f in r.fields
-            if f.signal_name
-        }
-        has_warm_off = False
-        vis_s: set[str] = set()
-        stk_s = [lk.src_signal]
-        while stk_s:
-            cur = stk_s.pop()
-            if cur in vis_s or cur not in src_c.clk_nodes_map:
+    # Cross-CRG boot-path DRC (T-02 + R2-02) & warm-reset GF_MUX parent SW_HOLD DRC (R2-01)
+    clk_links_by_dst = {(lk.dst_crg, lk.dst_signal): lk for lk in clock_links}
+    rst_links_by_dst = {(lk.dst_crg, lk.dst_signal): lk for lk in reset_links}
+
+    def _trace_rst_held_at_boot_cross(
+        start_cid: str,
+        start_rname: str,
+    ) -> list[tuple[str, str, bool, tuple[str, ...]]]:
+        """Return list of (hold_crg, hold_rst, rst_crossed_crg, via_rst_ports) hits."""
+        hits: list[tuple[str, str, bool, tuple[str, ...]]] = []
+        seen_r: set[tuple[str, str, bool]] = set()
+        stack_r = [(start_cid, start_rname, False, ())]
+        while stack_r:
+            cur_cid, rname, rst_crossed, via_rst = stack_r.pop()
+            key_r = (cur_cid, rname, rst_crossed)
+            if key_r in seen_r:
                 continue
-            vis_s.add(cur)
-            cn = src_c.clk_nodes_map[cur]
-            if cn.name in src_c.cbc_by_clk:
-                cb = src_c.cbc_by_clk[cn.name]
-                rn = src_c.rst_nodes_map[cb.rst_node]
-                if cn.sw_ctrl and cn.default_en == 0 and not reg_cold_by_sig.get(f"reg_en_{cn.name}", False):
-                    has_warm_off = True
-                    break
-                if rn.sw_ctrl and rn.default_deassert == 0 and not reg_cold_by_sig.get(f"reg_sw_rst_n_{rn.name}", False):
-                    has_warm_off = True
-                    break
-            elif ((cn.cell_type == "ICG" and cn.sw_ctrl) or (cn.cell_type == "SYNC_DIV" and cn.icg_sw_ctrl)) and cn.default_en == 0:
-                if not reg_cold_by_sig.get(f"reg_en_{cn.name}", False):
-                    has_warm_off = True
-                    break
-            stk_s.extend(cn.parents)
-        if not has_warm_off:
-            continue
-        # Check whether dst_signal feeds a non-zero branch of any sw_ctrl GF_MUX in dst_c
-        for m in dst_c.spec.clk_nodes:
-            if m.cell_type != "GF_MUX" or not m.sw_ctrl or len(m.parents) < 2:
+            seen_r.add(key_r)
+            cur_c = crg_by_mod.get(cur_cid)
+            if cur_c is None:
                 continue
-            for k in range(1, len(m.parents)):
-                vis_d: set[str] = set()
-                stk_d = [m.parents[k]]
-                found_dst = False
-                while stk_d:
-                    cur = stk_d.pop()
-                    if cur == lk.dst_signal:
-                        found_dst = True
-                        break
-                    if cur in vis_d or cur not in dst_c.clk_nodes_map:
+            if rname in cur_c.rst_nodes_map:
+                rn_cur = cur_c.rst_nodes_map[rname]
+                if rn_cur.sw_ctrl and rn_cur.default_deassert == 0:
+                    hits.append((cur_cid, rname, rst_crossed, via_rst))
+                for par in rn_cur.parents:
+                    stack_r.append((cur_cid, par, rst_crossed, via_rst))
+            elif (cur_cid, rname) in rst_links_by_dst:
+                rlk = rst_links_by_dst[(cur_cid, rname)]
+                next_via = via_rst + (f"{cur_cid}.{rname}",)
+                stack_r.append((rlk.src_crg, rlk.src_signal, True, next_via))
+        return hits
+
+    def _trace_boot_off_cross_crg(
+        start_cid: str,
+        start_sig: str,
+    ) -> list[tuple[str, str, str, str, tuple[str, ...], tuple[str, ...]]]:
+        """Return list of (gate_crg, gate_node, hold_crg, hold_rst, via_clk, via_rst) cross-CRG boot deadlocks."""
+        hits: list[tuple[str, str, str, str, tuple[str, ...], tuple[str, ...]]] = []
+        seen_b: set[tuple[str, str, bool]] = set()
+        stack_b: list[tuple[str, str, bool, tuple[str, ...]]] = [(start_cid, start_sig, False, ())]
+        while stack_b:
+            cur_cid, sig, clk_crossed, via_clk = stack_b.pop()
+            key_b = (cur_cid, sig, clk_crossed)
+            if key_b in seen_b:
+                continue
+            seen_b.add(key_b)
+            cur_c = crg_by_mod.get(cur_cid)
+            if cur_c is None:
+                continue
+            if sig in cur_c.clk_nodes_map:
+                cn = cur_c.clk_nodes_map[sig]
+                if clk_crossed and cn.cell_type in {"ICG", "SYNC_DIV"} and cn.default_en == 0:
+                    hits.append((cur_cid, sig, "", "", via_clk, ()))
+                if sig in cur_c.cbc_by_clk:
+                    cb = cur_c.cbc_by_clk[sig]
+                    for h_cid, h_rst, rst_crossed, via_rst in _trace_rst_held_at_boot_cross(cur_cid, cb.rst_node):
+                        if clk_crossed or rst_crossed:
+                            hits.append((cur_cid, sig, h_cid, h_rst, via_clk, via_rst))
+                if cn.cell_type in {"MUX", "GF_MUX"} and cn.parents:
+                    stack_b.append((cur_cid, cn.parents[0], clk_crossed, via_clk))
+                else:
+                    for par in cn.parents:
+                        stack_b.append((cur_cid, par, clk_crossed, via_clk))
+            elif (cur_cid, sig) in clk_links_by_dst:
+                lk_up = clk_links_by_dst[(cur_cid, sig)]
+                next_via = via_clk + (f"{cur_cid}.{sig}",)
+                stack_b.append((lk_up.src_crg, lk_up.src_signal, True, next_via))
+        return hits
+
+    boot_errors: list[str] = []
+    seen_boot_err: set[tuple[str, str, str, str, str, str]] = set()
+    for c in ordered:
+        cid = c.spec.config.crg_id
+        for m in c.spec.clk_nodes:
+            if m.cell_type == "GF_MUX" and m.parents:
+                for g_cid, g_node, h_cid, h_rst, via_clk, via_rst in _trace_boot_off_cross_crg(cid, m.parents[0]):
+                    dedup_k = (cid, m.name, g_cid, g_node, h_cid, h_rst)
+                    if dedup_k in seen_boot_err:
                         continue
-                    vis_d.add(cur)
-                    stk_d.extend(dst_c.clk_nodes_map[cur].parents)
-                if found_dst:
-                    wmsg = (
-                        f"Cross-CRG Warm-Reset Warning: '{lk.src_crg}.{lk.src_signal}' has a warm-reset "
-                        f"SW_OFF gate feeding '{lk.dst_crg}' GF_MUX '{m.name}' branch {k}; coordinate "
-                        f"switch-away before asserting '{scfg.apb_rst_name}' or reset both CRGs together."
+                    seen_boot_err.add(dedup_k)
+                    via_parts = []
+                    if via_clk:
+                        via_parts.append(f"CLK TOP_IN {list(via_clk)}")
+                    if via_rst:
+                        via_parts.append(f"RST TOP_IN {list(via_rst)}")
+                    via_txt = f" via {', '.join(via_parts)}" if via_parts else ""
+                    if h_rst:
+                        reason = f"CBC bound to SW_HOLD reset '{h_cid}.{h_rst}'"
+                    else:
+                        reason = "default-OFF clock gate"
+                    boot_errors.append(
+                        f"Cross-CRG Boot Deadlock: {cid} GF_MUX '{m.name}' default sel=0 branch "
+                        f"'{m.parents[0]}'{via_txt} depends on {g_cid}.{g_node} ({reason})"
                     )
-                    if wmsg not in warnings:
-                        warnings.append(wmsg)
-                    break
+        apb_clk_c = c.spec.config.apb_clk_name
+        for g_cid, g_node, h_cid, h_rst, via_clk, via_rst in _trace_boot_off_cross_crg(cid, apb_clk_c):
+            dedup_k = (cid, f"apb:{apb_clk_c}", g_cid, g_node, h_cid, h_rst)
+            if dedup_k in seen_boot_err:
+                continue
+            seen_boot_err.add(dedup_k)
+            via_parts = []
+            if via_clk:
+                via_parts.append(f"CLK TOP_IN {list(via_clk)}")
+            if via_rst:
+                via_parts.append(f"RST TOP_IN {list(via_rst)}")
+            via_txt = f" via {', '.join(via_parts)}" if via_parts else ""
+            reason = f"CBC bound to SW_HOLD reset '{h_cid}.{h_rst}'" if h_rst else "default-OFF clock gate"
+            boot_errors.append(
+                f"Cross-CRG CSR Boot Deadlock: {cid} APB clock '{apb_clk_c}'{via_txt} "
+                f"depends on {g_cid}.{g_node} ({reason})"
+            )
+
+    if boot_errors:
+        raise SpecValidationError(boot_errors)
+    check_warm_mux_branches(crg_by_mod, clocks=clk_links_by_dst, resets=rst_links_by_dst, partial=is_partial)
 
     return StitchedSoc(
         crgs=ordered,

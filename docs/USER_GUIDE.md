@@ -264,7 +264,7 @@ set child_clocks $::CRG_OUT_CLKS(cpu0_clk_cpu_core0)
 | `--cdc-constraint-mode` | `cdc_constraint_mode` | `layered` 在 ASIC 异步组上使用 `-allow_paths`。`strict-async` 只声明异步组，由外部接管跨域时序。 |
 | `--cdc-default-max-delay` | `cdc_default_max_delay` | 双向兜底预算 20 ns。设为 0 或使用 `--cdc-strict-audit` 暴露未收紧路径。 |
 | `--cdc-sync-margin` | `cdc_sync_margin` | 握手总线系数，默认 0.8，范围 (0, 1]。 |
-| `--cdc-target-flow` | `cdc_target_flow` | `asic` 使用 `-ignore_clock_latency` 并豁免跨组保持检查。FPGA 分层模式使用 `-datapath_only`。受约束的时钟对不再额外声明异步切断或保持例外，互斥组和虚拟复位组保留。 |
+| `--cdc-target-flow` | `cdc_target_flow` | `asic` 使用 `-ignore_clock_latency` 并豁免跨组保持检查。FPGA 分层模式使用 `-datapath_only`（并针对 XDC 保留 `set_clock_sense -stop_propagation`）。受约束的时钟对不再额外声明异步切断或保持例外，互斥组和虚拟复位组保留。 |
 
 单比特同步器预算取源和目标周期的较小值。动态分频、时钟使能和同步分频组的握手总线预算为 `cdc_sync_margin × (cdc_sync_stages − 1) × 目标周期`。模式切换会重新计算预算。同域和互斥时钟对保留原时序关系，独立块的外部输入不参与端点收紧。结构检查使用 `*_vc_cdc.sdc`，其中只保留普通异步分组。
 

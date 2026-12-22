@@ -62,7 +62,7 @@ module crg_clk_mux_n #(
             logic [NUM_CLK-1:0] clk_gated;
 
             for (genvar i = 0; i < NUM_CLK; i++) begin : gen_ch
-                localparam logic [OTHER_W-1:0] OTHER_RST_VAL = (i == 0) ? '0 : OTHER_W'(1);
+                localparam logic [OTHER_W-1:0] OTHER_RST_VAL = (i == 0) ? OTHER_W'(0) : OTHER_W'(1);
 
                 logic               rst_ch_n;
                 logic               sel_match_sync;
@@ -221,7 +221,7 @@ module crg_clk_mux_n #(
             end
 
             logic [SEL_W-1:0] sel_eff;
-            assign sel_eff    = scan_mode ? (atspeed_mode ? SEL_W'(SAFE_ATSPEED_IDX) : '0) : sel_bin;
+            assign sel_eff    = scan_mode ? (atspeed_mode ? SEL_W'(SAFE_ATSPEED_IDX) : SEL_W'(0)) : sel_bin;
             assign active_sel = NUM_CLK'(1) << sel_eff;
 
             logic [POW2_N-1:0] mux_lvl [0:SEL_W];

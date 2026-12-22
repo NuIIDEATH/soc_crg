@@ -90,7 +90,7 @@ Before modifying any generator or `crg_lib` primitive, verify these **4 strict c
 | `u_clk_tree/u_sync_grp_<g>/gen_sync_50duty/gen_ch[i]/u_div_mux/sel` | `gen_sdc.py`, `dont_touch.tcl` | Static `case_analysis` targets for `SYNC_50DUTY` divider group channels. |
 | `u_clk_tree/u_pll_gate_*/u_sync_{pll_lock,pll_en}/*` | `constraints/*_cts_*.tcl` | CTS ignore-pin targets for pre-gate PLL lock synchronizers (loaded during PnR/CTS after clocks are built). |
 | `u_clk_tree/u_dft_scan_mux_*`, `u_clk_tree/u_dft_pll_bypass_*` | `gen_rtl.py`, `gen_constraints.py` | DFT clock selection and hierarchy preservation |
-| `load_pending` / `upd_pending` / `do_atomic_upd` | `gen_constraints.py` | CDC destination-domain qualifier nets. |
+| `div_cap_en` / `grp_cap_en` / `div_latched_q` | `gen_constraints.py`, `gen_sdc.py` | Dynamic divider CDC destination-domain qualifier nets and 2-cycle capture register. |
 
 ### 3.2 PeakRDL `hwif` & Cold/Warm Reset Contract (`gen_rdl.py` $\leftrightarrow$ `gen_rtl.py`)
 * `gen_rtl.py` conditionally emits `.hwif_in` / `.hwif_out` on `u_csr` via `has_hwif_in` / `has_hwif_out`; this must strictly match the fields emitted in `gen_rdl.py`.

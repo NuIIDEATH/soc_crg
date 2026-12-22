@@ -1,9 +1,10 @@
-"""Cross-check a generated CRG release using only its files and an RTL elaborator."""
+"""Cross-check generated CRG artifacts using a safe Tcl interpreter and optional RTL elaboration."""
 import argparse
 from bisect import bisect_left
 import hashlib
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -137,7 +138,7 @@ def hierarchy(tree, name):
     return paths
 
 
-def block_paths(block, ir):
+def block_paths(block, ir, *, tool: str = "verilator"):
     mod = ir["config"]["module_name"]
     fl_entries = filelists(block, "crg_filelist")
     doc = (block/"docs"/f"{mod}_spec.md").read_text()
@@ -175,7 +176,18 @@ def block_paths(block, ir):
                                    re.findall(r'^\| `(\w+)` \| (IN|OUT) \| (\d+) \|', doc, re.M)})
     sva = block/"dv"/f"{mod}_sva.sv"
     check(re.search(rf'\bbind\s+{mod}\s+{mod}_sva\b', sva.read_text()), f"{sva}: missing bind")
+    file_hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in fl_paths}
+    if tool == "none":
+        return None, file_hashes
     with tempfile.TemporaryDirectory() as tmp:
+        if tool == "xrun":
+            run = subprocess.run(
+                ["xrun", "-sv", "-compile", "-q", "-define", "CRG_SVA_AUTO_BIND",
+                 "-f", str(block / "rtl/crg_filelist_abs.f"), str(sva)],
+                cwd=tmp, capture_output=True, text=True, check=False,
+            )
+            check(not run.returncode, f"xrun compile failed for {mod}:\n{(run.stdout + run.stderr)[:1600]}")
+            return None, file_hashes
         path = Path(tmp)/"netlist.json"
         cfg = Path(tmp)/"csr.vlt"
         cfg.write_text('`verilator_config\nlint_off -rule MULTIDRIVEN -file "*_csr.sv"\n'
@@ -189,7 +201,6 @@ def block_paths(block, ir):
             check(not run.returncode, run.stderr[:1600])
         paths = hierarchy(json.loads(path.read_text()), mod)
         check(f"u_{mod}_sva" in paths, f"{sva}: inactive bind")
-        file_hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in fl_paths}
         return paths, file_hashes
 
 
@@ -208,61 +219,539 @@ _CONDITIONAL_BEH_PRESERVE = frozenset({
 # Require a hit for each lookup, not each spelling of a tech-specific cell.
 LOOKUP = re.compile(r'(?:get_(?:pins|cells|nets)\s+(?:-\w+\s+)*|create_static -name |-(?:des_qual|from_obj) )'
                     r'(\[list (?:\\.|[^\]\\])*\]|\[_crg_p \$\w+ "[^"]+"\]|"[^"]+"|\{[^}]+\}|[\w/*?.]+)')
-def check_scripts(block, paths, scopes=None):
-    checked = 0
-    cache = {}
-    ordered = sorted(paths)
+def _expected_cts_groups_from_block(block_ir: dict, inst_name: str, hier_prefix: str = "") -> dict[str, set[str]]:
+    """Derive expected CTS skew group names and member anchor pins from block IR."""
+    pin_by_node = {
+        str(n["name"]): str(n.get("anchor_pin", ""))
+        for n in (block_ir.get("clk_nodes") or [])
+        if isinstance(n, dict) and "name" in n
+    }
+    hp = hier_prefix.strip("/")
+    hp_pfx = f"{hp}/" if hp else ""
+    groups: dict[str, set[str]] = {}
+    for g in block_ir.get("sync_div_groups") or []:
+        if not isinstance(g, dict):
+            continue
+        members = [str(m) for m in (g.get("members") or [])]
+        if len(members) < 2:
+            continue
+        sg_name = f"sg_{inst_name}_{g['group_name']}"
+        groups[sg_name] = {f"{hp_pfx}{pin_by_node[m]}".replace("\\", "") for m in members if pin_by_node.get(m)}
+    return groups
 
-    def hit(value):
-        value = value.replace("\\", "").removesuffix("[*]").replace(".", "/")
-        m_hp = re.match(r'^(?:\[_crg_hp\s+(\w+)\]|\$\{_cdc_hp_(\w+)\})(.*)$', value)
-        if m_hp:
-            cid = m_hp[1] or m_hp[2]
-            value = ((scopes[cid] + "/") if (scopes and cid in scopes) else "") + m_hp[3]
-        value = re.sub(r'\$\{(?:_hier|_hp|hier|_jg_hp)\}', '', value).strip("/")
-        value = re.sub(r'_reg(?=\*|$)', '', value)
-        if value in cache:
-            return cache[value]
-        if "*" in value or "?" in value:
-            rx = re.compile(re.escape(value).replace(r'\*','.*').replace(r'\?','.'))
-            prefix = re.split(r"[?*]", value, 1)[0]
-            start = bisect_left(ordered, prefix)
-            end = bisect_left(ordered, prefix+"\uffff")
-            ok = any(rx.fullmatch(ordered[i]) for i in range(start, end))
+
+_READ_SDC_PATTERNS = (
+    re.compile(r'\bread_sdc\s+\[file\s+join\s+\$_crg_dir\s+(?:\{([^}]+)\}|"([^"]+)"|([^\s\]]+))\]'),
+    re.compile(r'\bread_sdc\s+(?:\{([^}]+)\}|"([^"]+)"|([^\s;]+))'),
+)
+
+
+def _extract_tcl_items(arg: str) -> list[str]:
+    s = arg.strip()
+    if s.startswith("[list ") and s.endswith("]"):
+        s = s[6:-1].strip()
+    elif s.startswith("{") and s.endswith("}"):
+        s = s[1:-1].strip()
+    quoted = re.findall(r'"([^"]+)"', s)
+    return quoted if quoted else s.split()
+
+
+def _expected_root_clocks_from_ir(ir: dict) -> set[str]:
+    roots: set[str] = set()
+    for item in (ir.get("sdc_clocks") or []):
+        if not isinstance(item, dict) or not str(item.get("kind", "")).startswith("SOURCE:"):
+            continue
+        for c in (item.get("clocks") or []):
+            if isinstance(c, dict) and c.get("sdc_name") and c.get("sdc_name") == c.get("root_source"):
+                roots.add(str(c["sdc_name"]))
+    return roots
+
+
+def _expected_gen_clocks_from_ir(ir: dict) -> set[str]:
+    all_clks = {
+        str(c["sdc_name"])
+        for e in (ir.get("sdc_clocks") or [])
+        if isinstance(e, dict)
+        for c in (e.get("clocks") or [])
+        if isinstance(c, dict) and c.get("sdc_name")
+    }
+    return all_clks - _expected_root_clocks_from_ir(ir)
+
+
+def _expected_macro_by_clk_from_ir(ir: dict) -> dict[str, set[str]]:
+    bindings = {
+        (str(b["crg_id"]), str(b["port"])): str(b["pin"]).strip("/")
+        for b in (ir.get("external_pin_bindings") or [])
+        if isinstance(b, dict) and b.get("crg_id") and b.get("port") and b.get("pin")
+    }
+    if not bindings:
+        return {}
+    by_clk: dict[str, set[str]] = {}
+    for item in (ir.get("sdc_clocks") or []):
+        if not isinstance(item, dict) or not str(item.get("kind", "")).startswith("SOURCE:"):
+            continue
+        key = (str(item.get("crg_instance", "")), str(item.get("node", "")))
+        if key not in bindings:
+            continue
+        pin_full = bindings[key]
+        for c in (item.get("clocks") or []):
+            if isinstance(c, dict) and c.get("sdc_name") and c.get("sdc_name") == c.get("root_source"):
+                by_clk.setdefault(str(c["sdc_name"]), set()).add(pin_full)
+    return by_clk
+
+
+class PathMatcher:
+    def __init__(self, paths: set[str]):
+        self.paths = paths
+        self.ordered = sorted(paths)
+        self.cache: dict[str, bool] = {}
+
+    def match(self, value: str) -> bool:
+        value = value.replace("\\", "").removesuffix("[*]").replace(".", "/").strip("/")
+        value = re.sub(r"_reg(?=\*|$)", "", value)
+        if value not in self.cache:
+            if "*" in value or "?" in value:
+                rx = re.compile(re.escape(value).replace(r"\*", ".*").replace(r"\?", "."))
+                prefix = re.split(r"[?*]", value, 1)[0]
+                start = bisect_left(self.ordered, prefix)
+                end = bisect_left(self.ordered, prefix + "\uffff")
+                found = any(rx.fullmatch(self.ordered[i]) for i in range(start, end))
+            else:
+                found = value in self.paths
+            self.cache[value] = found
+        return self.cache[value]
+
+
+# Only this bootstrap runs in the parent. Neither the SDC nor its arguments
+# are ever evaluated there. Use Tcl's own list parser for collections.
+_SANDBOX = r"""
+proc invoke {cmd args} {
+    set flat {}
+    foreach a $args {
+        if {[catch {join $a " "} value]} {set value $a}
+        lappend flat $value
+    }
+    set result [callback $cmd {*}$flat]
+    if {[string index $result 0] eq "!"} {error [string range $result 1 end]}
+    return [string range $result 1 end]
+}
+proc run {commands init script observe} {
+    set child [interp create -safe]
+    try {
+        foreach name {interp after update vwait} {interp hide $child $name}
+        foreach cmd $commands {interp alias $child $cmd {} invoke $cmd}
+        foreach {key value} $init {interp eval $child [list set $key $value]}
+        interp limit $child command -value 2000000
+        interp limit $child time -seconds [expr {[clock seconds]+60}]
+        interp eval $child $script
+        foreach key $observe {
+            if {[interp eval $child [list info exists $key]]} {
+                invoke observe $key [interp eval $child [list set $key]]
+            }
+        }
+    } finally {
+        interp delete $child
+    }
+}
+"""
+
+# JSON arrays of hex-encoded UTF-8 strings keep arbitrary Tcl data out of
+# the control protocol. The child has no access to the parent's channels.
+_BRIDGE = r"""
+proc encode {s} {binary encode hex [encoding convertto utf-8 $s]}
+proc decode {s} {encoding convertfrom utf-8 [binary decode hex $s]}
+proc callback {args} {
+    set fields [lmap a $args {format {"%s"} [encode $a]}]
+    puts [format {[%s]} [join $fields ,]]
+    flush stdout
+    if {[gets stdin reply] < 0} {error "missing response"}
+    return [decode [string trim $reply {""}]]
+}
+set spec [decode [string trim [gets stdin] {""}]]
+lassign $spec commands init script observe
+if {[catch {run $commands [lmap x $init {decode $x}] [decode $script] $observe} msg opts]} {
+    callback failure [dict get $opts -errorinfo]
+    exit 1
+}
+"""
+
+
+def _tclsh_run(exe, callback, args):
+    # Use a file for the fixed bootstrap so tclsh cannot consume request data
+    # as commands. The initial Tcl list contains only encoded data.
+    with tempfile.TemporaryDirectory() as tmp:
+        driver = Path(tmp) / "run.tcl"
+        driver.write_text(_SANDBOX + _BRIDGE, encoding="utf-8")
+        with subprocess.Popen([exe, str(driver)], text=True, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            try:
+                def send(value):
+                    proc.stdin.write(json.dumps(value.encode().hex()) + "\n")
+                    proc.stdin.flush()
+
+                send(args)
+                failure = ""
+                for line in proc.stdout:
+                    cmd, *values = (bytes.fromhex(x).decode() for x in json.loads(line))
+                    if cmd == "failure":
+                        failure = values[0]
+                        send("")
+                    else:
+                        send(callback(cmd, *values))
+                if proc.wait():
+                    raise ValueError(failure or proc.stderr.read())
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+
+
+def _safe_eval(commands, initial, script, observe, callback):
+    try:
+        import tkinter
+    except ImportError:
+        master = None
+    else:
+        try:
+            master = tkinter.Tcl()
+        except (tkinter.TclError, RuntimeError):
+            master = None
+    if master is not None:
+        master.createcommand("callback", callback)
+        try:
+            master.eval(_SANDBOX)
+            master.call("run", commands, tuple(x for pair in initial.items() for x in pair), script, observe)
+        except tkinter.TclError as exc:
+            raise ValueError(master.eval("set errorInfo")) from exc
+        finally:
+            master.tk.deletecommand("callback")
+    else:
+        exe = shutil.which("tclsh")
+        check(exe, "SDC verification requires tkinter.Tcl or tclsh on PATH")
+        # Only pass literal words across the process boundary, including script text.
+        init = " ".join("{" + str(x).encode().hex() + "}" for pair in initial.items() for x in pair)
+        spec = " ".join("{" + item + "}" for item in (
+            " ".join(commands), init, script.encode().hex(), " ".join(observe)))
+        _tclsh_run(exe, callback, spec)
+
+
+class _TclSdcRunner:
+    COMMANDS = tuple("""
+        get_ports get_pins get_cells get_nets get_clocks all_clocks sizeof_collection
+        remove_from_collection create_clock create_generated_clock set_clock_groups
+        set_case_analysis set_false_path set_max_delay set_sense set_clock_sense
+        set_input_delay set_output_delay set_multicycle_path puts
+    """.split())
+
+    def __init__(self, matcher, ports, allowed_macros, macro_suffixes):
+        self.matcher = matcher
+        self.ports = ports
+        self.allowed_macros = allowed_macros
+        self.macro_suffixes = macro_suffixes
+        self.checked = 0
+        self.run_roots = set()
+        self.run_gens = set()
+        self.run_defined_clocks = set()
+        self.run_clk_macros = {}
+        self.objects = set()
+        self.observed = {}
+        self.mounted_macros = {}
+        self.failure = None
+
+    def _object(self, kind, name):
+        if kind == "port":
+            return "port:" + name if name in self.ports else None
+        if name.startswith("__BLK__/"):
+            pin = name.removeprefix("__BLK__/")
+            return "macro:" + pin if pin in self.macro_suffixes else None
+        if name.startswith("__OUTER__/"):
+            name = name.removeprefix("__OUTER__/")
+            if "/" not in name:
+                return "port:" + name if name in self.ports else None
+        name = name.removeprefix("__INST__/")
+        if name in self.mounted_macros:
+            return "macro:" + self.mounted_macros[name]
+        if name in self.allowed_macros:
+            return "macro:" + name
+        if name and (self.matcher is None or self.matcher.match(name)):
+            return kind + ":" + name
+        return None
+
+    def _query(self, cmd, args):
+        self.checked += 1
+        names = []
+        options = iter(args)
+        filt = ""
+        for arg in options:
+            if arg == "-filter":
+                filt = next(options)
+            elif arg not in ("-quiet", "-hier", "-hierarchical"):
+                names.extend(arg.split())
+        if cmd == "get_clocks":
+            found = []
+            for name in names:
+                if name == "*":
+                    found.extend(sorted(self.run_defined_clocks))
+                else:
+                    check(name in self.run_defined_clocks, f"undefined clock {name}")
+                    found.append(name)
+            if filt == "NAME != vclk_async_rst":
+                found = [c for c in found if c != "vclk_async_rst"]
+            return " ".join(found)
+        kind = cmd[4:-1]
+        tags = [self._object(kind, name) for name in names]
+        valid = [tag for tag in tags if tag]
+        check(valid and ("-quiet" in args or len(valid) == len(tags)), f"unresolved {cmd} {names}")
+        self.objects.update(valid)
+        return " ".join(valid)
+
+    def _targets(self, value):
+        targets = value.split()
+        check(targets and all(t in self.objects and t.startswith(("port:", "pin:", "macro:"))
+                              for t in targets), f"invalid clock or constraint target {value!r}")
+        return targets
+
+    def _clock(self, cmd, args):
+        flags = {"-add", "-combinational", "-invert"}
+        options = {}
+        targets = []
+        it = iter(args)
+        for arg in it:
+            if arg in flags:
+                continue
+            if arg.startswith("-"):
+                options[arg] = next(it)
+            else:
+                targets.extend(self._targets(arg))
+        name = options["-name"]
+        key = name.removeprefix(self.prefix)
+        check(name and (targets or (cmd == "create_clock" and name == "vclk_async_rst")), f"{cmd}: missing target for {name}")
+        if cmd == "create_clock":
+            self.run_roots.add(key)
+            macros = {t[6:] for t in targets if t.startswith("macro:")}
+            self.run_clk_macros.setdefault(key, set()).update(macros)
         else:
-            ok = value in paths
-        cache[value] = ok
-        return ok
+            self._targets(options["-source"])
+            master = options["-master_clock"]
+            check(master in self.run_defined_clocks, f"undefined master clock {master}")
+            self.run_gens.add(key)
+        self.run_defined_clocks.add(name)
 
-    sdc = list((block/"sdc").glob("*.sdc"))
-    check(any(not p.name.endswith("_vc_cdc.sdc") for p in sdc), f"{block}: missing timing view")
-    scripts = list((block/"constraints").glob("*.tcl"))
-    for suffix in ("dont_touch", "dft_nonscan", "dft_crg_case", "vc_spyglass", "jaspergold_cdc"):
-        check(any(p.name.endswith("_"+suffix+".tcl") for p in scripts), f"{block}: missing {suffix}")
-    cts_scripts = [p for p in scripts if "_cts_" in p.name and p.suffix == ".tcl"]
-    check(bool(cts_scripts), f"{block}: missing standalone CTS script (*_cts_*.tcl)")
-    has_multi_sync_grp = any("u_sync_grp_" in p and "gen_ch[1]" in p for p in paths)
-    for cts_p in cts_scripts:
-        cts_txt = cts_p.read_text(encoding="utf-8")
-        check(
-            "proc _crg_create_sync_skew_group" in cts_txt and "_crg_cts_ignore_clk_pins" in cts_txt,
-            f"{cts_p}: empty or incomplete CTS script",
-        )
-        if has_multi_sync_grp:
-            check(
-                bool(re.search(r"(?m)^_crg_create_sync_skew_group\s+", cts_txt)),
-                f"{cts_p}: missing _crg_create_sync_skew_group call for multi-channel SYNC_DIV group",
-            )
-    for path in sorted(sdc+scripts):
-        prefix = ""
+    def _dispatch(self, cmd, *args):
+        if cmd.startswith("get_"):
+            return self._query(cmd, args)
+        if cmd in ("create_clock", "create_generated_clock"):
+            self._clock(cmd, args)
+        elif cmd == "set_clock_groups":
+            groups = [args[i+1].split() for i, x in enumerate(args) if x == "-group"]
+            check(groups and all(g and set(g) <= self.run_defined_clocks for g in groups),
+                  f"empty or undefined clock group {groups}")
+        elif cmd in ("set_case_analysis", "set_sense", "set_clock_sense"):
+            self._targets(args[-1])
+        elif cmd == "sizeof_collection":
+            return str(len(args[0].split()))
+        elif cmd == "all_clocks":
+            return " ".join(sorted(self.run_defined_clocks))
+        elif cmd == "remove_from_collection":
+            return " ".join(x for x in args[0].split() if x not in args[1].split())
+        elif cmd == "puts":
+            check("CRG warning:" not in " ".join(args), " ".join(args))
+        elif cmd == "observe":
+            self.observed[args[0]] = args[1].strip("/")
+        return ""
+
+    def _callback(self, cmd, *args):
+        try:
+            return "+" + self._dispatch(cmd, *args)
+        except (ValueError, LookupError, StopIteration) as exc:
+            self.failure = f"{cmd}: {exc or 'invalid arguments'}"
+            return "!" + self.failure
+
+    def run(self, text, initial, observe):
+        self.prefix = initial.get("CRG_CLK_PREFIX", "")
+        self.run_defined_clocks.update(value for key, value in initial.items() if key.startswith("CRG_IN_CLKS("))
+        _safe_eval(self.COMMANDS, initial, text, tuple(observe), self._callback)
+        check(not self.failure, self.failure)
+
+
+def _expected_block_macro_by_clk_from_ir(ir, *, legacy, bh):
+    pins = {s["name"]: s["source_pin"].strip("/") for s in ir["clk_sources"]
+            if "/" in s.get("source_pin", "") and s["src_type"] != "SCAN"}
+    result = {}
+    for entry in ir["sdc_clocks"]:
+        if entry["node"] not in pins or not entry["kind"].startswith("SOURCE:"):
+            continue
+        pin = pins[entry["node"]]
+        for clk in entry["clocks"]:
+            if clk["sdc_name"] == clk["root_source"]:
+                result[clk["sdc_name"]] = {f"{bh}/{pin}" if legacy and bh else pin}
+    return result
+
+
+def _portable_inputs(ir, manifest):
+    if manifest.is_file():
+        return load_yaml(manifest.read_text())["clock_inputs"]
+    if "sdc_clock_inputs" in ir:
+        return ir["sdc_clock_inputs"]
+    # Older IR without the embedded input list.
+    aliases = {(a["crg_id"], a["port"]): a["alias"] for a in ir.get("external_port_aliases", [])}
+    linked = {(link["dst_crg"], link["dst_signal"]) for link in ir.get("cross_links", [])
+              if link["kind"] == "CLOCK"}
+    macros = _expected_macro_by_clk_from_ir(ir)
+    bare = {s["name"] for s in ir.get("clk_sources", []) if "/" in s.get("source_pin", "")}
+    sources = {}
+    for entry in ir["sdc_clocks"]:
+        if not entry["kind"].startswith("SOURCE:"):
+            continue
+        node = entry["node"]
+        owner = (entry.get("crg_instance", ""), node)
+        if owner in linked:
+            continue
+        for clk in entry["clocks"]:
+            key = clk["sdc_name"]
+            if key != clk["root_source"]:
+                continue
+            sources.setdefault(key, {})[owner] = (entry["kind"], clk["period_ns"])
+    inputs = []
+    used = set()
+    for key, candidates in sorted(sources.items()):
+        owner = min(candidates)
+        kind, period = candidates[owner]
+        port = aliases.get(owner, owner[1])
+        if port in used:
+            port = key
+        used.add(port)
+        inputs.append(dict(port=port, default_period_ns=period,
+                           internal=kind == "SOURCE:LOCAL_PLL" or key in macros or owner[1] in bare))
+    return inputs
+
+
+def verify_sdc_dir(block, stem, ir, matcher, scopes, ports, external, *, overview):
+    directory = block / "sdc"
+    cdc = directory / f"{stem}_vc_cdc.sdc"
+    portable = directory / f"{stem}.sdc"
+    func = directory / f"{stem}_func.sdc"
+    check(cdc.is_file(), f"{block}: missing {cdc.name}")
+    check(portable.is_file() or func.is_file(), f"{block}: missing timing view")
+    roots = _expected_root_clocks_from_ir(ir)
+    gens = _expected_gen_clocks_from_ir(ir)
+    bh = ir.get("provenance", {}).get("applied_block_hier", "").strip("/")
+    if overview:
+        bare = set()
+        macros = legacy_macros = _expected_macro_by_clk_from_ir(ir)
+        modes = list(ir.get("mode_map", {}))
+    else:
+        bare = set(ir.get("external_source_pins", []))
+        macros = _expected_block_macro_by_clk_from_ir(ir, legacy=False, bh=bh)
+        legacy_macros = _expected_block_macro_by_clk_from_ir(ir, legacy=True, bh=bh)
+        modes = [m["name"] for m in ir["modes"]]
+    count = 0
+    for path in sorted(directory.glob("*.sdc")):
+        text = path.read_text()
+
+        def scenario(label, initial, expected, *, subset=False, observe=None):
+            runner = _TclSdcRunner(matcher, ports, external, bare)
+            if path == cdc and not overview and observe and next(iter(scopes.values())):
+                # With no override the CDC script derives its block path from the instance.
+                parent = next(iter(scopes.values())).rpartition("/")[0]
+                runner.mounted_macros = {f"{parent}/{pin}" if parent else pin: pin for pin in bare}
+            try:
+                runner.run(text, initial, observe or {})
+                if path == cdc:
+                    check(roots <= runner.run_roots, f"missing expected root clock(s): {sorted(roots - runner.run_roots)}")
+                    check(gens <= runner.run_gens, f"missing expected generated clock(s): {sorted(gens - runner.run_gens)}")
+                for name, value in (observe or {}).items():
+                    check(runner.observed.get(name) == value.strip("/"),
+                          f"{name} does not match IR hierarchy {value!r}")
+                keys = set(expected) & runner.run_roots if subset else set(expected)
+                for key in sorted(keys | set(runner.run_clk_macros)):
+                    actual = runner.run_clk_macros.get(key, set())
+                    wanted = expected.get(key, set())
+                    check(actual == wanted, f"clock {key}: unauthorized external macro pin or missing binding: "
+                          f"expected {sorted(wanted)}, got {sorted(actual)}")
+            except ValueError as exc:
+                raise ValueError(f"{path} [{label}]: {exc}") from exc
+            return runner.checked if matcher is not None else 0
+
+        if path == cdc:
+            observed = {f"_cdc_hp_{cid}": hp for cid, hp in scopes.items()}
+            mounted = overview or bool(next(iter(scopes.values())))
+            count += scenario("CDC default", {}, macros if mounted else {}, observe=observed)
+            if mounted and not overview:
+                count += scenario("CDC bare", {f"CRG_HIER({next(iter(scopes))})": ""}, {})
+            else:
+                count += scenario("CDC mounted", {"CRG_SDC_HIER": "__OUTER__", "CRG_BLK_HIER": "__BLK__"}, macros)
+        elif path == portable:
+            for mode in ["", *modes]:
+                count += scenario(mode or "standalone", {"CRG_MODE": mode, "CRG_SDC_HIER": ""},
+                                  macros if overview else {}, subset=bool(mode))
+            init = {"CRG_MODE": "", "CRG_SDC_HIER": "__INST__", "CRG_BLK_HIER": "__BLK__", "CRG_CLK_PREFIX": "p_"}
+            inputs = _portable_inputs(ir, directory / f"{stem}_sdc_manifest.yaml")
+            # Generator emits one input per sorted root, including disambiguated instance ports.
+            check(len(inputs) == len(roots), f"{path}: root/input count mismatch")
+            internal = {}
+            for key, entry in zip(sorted(roots), inputs):
+                if entry.get("internal"):
+                    if key in macros:
+                        internal[key] = macros[key]
+                else:
+                    port = entry["port"]
+                    init[f"CRG_IN_CLKS({port})"] = f"parent_{port}"
+                    init[f"CRG_IN_PERIOD({port})"] = str(entry["default_period_ns"])
+            count += scenario("integrated", init, internal)
+        else:
+            count += scenario("legacy", {}, legacy_macros, subset=path != func)
+    return count
+
+
+def verify_constraints_dir(block, stem, matcher, scopes, expected_cts_groups, *, overview):
+    directory = block / "constraints"
+    for suffix in ("dont_touch", "cts_innovus", "dft_nonscan", "dft_crg_case", "vc_spyglass", "jaspergold_cdc"):
+        check((directory / f"{stem}_{suffix}.tcl").is_file(), f"{block}: missing {suffix}")
+    checked = 0
+    for path in sorted(directory.glob("*.tcl")):
+        is_cts = path.name.endswith("_cts_innovus.tcl")
+        is_entry = path.name.endswith(("_vc_spyglass.tcl", "_vc_cdc.tcl", "_jaspergold_cdc.tcl"))
+        text = path.read_text()
+        if is_cts:
+            check("proc _crg_create_sync_skew_group" in text and "_crg_cts_ignore_clk_pins" in text,
+                  f"{path}: empty or incomplete CTS script")
+        actual_cts = {}
+        defaults = {}
+        prefix = jg = ""
         anchors = False
-        jg = ""
-        for num, line in enumerate(path.read_text().splitlines(), 1):
+        reads = 0
+        for num, line in enumerate(text.splitlines(), 1):
             if line.lstrip().startswith("#"):
                 continue
-            scope = re.search(r'set _hp (?:\[_crg_hp (\w+)\]|\$_cdc_hp_(\w+))', line)
-            if scope and scopes:
-                prefix = scopes[scope[1] or scope[2]] + "/"
+            if is_entry:
+                for stmt in line.split(";"):
+                    if not re.search(r"\bread_sdc\b", stmt):
+                        continue
+                    reads += 1
+                    result = next((m for rx in _READ_SDC_PATTERNS if (m := rx.search(stmt))), None)
+                    check(result, f"{path}:{num}: unparseable read_sdc {stmt}")
+                    fname = next(g for g in result.groups() if g is not None)
+                    check(fname == f"{stem}_vc_cdc.sdc" and (block / "sdc" / fname).is_file(),
+                          f"{path}:{num}: missing or invalid read_sdc target {fname}")
+            definition = re.match(r'^\s*set\s+_CRG_DEFAULT_HIER\((\w+)\)\s+"([^"]*)"', line)
+            if definition:
+                cid, hp = definition.groups()
+                defaults[cid] = hp.strip("/")
+                check(defaults[cid] == scopes.get(cid), f"{path}:{num}: _CRG_DEFAULT_HIER({cid}) does not match IR")
+            for cid in re.findall(r'\[_crg_hp\s+(\w+)\]', line):
+                check(cid in defaults, f"{path}:{num}: missing _CRG_DEFAULT_HIER({cid})")
+            scope = re.search(r'set _hp \[_crg_hp (\w+)\]', line)
+            if scope:
+                hp = defaults[scope[1]]
+                prefix = hp + "/" if hp else ""
+            if is_cts and line.startswith("_crg_create_sync_skew_group "):
+                sg = re.match(r'^_crg_create_sync_skew_group\s+(\S+)\s+\[list\s+([^\]]*)\]', line)
+                check(sg, f"{path}:{num}: invalid CTS skew group")
+                check(sg[1] not in actual_cts, f"{path}:{num}: duplicate CTS skew group {sg[1]}")
+                actual_cts[sg[1]] = {pin.replace("${_hp}", prefix if overview else "").replace("\\", "").strip("/")
+                                     for pin in re.findall(r'"([^"]+)"', sg[2])}
+            if matcher is None:
+                continue
             if line.startswith("foreach inst_rel [list"):
                 anchors = True
             if line.startswith("] {"):
@@ -282,7 +771,7 @@ def check_scripts(block, paths, scopes=None):
                     if raw_pat in _TECH_ONLY_PRESERVE:
                         continue
                     if raw_pat in _CONDITIONAL_BEH_PRESERVE:
-                        if hit(prefix + raw_pat):
+                        if matcher.match(prefix + raw_pat):
                             checked += 1
                         continue
                     extra.append(prefix + raw_pat)
@@ -292,23 +781,33 @@ def check_scripts(block, paths, scopes=None):
                 extra.append((scopes[cid]+"/" if scopes else "")+value)
             for value in extra:
                 checked += 1
-                check(hit(value), f"{path}:{num}: unresolved {value}")
+                check(matcher.match(value), f"{path}:{num}: unresolved {value}")
             for match in LOOKUP.finditer(line):
-                arg = match[1]
-                values = re.findall(r'"([^"]+)"', arg) or arg.strip("{}").split()
-                if any(re.search(r'\$(?!\{(?:_hier|_hp|hier|_jg_hp|_cdc_hp_\w+)\})', v) for v in values):
+                values = _extract_tcl_items(match[1])
+                if any(re.search(r'\$(?!\{(?:_hier|_hp|hier|_jg_hp)\})', value) for value in values):
                     continue
                 checked += 1
-                check(any(hit((prefix if "${_hp}" in v else "")+v) for v in values),
-                      f"{path}:{num}: unresolved {arg[:180]}")
+                targets = [re.sub(r'\[_crg_hp (\w+)\]', lambda m: (defaults[m[1]] + "/") if defaults[m[1]] else "",
+                                  v.replace("${_hp}", prefix)) for v in values]
+                hits = [matcher.match(re.sub(r'\$\{(?:_hier|hier|_jg_hp)\}', '', v)) for v in targets]
+                check(any(hits) if "-quiet" in match[0] else all(hits), f"{path}:{num}: unresolved {match[1]}")
+        if is_entry:
+            check(reads, f"{path}: missing read_sdc statement")
+        if is_cts:
+            check(actual_cts.keys() == expected_cts_groups.keys(), f"{path}: CTS skew group mismatch")
+            for name, expected in expected_cts_groups.items():
+                check(actual_cts[name] == expected, f"{path}: CTS skew group {name} member mismatch")
     return checked
 
 
-def verify(root):
+def verify(root, *, tool: str = "verilator", external_pins: set[str] | None = None):
     root = Path(root).resolve()
     paths = {}
+    block_irs = {}
     block_files = {}
     block_cpuif = {}
+    block_dirs: set[Path] = set()
+    pending_external: set[str] = set()
     count = 0
     for file in sorted(root.rglob("*_ir.yaml")):
         if file.parent.name != "docs":
@@ -317,21 +816,61 @@ def verify(root):
         if ir.get("ir_kind") != "crg_block_ir":
             continue
         block = file.parent.parent
-        items, file_hashes = block_paths(block, ir)
+        block_dirs.add(block.resolve())
+        items, file_hashes = block_paths(block, ir, tool=tool)
 
         mod_name = ir["config"]["module_name"]
         paths[mod_name] = items
+        block_irs[mod_name] = ir
         block_files[mod_name] = file_hashes
         block_cpuif[mod_name] = str(ir["config"].get("csr_cpuif", "apb3-flat"))
-        count += check_scripts(block, items | {ir["config"]["hier_instance"]+"/"+p for p in items})
+        prov = ir.get("provenance") or {}
+        if "applied_hier" in prov:
+            eff_hier = str(prov["applied_hier"]).strip("/")
+        else:
+            eff_hier = str(ir["config"].get("hier_instance", "")).strip("/")
+        blk_ext = {str(p).strip("/") for p in (ir.get("external_source_pins") or [])}
+        bh = str(prov.get("applied_block_hier", "")).strip("/")
+        legacy = (block / "sdc" / f"{mod_name}_func.sdc").is_file()
+        actual = {f"{bh}/{pin}" if legacy and bh else pin for pin in blk_ext}
+        if external_pins is not None:
+            missing = sorted(actual - external_pins)
+            check(not missing, f"{file}: missing external_source_pins in --external-pins manifest: {missing}")
+        else:
+            pending_external.update(actual)
+        matcher = None if items is None else PathMatcher(
+            items | ({f"{eff_hier}/{p}" for p in items} if eff_hier else set()))
+        scopes = {ir["config"]["instance_name"]: eff_hier}
+        ports = {p["name"] for p in ir["top_ports"]}
+        ports.update(src["source_pin"] for src in ir.get("clk_sources", [])
+                     if src.get("source_pin") and "/" not in src["source_pin"]
+                     and src["source_pin"].upper() != "CRG_PIN")
+        cts = _expected_cts_groups_from_block(ir, ir["config"]["instance_name"])
+        count += verify_constraints_dir(block, mod_name, matcher, scopes, cts, overview=False)
+        count += verify_sdc_dir(block, mod_name, ir, matcher, scopes, ports, actual, overview=False)
     check(paths, f"{root}: no block IR")
-    for file in root.glob("*_overview/docs/*_ir.yaml"):
-        block = file.parent.parent
+    if tool == "none":
+        print("[INFO] --tool none: skipping RTL AST path lookups, running SDC and structural checks.", file=sys.stderr)
+    for block in sorted(root.glob("*_overview")):
+        if block.resolve() in block_dirs:
+            continue
+        if not block.is_dir() or not any((block / sub).is_dir() for sub in ("docs", "csr", "rtl", "constraints", "sdc")):
+            continue
+        stem = "soc_full" if block.name == "soc_overview" else block.name.removesuffix("_overview")
+        file = block / "docs" / f"{stem}_ir.yaml"
+        check(file.is_file(), f"{block}: missing overview IR {file.name}")
         ir = load_yaml(file.read_text())
+        check(isinstance(ir, dict) and ir.get("ir_kind") == "soc_full_crg_ir", f"{file}: invalid overview IR")
+        check(ir.get("instances"), f"{file}: missing overview instances")
         ov_stem = file.name.removesuffix("_ir.yaml") + "_crg_filelist"
         ov_entries = filelists(block, ov_stem)
         ov_by_name = {Path(p).name: Path(p) for p in ov_entries if Path(p).is_file()}
         req_mods = sorted({i["rtl_module"] for i in ir["instances"]})
+        missing_irs = [rm for rm in req_mods if rm not in block_irs]
+        check(
+            not missing_irs,
+            f"{file}: missing block IR(s) for required module(s): {missing_irs}",
+        )
         for rm in req_mods:
             for req_f in (f"{rm}.sv", f"{rm}_clk_tree.sv", f"{rm}_rst_tree.sv", f"{rm}_csr_pkg.sv", f"{rm}_csr.sv"):
                 check(req_f in ov_by_name, f"{block}/rtl/{ov_stem}.f: missing required module file '{req_f}'")
@@ -343,28 +882,36 @@ def verify(root):
                     f"{block}/rtl/{ov_stem}_abs.f: '{fname}' content mismatch against verified block '{rm}'",
                 )
         # Elaborate minimal top wrapper using ONLY the overview filelist to prove closure & compile order
-        with tempfile.TemporaryDirectory() as tmp_ov:
-            wrap_p = Path(tmp_ov) / "soc_wrap_chk.sv"
-            wrap_lines = ["module soc_wrap_chk;"]
-            for rm in req_mods:
-                wrap_lines.append(f"  {rm} u_chk_{rm} ();")
-            wrap_lines.append("endmodule")
-            wrap_p.write_text("\n".join(wrap_lines) + "\n", encoding="utf-8")
-            cfg_ov = Path(tmp_ov) / "ov.vlt"
-            cfg_ov.write_text(
-                '`verilator_config\nlint_off -rule MULTIDRIVEN -file "*_csr.sv"\n'
-                'lint_off -rule UNUSEDSIGNAL -file "*_csr.sv"\n'
-                'lint_off -rule UNUSEDPARAM -file "*_csr_pkg.sv"\n'
-                'lint_off -rule PINMISSING -file "*soc_wrap_chk.sv"\n'
-            )
-            ov_run = subprocess.run(
-                [
-                    "verilator", "--lint-only", "-Wall", "--top-module", "soc_wrap_chk",
-                    str(cfg_ov), "-f", str(block / "rtl" / f"{ov_stem}_abs.f"), str(wrap_p),
-                ],
-                capture_output=True, text=True, check=False,
-            )
-            check(not ov_run.returncode, f"{block}/rtl/{ov_stem}_abs.f elaboration failed:\n{ov_run.stderr[:1600]}")
+        if tool == "verilator":
+            with tempfile.TemporaryDirectory() as tmp_ov:
+                wrap_p = Path(tmp_ov) / "soc_wrap_chk.sv"
+                wrap_lines = ["module soc_wrap_chk;"]
+                for rm in req_mods:
+                    wrap_lines.append(f"  {rm} u_chk_{rm} ();")
+                wrap_lines.append("endmodule")
+                wrap_p.write_text("\n".join(wrap_lines) + "\n", encoding="utf-8")
+                cfg_ov = Path(tmp_ov) / "ov.vlt"
+                cfg_ov.write_text(
+                    '`verilator_config\nlint_off -rule MULTIDRIVEN -file "*_csr.sv"\n'
+                    'lint_off -rule UNUSEDSIGNAL -file "*_csr.sv"\n'
+                    'lint_off -rule UNUSEDPARAM -file "*_csr_pkg.sv"\n'
+                    'lint_off -rule PINMISSING -file "*soc_wrap_chk.sv"\n'
+                )
+                ov_run = subprocess.run(
+                    [
+                        "verilator", "--lint-only", "-Wall", "--top-module", "soc_wrap_chk",
+                        str(cfg_ov), "-f", str(block / "rtl" / f"{ov_stem}_abs.f"), str(wrap_p),
+                    ],
+                    capture_output=True, text=True, check=False,
+                )
+                check(not ov_run.returncode, f"{block}/rtl/{ov_stem}_abs.f elaboration failed:\n{ov_run.stderr[:1600]}")
+        elif tool == "xrun":
+            with tempfile.TemporaryDirectory() as tmp_ov:
+                ov_run = subprocess.run(
+                    ["xrun", "-sv", "-compile", "-q", "-f", str(block / "rtl" / f"{ov_stem}_abs.f")],
+                    cwd=tmp_ov, capture_output=True, text=True, check=False,
+                )
+                check(not ov_run.returncode, f"{block}/rtl/{ov_stem}_abs.f xrun compile failed:\n{(ov_run.stdout + ov_run.stderr)[:1600]}")
         for inst in ir["instances"]:
             ic = str(inst.get("csr_cpuif", "apb3-flat"))
             mc = block_cpuif.get(inst["rtl_module"], "apb3-flat")
@@ -411,21 +958,67 @@ def verify(root):
                     act_ov_m.get("manifest_sha256") == exp_ov_m["manifest_sha256"],
                     f"{hdr_p}: stale or mismatched full-chip CSR deliverables (re-run with --run-peakrdl or gen_soc_csr.sh)",
                 )
-        scopes = {x["instance_name"]: x.get("rel_hier_instance", x["hier_instance"]) for x in ir["instances"]}
-        flat = {
-            (f"{h}/{p}" if h else p)
-            for i in ir["instances"]
-            for h in [str(i.get("rel_hier_instance", i["hier_instance"])).strip("/")]
-            for p in paths[i["rtl_module"]]
-        }
-        count += check_scripts(block, flat, scopes)
+        ov_ext = {str(p).strip("/") for p in (ir.get("external_source_pins") or [])}
+        if external_pins is not None:
+            missing_ext = sorted(ov_ext - external_pins)
+            check(
+                not missing_ext,
+                f"{file}: missing external_source_pins in --external-pins manifest: {missing_ext}",
+            )
+        else:
+            pending_external.update(ov_ext)
+        scopes = {x["instance_name"]: x.get("rel_hier_instance", x["hier_instance"]).strip("/")
+                  for x in ir["instances"]}
+        matcher = None
+        if all(paths.get(i["rtl_module"]) is not None for i in ir["instances"]):
+            matcher = PathMatcher({f"{hp}/{p}" if hp else p for i in ir["instances"]
+                                   for hp in [scopes[i["instance_name"]]] for p in paths[i["rtl_module"]]})
+        ports = {a["alias"] for a in ir.get("external_port_aliases", [])}
+        cts = {}
+        for inst in ir["instances"]:
+            bir = block_irs[inst["rtl_module"]]
+            cid = inst["instance_name"]
+            cts.update(_expected_cts_groups_from_block(bir, cid, scopes[cid]))
+            ports.update(p["name"] for p in bir["top_ports"])
+        count += verify_constraints_dir(block, stem, matcher, scopes, cts, overview=True)
+        count += verify_sdc_dir(block, stem, ir, matcher, scopes, ports, ov_ext, overview=True)
+    if pending_external:
+        print(
+            f"[INFO] Pending external macro pin(s) for top-level integration verification: "
+            f"{sorted(pending_external)}",
+            file=sys.stderr,
+        )
     return len(paths), count
+
+
+def _load_external_pins_file(path: Path) -> set[str]:
+    pins: set[str] = set()
+    for ln in path.read_text(encoding="utf-8").splitlines():
+        s = ln.strip()
+        if not s or s.startswith("#"):
+            continue
+        pins.add(s.strip("/"))
+    return pins
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
+    parser.add_argument(
+        "--tool",
+        choices=("verilator", "xrun", "none"),
+        default="verilator",
+        help="RTL backend (verilator=lint and AST, xrun=compile, none=skip RTL backend). All modes run Tcl SDC checks.",
+    )
+    parser.add_argument(
+        "--external-pins",
+        type=Path,
+        default=None,
+        help="Optional file listing confirmed top-level external macro pins (one per line; # comments ignored)",
+    )
     try:
-        print("Verified %d RTL modules, %d lookups" % verify(parser.parse_args().directory))
+        ns = parser.parse_args()
+        ext_set = _load_external_pins_file(ns.external_pins) if ns.external_pins is not None else None
+        print("Verified %d RTL modules, %d lookups" % verify(ns.directory, tool=ns.tool, external_pins=ext_set))
     except (OSError, ValueError, KeyError) as exc:
         sys.exit(f"ERROR: {exc}")

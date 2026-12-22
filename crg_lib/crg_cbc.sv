@@ -52,8 +52,8 @@ module crg_cbc #(
                              : ((HOLD_CYC > POST_CYC) ? HOLD_CYC : POST_CYC);
     localparam int CNT_W   = (MAX_CYC > 1) ? $clog2(MAX_CYC + 1) : 2;
     localparam logic [CNT_W-1:0] PRE_LIM  = CNT_W'(EFF_PRE_CYC - 1);
-    localparam logic [CNT_W-1:0] HOLD_LIM = (HOLD_CYC > 0) ? CNT_W'(HOLD_CYC - 1) : '0;
-    localparam logic [CNT_W-1:0] POST_LIM = (POST_CYC > 0) ? CNT_W'(POST_CYC - 1) : '0;
+    localparam logic [CNT_W-1:0] HOLD_LIM = (HOLD_CYC > 0) ? CNT_W'(HOLD_CYC - 1) : CNT_W'(0);
+    localparam logic [CNT_W-1:0] POST_LIM = (POST_CYC > 0) ? CNT_W'(POST_CYC - 1) : CNT_W'(0);
     localparam logic [CNT_W-1:0] CNT_ONE  = CNT_W'(1);
 
     typedef enum logic [2:0] {

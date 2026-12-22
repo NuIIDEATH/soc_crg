@@ -96,6 +96,44 @@ def _normalized(key, value):
     return str(value)
 
 
+def _diff_sdc_clock_inputs(
+    old_ir: dict[str, Any],
+    new_ir: dict[str, Any],
+    breaking: list[str],
+    non_breaking: list[str],
+) -> None:
+    if "sdc_clock_inputs" not in old_ir or "sdc_clock_inputs" not in new_ir:
+        return
+    old_in = {str(r["port"]): r for r in (old_ir.get("sdc_clock_inputs") or []) if isinstance(r, dict) and r.get("port")}
+    new_in = {str(r["port"]): r for r in (new_ir.get("sdc_clock_inputs") or []) if isinstance(r, dict) and r.get("port")}
+    for port, o in old_in.items():
+        if port not in new_in:
+            breaking.append(f"sdc_clock_inputs: root clock input '{port}' removed")
+            continue
+        n = new_in[port]
+        if bool(o.get("internal", False)) != bool(n.get("internal", False)):
+            breaking.append(
+                f"sdc_clock_inputs: '{port}' internal flag changed ({bool(o.get('internal', False))} -> {bool(n.get('internal', False))})"
+            )
+        od = float(o.get("duty_cycle", 50.0))
+        nd = float(n.get("duty_cycle", 50.0))
+        if abs(od - nd) > 1e-4:
+            breaking.append(f"sdc_clock_inputs: '{port}' duty_cycle changed ({od:g}% -> {nd:g}%)")
+        op = float(o.get("default_period_ns", 0.0))
+        np = float(n.get("default_period_ns", 0.0))
+        if np < op - 1e-4:
+            breaking.append(f"sdc_clock_inputs: '{port}' default_period_ns shortened ({op:g} -> {np:g} ns)")
+        elif np > op + 1e-4:
+            non_breaking.append(f"sdc_clock_inputs: '{port}' default_period_ns relaxed ({op:g} -> {np:g} ns)")
+    for port, n in new_in.items():
+        if port in old_in:
+            continue
+        if bool(n.get("internal", False)):
+            non_breaking.append(f"sdc_clock_inputs: added internal root clock input '{port}'")
+        else:
+            breaking.append(f"sdc_clock_inputs: added required external root clock input '{port}'")
+
+
 def _diff_block_ir(old_ir: dict[str, Any], new_ir: dict[str, Any]) -> tuple[list[str], list[str]]:
     breaking: list[str] = []
     non_breaking: list[str] = []
@@ -146,6 +184,17 @@ def _diff_block_ir(old_ir: dict[str, Any], new_ir: dict[str, Any]) -> tuple[list
     for name, src in old_sources.items():
         if name in new_sources and src.get("has_lock") != new_sources[name].get("has_lock"):
             breaking.append(f"clk_sources: '{name}' has_lock changed")
+
+        if name in new_sources:
+            old_pin = str(src.get("source_pin", ""))
+            new_pin = str(new_sources[name].get("source_pin", ""))
+            if old_pin != new_pin:
+                breaking.append(f"clk_sources: '{name}' source_pin changed ({old_pin!r} -> {new_pin!r})")
+            old_dc = float(src.get("duty_cycle", 50.0))
+            new_dc = float(new_sources[name].get("duty_cycle", 50.0))
+            if abs(old_dc - new_dc) > 1e-4:
+                breaking.append(f"clk_sources: '{name}' duty_cycle changed ({old_dc:g}% -> {new_dc:g}%)")
+    _diff_sdc_clock_inputs(old_ir, new_ir, breaking, non_breaking)
 
     # 1. top_ports ABI
     old_ports = {str(p["name"]): p for p in (old_ir.get("top_ports") or []) if isinstance(p, dict) and "name" in p}
@@ -301,6 +350,7 @@ def _diff_soc_full_ir(old_ir: dict[str, Any], new_ir: dict[str, Any]) -> tuple[l
         new = new_ir if key == "entry_crg_id" else new_ir.get("config", {})
         if key in old and old[key] != new.get(key):
             breaking.append(f"stitched {key} changed ({old[key]} -> {new.get(key)})")
+    _diff_sdc_clock_inputs(old_ir, new_ir, breaking, non_breaking)
 
 
     locks = {(p.get("owner_crg"), p["pll_name"]): p.get("has_lock") for p in new_ir.get("plls", [])}
@@ -332,6 +382,15 @@ def _diff_soc_full_ir(old_ir: dict[str, Any], new_ir: dict[str, Any]) -> tuple[l
         if k not in old_bp:
             non_breaking.append(f"boundary_ports: added port '{k[0]}.{k[1]}' ({np.get('direction')}[{np.get('width')}])")
 
+    for section in ("external_source_pins", "external_port_aliases", "external_pin_bindings"):
+        def anchors(ir):
+            return {tuple(sorted(row.items())) if isinstance(row, dict) else row
+                    for row in ir.get(section, [])}
+        before, after = anchors(old_ir), anchors(new_ir)
+        if before != after:
+            breaking.append(f"{section}: source_pin bindings changed "
+                            f"(removed={sorted(before - after)}, added={sorted(after - before)})")
+
     # 2. instances
     old_inst = {
         str(i["instance_name"]): i
@@ -348,7 +407,7 @@ def _diff_soc_full_ir(old_ir: dict[str, Any], new_ir: dict[str, Any]) -> tuple[l
             breaking.append(f"instances: CRG instance '{iname}' removed")
             continue
         ni = new_inst[iname]
-        for fk in ("apb_base_addr", "apb_addr_width", "csr_cpuif", "hier_instance", "rtl_module", "asil_level"):
+        for fk in ("apb_base_addr", "apb_addr_width", "csr_cpuif", "hier_instance", "rtl_module", "asil_level", "rst_mask_mode"):
             if fk == "csr_cpuif":
                 ov = _normalized(fk, oi.get(fk, "apb3-flat"))
                 nv = _normalized(fk, ni.get(fk, "apb3-flat"))
@@ -359,6 +418,11 @@ def _diff_soc_full_ir(old_ir: dict[str, Any], new_ir: dict[str, Any]) -> tuple[l
                 nv = str(ni.get(fk, "QM"))
                 if ov != nv:
                     breaking.append(f"instances: '{iname}' asil_level changed ({ov} -> {nv})")
+            elif fk == "rst_mask_mode":
+                ov = str(oi.get(fk, "ALWAYS"))
+                nv = str(ni.get(fk, "ALWAYS"))
+                if ov != nv:
+                    breaking.append(f"instances: '{iname}' rst_mask_mode changed ({ov} -> {nv})")
             elif _normalized(fk, oi.get(fk, "")) != _normalized(fk, ni.get(fk, "")):
                 breaking.append(f"instances: '{iname}' {fk} changed ({oi.get(fk)} -> {ni.get(fk)})")
         old_iexp = bool(oi.get("apb_base_addr_explicit", True))

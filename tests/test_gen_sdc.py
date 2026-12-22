@@ -94,7 +94,7 @@ class TestCdcTiming(unittest.TestCase):
             with self.subTest(mode=mode, ratio=ratio):
                 self.yaml.write_text(SPEC.replace("SYNC_ICG", mode).replace("2-8 4", ratio))
                 portable = self.generate()
-                self.assertIn("/u_clk_data/at_wrap*", portable)
+                self.assertIn("/u_clk_data/div_latched_q*", portable)
                 structural = next(self.root.rglob("*_vc_cdc.sdc")).read_text()
                 self.generate("--legacy-sdc", inputs=[self.yaml])
                 for view in (portable, structural, (self.root / "sdc/crossing_func.sdc").read_text(),
@@ -116,7 +116,7 @@ class TestCdcTiming(unittest.TestCase):
         for inst in ("u_sync_load_tgl", "u_sync_upd_tgl", "u_sync_sw_en", "u_sync_div_ack_clk_data"):
             self.assertIn(inst + "/d_async", s)
         for sep in (".", "/"):
-            self.assertIn(r"gen_ch_cnt\[0\]" + sep + "div_act_q*", s)
+            self.assertIn(r"gen_ch_cnt\[0\]" + sep + "div_latched_q*", s)
         self.assertIn("sync_ff0_q_reg", s)
         self.assertIn("u_sync_cell", s)
         for pattern in ("gen_sync_bit*/sync_ff0_q_reg*", "gen_sync_bit*sync_ff0_q_reg*",
@@ -224,9 +224,9 @@ clock_tree:"""))
         self.yaml.write_text(SPEC.replace("subsystem: SYS", "subsystem: AON")
                              .replace("SYNC_ICG", "SYNC_50DUTY"))
         s = self.generate()
-        for reg in ("clk_pos_q", "is_div1_neg_q", "is_odd_neg_q"):
-            self.assertIn("u_clk_data/" + reg, s)
-            self.assertIn(r"gen_sync_50duty.gen_ch\[0\]." + reg, s)
+        self.assertIn("u_clk_data/div_latched_q*", s)
+        self.assertIn(r"gen_ch_cnt\[0\].div_latched_q*", s)
+        self.assertIn(r"gen_ch_cnt\[0\]/div_latched_q*", s)
         rtl = (self.root / "rtl/crossing.sv").read_text()
         self.assertNotIn("warm_rst_resync_pulse", rtl)
         sva = (self.root / "dv/crossing_sva.sv").read_text()

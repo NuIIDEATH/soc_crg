@@ -178,7 +178,7 @@ Read one functional or mode SDC per timing scenario. CLI options override YAML `
 | `--cdc-constraint-mode` | `cdc_constraint_mode` | `layered` enables `-allow_paths` for ASIC timing. `strict-async` delegates delay constraints to the integrator. |
 | `--cdc-default-max-delay` | `cdc_default_max_delay` | The ceiling is 20 ns in both directions. Use 0 or `--cdc-strict-audit` to expose paths without tighter exceptions. |
 | `--cdc-sync-margin` | `cdc_sync_margin` | The handshake fraction defaults to 0.8 and must be in (0, 1]. |
-| `--cdc-target-flow` | `cdc_target_flow` | `asic` uses `-ignore_clock_latency` with hold exemptions. `fpga` uses `-datapath_only` and omits those exemptions. |
+| `--cdc-target-flow` | `cdc_target_flow` | `asic` uses `-ignore_clock_latency` with hold exemptions. `fpga` uses `-datapath_only` (and emits `set_clock_sense -stop_propagation` for XDC) and omits those exemptions. |
 
 The single-bit bound is the shorter clock period. Divider, clock-enable and synchronous group buses use `cdc_sync_margin × (cdc_sync_stages − 1) × destination period`. Each mode resolves its active clocks. Same-domain and exclusive pairs retain their timing relationships. Standalone primary inputs receive no tight endpoint budget. Structural analysis reads `*_vc_cdc.sdc` with plain asynchronous groups.
 

@@ -139,7 +139,9 @@ def generate_sva_sv(crg: AnalyzedCrg) -> str:
             else:
                 p_mux_rst = p_apb_rst
             p_reg_sel = _add_port(f"reg_sel_{cname}", f"reg_sel_{cname}", width=sw)
-            p_sel_1hot = _add_port(f"mux_sel_1hot_{cname}", f"mux_sel_1hot_{cname}", width=n_par)
+            is_warm_gf = resets.warm and (not is_cold) and node.cell_type == "GF_MUX"
+            sel_obs = f"mux_sel_1hot_warm_q_{cname}" if is_warm_gf else f"mux_sel_1hot_{cname}"
+            p_sel_1hot = _add_port(sel_obs, sel_obs, width=n_par)
             dis = f"!{p_mux_rst} || {p_dft_sm}"
             body_lines.extend(
                 [

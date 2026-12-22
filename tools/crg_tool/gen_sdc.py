@@ -636,18 +636,26 @@ def _emit_reset_exceptions(
 
     csr_pats = " ".join(
         _fmt_pat(pat)
-        for pat in ("u_csr/*", "u_csr/*/*", "u_csr/*/*/*", "u_csr/*/*/*/*")
+        for pat in ("u_csr/*", "u_csr_*", "u_csr/*/*", "u_csr/*/*/*", "u_csr/*/*/*/*")
     )
 
     if has_sw_sync_rst:
         rst_pin_expr = f'[get_pins -quiet {_fmt_pat("u_rst_tree/*/rst_in_n")}]'
-        lines.extend(
-            [
-                f"{indent}# SW async reset assertion into crg_rst_sync (preserves sync-deassertion Recovery/Removal)",
+        lines.append(f"{indent}# SW async reset assertion into crg_rst_sync (preserves sync-deassertion Recovery/Removal)")
+        if dft:
+            lines.append(
                 f'{indent}set_false_path -from [get_cells -quiet [list {csr_pats}] -filter "is_sequential == true"] '
-                f"-through {rst_pin_expr}",
-            ]
-        )
+                f"-through {rst_pin_expr}"
+            )
+        else:
+            lines.extend(
+                [
+                    f'{indent}set _sw_csr [get_cells -quiet [list {csr_pats}] -filter "is_sequential == true"]',
+                    f"{indent}set _sw_rst {rst_pin_expr}",
+                    f"{indent}if {{[sizeof_collection $_sw_csr] > 0 && [sizeof_collection $_sw_rst] > 0}} "
+                    "{ set_false_path -from $_sw_csr -through $_sw_rst }",
+                ]
+            )
 
     return lines
 
@@ -950,18 +958,11 @@ def _cdc_paths(crg: AnalyzedCrg, hp: str, clocks: dict[str, list[_SdcLineage]],
 
     def shadow(node, dst, inst):
         tx = f"div_tx_buf_{node.name}_q*"
-        reg = "div_active" if node.cell_type == "DIV" else "div_act_q"
-        targets = [f"{inst}/{reg}*"]
-        if node.cell_type == "DIV":
-            targets.extend(f"{inst}/{r}*" for r in ("clk_pos_q", "is_div1_neg_q", "is_odd_neg_q", "at_wrap"))
-        elif node.cell_type == "CLKEN" and node.clken_leading:
-            targets.append(f"{inst}/clken_q*")
         if node.cell_type == "SYNC_DIV":
             _, index = crg.sync_div_by_clk[node.name]
-            targets.extend(f"{inst}/gen_ch_cnt[{index}]{sep}{reg}*" for sep in (".", "/"))
-            if node.sync_div_mode == "SYNC_50DUTY":
-                targets.extend(f"{inst}/gen_sync_50duty{sep}gen_ch[{index}]{sep}{r}*"
-                               for sep in (".", "/") for r in ("clk_pos_q", "is_div1_neg_q", "is_odd_neg_q"))
+            targets = [f"{inst}/gen_ch_cnt[{index}]{sep}div_latched_q*" for sep in (".", "/")]
+        else:
+            targets = [f"{inst}/div_latched_q*"]
         add(apb, dst, [], targets, tx)
 
     from .gen_rtl import _effective_rst_sync_clk
@@ -1216,20 +1217,28 @@ def _portable_view(target, mode):
                                         f"grp_{name}_async", blocks=blocks, portable=True,
                                         relations=relations, exclusive_lines=exclusions, entry_id=cfg.crg_id)
     rel = relations[0]
-    roots = {}
+    linked_dst = {(lk.dst_crg, lk.dst_signal) for lk in target.clock_links} if soc else set()
+    roots_all: dict[str, list[tuple[str, _SdcLineage, object]]] = defaultdict(list)
     apb_roots = set()
     exports = []
     records = []
     for c, hp, clocks in blocks:
+        cid = c.spec.config.crg_id
         apb_roots.update(l.root_source for l in clocks.get(c.spec.config.apb_clk_name, []))
         for source in c.spec.clk_sources:
+            if source.src_type == "SCAN" or (cid, source.name) in linked_dst:
+                continue
             for lin in clocks.get(source.name, []):
                 if lin.root_source == lin.sdc_clk_name:
-                    roots.setdefault(lin.root_source, (lin, source))
+                    roots_all[lin.root_source].append((cid, lin, source))
         for node in c.spec.clk_nodes:
             if node.export_port and node.cell_type != "CLKEN":
                 exports.append((c, node, clocks.get(node.name, [])))
         records.extend(_cdc_paths(c, hp, clocks, rel))
+    roots = {
+        k: sorted(v, key=lambda item: (item[0], item[2].name))[0][1:]
+        for k, v in sorted(roots_all.items())
+    }
 
     external = {}
     if soc:
@@ -1248,9 +1257,14 @@ def _portable_view(target, mode):
         port = ports[key]
         period = 1000 / lin.freq_max
         manifest["clock_inputs"].append(dict(port=port, role="cfg" if key in apb_roots else "func",
-                                              default_period_ns=period))
+                                              default_period_ns=period,
+                                              duty_cycle=round(src.duty_cycle, 4)))
         target_expr = st.root_targets[key] if soc else f"[get_ports {src.name}]"
-        internal = src.src_type == "LOCAL_PLL" or "/" in src.source_pin
+        entries = roots_all[key]
+        internal = (
+            any(s.src_type == "LOCAL_PLL" for _, _, s in entries)
+            or all("/" in s.source_pin for _, _, s in entries)
+        )
         if internal:
             manifest["clock_inputs"][-1]["internal"] = True
         root_cmd = f"create_clock -name {key} -period {period:.12g} -waveform {_fmt_waveform(period, src.duty_cycle)}"
@@ -1313,16 +1327,31 @@ def _portable_view(target, mode):
                  for n in c.spec.clk_nodes):
             item["mux_mode"] = "case"
         manifest["clock_outputs"].append(item)
+    # R6-01 invariant: internal clock_links targets must not leak into clock_inputs,
+    # and non-passthrough outputs must not self-depend.
+    if soc and linked_dst:
+        linked_names = {sig for _, sig in linked_dst}
+        true_root_names = {s.name for entries in roots_all.values() for _, _, s in entries}
+        for ci in manifest["clock_inputs"]:
+            if ci["port"] in linked_names and ci["port"] not in true_root_names:
+                raise AssertionError(f"Internal linked clock '{ci['port']}' leaked into clock_inputs")
+    for co in manifest["clock_outputs"]:
+        if co["port"] in co["derived_from"]:
+            raise AssertionError(f"Clock output '{co['port']}' self-depends in derived_from")
     lines.extend(["# [3] Functional propagation and boundary controls", "if {!$_dft} {"])
     for cmd in body:
-        if not cmd.startswith(("set_case_analysis ", "set_false_path ", "set_clock_sense ", "set_sense ")):
+        if not cmd.startswith((
+            "set_case_analysis ", "set_false_path ", "set_clock_sense ", "set_sense ",
+            "set _sw_csr ", "set _sw_rst ", "if {[sizeof_collection $_sw_csr]",
+        )):
             continue
         if "[get_ports " in cmd:
             sig = cmd.split("[get_ports ")[1].split("]")[0]
             integrated = cmd.replace(f"[get_ports {sig}]", f'[get_pins "${{_hier}}{sig}"]')
             lines.extend(["if {$_standalone} {", "    " + cmd, "} else {", "    " + integrated, "}"])
         else:
-            lines.append(re.sub(r'"(?=[^"]+/)', '"${_hier}', cmd))
+            mapped = re.sub(r'"(?=[^"]+/)', '"${_hier}', cmd).replace('"u_csr_*"', '"${_hier}u_csr_*"')
+            lines.append(mapped)
     lines.append("if {!$_standalone} {")
     for block, hp, _ in blocks:
         local = [src.name for src in block.spec.rst_sources if src.src_type not in {"TOP_IN", "POR"}]
@@ -1438,7 +1467,7 @@ def _portable_files(target, out_dir, emit_manifest):
         view, _ = _portable_view(target, profile)
         lines.extend(view)
     lines.extend(['} else {error "Unknown CRG_MODE $_mode"}', '# [6] Clear instance-local state',
-                  'unset -nocomplain _hier_in _standalone _hier _blk _extra_pins _pfx _mode _dft _names _period _mc _idx _gname _td _t_bus _t_min _skip _up _sync_cell _data _mb_src _mb_dst _src_names _dst_names _k'])
+                  'unset -nocomplain _hier_in _standalone _hier _blk _extra_pins _pfx _mode _dft _names _period _mc _idx _gname _td _t_bus _t_min _skip _up _sync_cell _data _mb_src _mb_dst _src_names _dst_names _k _sw_csr _sw_rst'])
     name = manifest["module"]
     sdc = out_dir / manifest["sdc_file"]
     write_script(sdc, _timing_text(lines, target) + "\n")
@@ -2128,23 +2157,14 @@ def _emit_func_or_mode_body(
         for rsrc in crg.spec.rst_sources:
             if always_hier and rsrc.src_type == "TOP_IN" and rsrc.name in stitched_rst_set:
                 continue
-            if not st.portable and not (vc_cdc and always_hier):
-                if vc_cdc:
-                    lines.append(f'if {{$_hp eq ""}} {{ set_false_path -from [get_ports {rsrc.name}] }}')
-                else:
-                    lines.append(_false_path_port_or_pin(rsrc.name, h_var, p_var, always_hier))
+            if not st.portable and not vc_cdc:
+                lines.append(_false_path_port_or_pin(rsrc.name, h_var, p_var, always_hier))
         for pll in crg.locked_plls:
-            if not st.portable and not (vc_cdc and always_hier):
-                if vc_cdc:
-                    lines.append(f'if {{$_hp eq ""}} {{ set_false_path -from [get_ports {pll.name}_lock] }}')
-                else:
-                    lines.append(_false_path_port_or_pin(f"{pll.name}_lock", h_var, p_var, always_hier))
+            if not st.portable and not vc_cdc:
+                lines.append(_false_path_port_or_pin(f"{pll.name}_lock", h_var, p_var, always_hier))
         if cfg.rst_mask_mode == "DEBUG_GATED" and crg.rst_mask_sources:
-            if not st.portable and not (vc_cdc and always_hier):
-                if vc_cdc:
-                    lines.append('if {$_hp eq ""} { set_false_path -from [get_ports lcs_debug_en] }')
-                else:
-                    lines.append(_false_path_port_or_pin("lcs_debug_en", h_var, p_var, always_hier))
+            if not st.portable and not vc_cdc:
+                lines.append(_false_path_port_or_pin("lcs_debug_en", h_var, p_var, always_hier))
         if cfg.enable_clk_obs and crg.clk_obs_sources:
             obs_sel_w = max(1, (len(crg.clk_obs_sources) - 1).bit_length())
             for bi in range(obs_sel_w):
@@ -2438,6 +2458,8 @@ def _emit_shared_external_clocks(
                     seen_pins.add(pp)
                     pin_paths.append(pp)
 
+        port_names.sort()
+        pin_paths.sort()
         per = _fmt_period(rep.freq_mhz_max)
         rep_src = soc.crg_by_mod[rep.dst_crg].clk_sources_map.get(rep.dst_signal)
         rep_duty = rep_src.duty_cycle if rep_src is not None else 50.0
