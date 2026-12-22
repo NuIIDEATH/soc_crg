@@ -2205,16 +2205,28 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
                 decode = f"({f.signal_name} < {f.width}'d{n_clk}) ? {decode} : {n_clk}'d1"
             lines.append(f"    wire [{n_clk-1}:0] mux_sel_1hot_next_{cname} = {decode};")
             if cname in warm_gf_mux_names:
+                # A request can return to its old value while the intervening
+                # selection is still in the synchronizer. Include the commit edge.
+                drain_load = cfg.cdc_sync_stages + 1
+                drain_w = max(3, drain_load.bit_length())
+                drain = f"mux_sel_1hot_drain_{cname}_q"
                 lines.extend(
                     [
                         f"    // Warm-reset GF_MUX '{cname}': warm register -> cold sync -> cold serialized commit",
                         f"    logic [{n_clk-1}:0] mux_sel_1hot_warm_q_{cname};",
                         f"    logic [{n_clk-1}:0] mux_sel_1hot_cold_sync_{cname};",
+                        f"    logic [{drain_w-1}:0] {drain};",
                         f"    always_ff @(posedge {apb_clk_eff} or negedge {apb_rst_eff}) begin",
                         f"        if (!{apb_rst_eff}) begin",
                         f"            mux_sel_1hot_warm_q_{cname} <= {n_clk}'d1;",
+                        f"            {drain} <= {drain_w}'d{drain_load};",
                         "        end else begin",
                         f"            mux_sel_1hot_warm_q_{cname} <= mux_sel_1hot_next_{cname};",
+                        f"            if (mux_sel_1hot_warm_q_{cname} != mux_sel_1hot_next_{cname}) begin",
+                        f"                {drain} <= {drain_w}'d{drain_load};",
+                        f"            end else if ({drain} != {drain_w}'d0) begin",
+                        f"                {drain} <= {drain} - {drain_w}'d1;",
+                        "            end",
                         "        end",
                         "    end",
                         f"    crg_cdc_sync #(.WIDTH({n_clk}), .SYNC_STAGES({cfg.cdc_sync_stages}), .RESET_VAL({n_clk}'d1)) "
@@ -2238,13 +2250,17 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
                 )
             else:
                 mux_rst = "por_rst_apb_sync_n" if (is_cold_mux and use_cold_csr) else apb_rst_eff
+                # Hold each GF_MUX request until the active channel acknowledges it.
+                guard = ""
+                if crg.clk_nodes_map[cname].cell_type == "GF_MUX":
+                    guard = f" if (mux_active_sel_{cname}_apb_sync == mux_sel_1hot_{cname})"
                 lines.extend(
                     [
                         f"    // Registered 1-hot select for MUX '{cname}' (clamps out-of-range sel to ch0)",
                         f"    always_ff @(posedge {apb_clk_eff} or negedge {mux_rst}) begin",
                         f"        if (!{mux_rst}) begin",
                         f"            mux_sel_1hot_{cname} <= {n_clk}'d1;",
-                        "        end else begin",
+                        f"        end else{guard} begin",
                         f"            mux_sel_1hot_{cname} <= mux_sel_1hot_next_{cname};",
                         "        end",
                         "    end",
@@ -2450,8 +2466,10 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
             if cname in warm_gf_mux_names:
                 lines.append(
                     f"    assign {f.signal_name} = (mux_active_sel_{cname}_apb_sync != mux_sel_1hot_{cname}) | "
+                    f"(mux_sel_1hot_{cname} != mux_sel_1hot_cold_sync_{cname}) | "
                     f"(mux_sel_1hot_{cname} != mux_sel_1hot_warm_q_{cname}) | "
-                    f"(mux_sel_1hot_warm_q_{cname} != mux_sel_1hot_next_{cname});"
+                    f"(mux_sel_1hot_warm_q_{cname} != mux_sel_1hot_next_{cname}) | "
+                    f"(|mux_sel_1hot_drain_{cname}_q) | (~apb_post_rst_cold_sync);"
                 )
             else:
                 lines.append(

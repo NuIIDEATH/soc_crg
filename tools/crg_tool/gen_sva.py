@@ -139,15 +139,22 @@ def generate_sva_sv(crg: AnalyzedCrg) -> str:
             else:
                 p_mux_rst = p_apb_rst
             p_reg_sel = _add_port(f"reg_sel_{cname}", f"reg_sel_{cname}", width=sw)
-            is_warm_gf = resets.warm and (not is_cold) and node.cell_type == "GF_MUX"
-            sel_obs = f"mux_sel_1hot_warm_q_{cname}" if is_warm_gf else f"mux_sel_1hot_{cname}"
+            sel_obs = f"mux_sel_1hot_{cname}"
+            implication = "|=>"
+            if node.cell_type == "GF_MUX":
+                if resets.warm and not is_cold:
+                    sel_obs = f"mux_sel_1hot_warm_q_{cname}"
+                else:
+                    # The committed channel may still be awaiting acknowledgement.
+                    sel_obs = f"mux_sel_1hot_next_{cname}"
+                    implication = "|->"
             p_sel_1hot = _add_port(sel_obs, sel_obs, width=n_par)
             dis = f"!{p_mux_rst} || {p_dft_sm}"
             body_lines.extend(
                 [
                     f"    property p_mux_oob_clamp_{cname};",
                     f"        @(posedge {p_apb_clk}) disable iff ({dis})",
-                    f"        ({p_reg_sel} >= {sw}'d{n_par}) |=> ({p_sel_1hot} == {n_par}'d1);",
+                    f"        ({p_reg_sel} >= {sw}'d{n_par}) {implication} ({p_sel_1hot} == {n_par}'d1);",
                     "    endproperty",
                     f"    a_mux_oob_clamp_{cname}: assert property (p_mux_oob_clamp_{cname})",
                     f'        else $error("[CRG_SVA] MUX \'{cname}\' failed to clamp out-of-range select to ch0!");',
