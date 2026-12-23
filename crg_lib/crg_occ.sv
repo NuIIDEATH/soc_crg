@@ -203,6 +203,8 @@ module crg_occ #(
     );
 
 `ifdef CRG_FORMAL
+`ifndef JASPER
+`ifndef VERILATOR
     // The scan controller holds capture mode through synchronizer latency
     // and the last falling edge, including when scan_clk is parked low.
     reg [5:0] low_age = 0;
@@ -216,6 +218,8 @@ module crg_occ #(
         assert (!(fast_gated && scan_gated));
         cover (fast_gated);
     end
+`endif
+`endif
 `endif
     crg_clk_or2 u_occ_or (
         .clk0    (fast_gated),

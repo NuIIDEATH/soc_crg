@@ -13,6 +13,8 @@
 from __future__ import annotations
 
 import re
+from itertools import permutations, product
+from collections import Counter
 import shutil
 import subprocess
 import sys
@@ -28,6 +30,7 @@ sys.path.insert(0, str(_REPO_ROOT / "examples"))
 
 from create_example_soc import build_all_examples
 from crg_gen import main as generate
+from verify_artifacts import verify
 from crg_tool.graph import analyze_crg
 from crg_tool.schema import load_crg_spec
 from crg_tool.yaml_io import dump_yaml, load_yaml
@@ -571,9 +574,22 @@ class TestLargeSocStressAndYamlWorkflow(unittest.TestCase):
                 self.assertEqual(len(list(exports.glob(f"*.{ext}"))), 7)
             self.assertFalse((out_dir / "specs").exists())
             portable = tmp_dir / "portable"
-            self.assertEqual(generate([*map(str, yaml_files), "-o", str(portable)]), 0)
+            csr = ["--run-peakrdl"] if shutil.which("peakrdl") else []
+            self.assertEqual(generate([*map(str, yaml_files), "-o", str(portable), *csr]), 0)
+            if csr:
+                backend = "verilator" if shutil.which("verilator") else "none"
+                self.assertEqual(verify(portable, tool=backend)[0], 7)
+            scripts = list(portable.rglob("*_jaspergold_cdc.tcl"))
+            self.assertEqual(len(scripts), 8)
+            for script in scripts:
+                self.assertNotIn("sync_enabler", script.read_text(), script)
             self.assertEqual(len(list(portable.rglob("*_sdc_manifest.yaml"))), 8)
             portable_sdc = portable / "soc_overview/sdc/soc_full.sdc"
+            view = portable_sdc.read_text()
+            self.assertLess(len(view.splitlines()), 10000)
+            self.assertEqual(view.count("set_clock_groups -asynchronous -allow_paths"), 1)
+            self.assertEqual(view.count("set_max_delay "), 3)
+            self.assertNotIn("-to $_sync_cell", view)
             modes = load_yaml((portable / "soc_overview/docs/soc_full_ir.yaml").read_text())["mode_map"]
             self.assertEqual(sum(len(m) for m in modes.values()), 24)
             try:
@@ -581,30 +597,66 @@ class TestLargeSocStressAndYamlWorkflow(unittest.TestCase):
             except ImportError:
                 print("[SKIP] Tcl unavailable. Skipping portable SDC evaluation only.")
             else:
-                tcl = tkinter.Tcl()
-                tcl.eval("""
-                    foreach cmd {get_ports get_clocks get_pins get_cells} {
-                        proc $cmd {args} {return [lindex $args end]}
-                    }
-                    foreach cmd {create_clock set_case_analysis set_clock_sense set_sense set_false_path
-                                 set_input_delay set_output_delay set_clock_groups set_max_delay} {
-                        proc $cmd {args} {}
-                    }
-                    proc all_clocks {} {return {clk vclk_async_rst}}
-                    proc remove_from_collection {items excl} {return [lsearch -all -inline -not -exact $items $excl]}
-                    proc sizeof_collection {items} {return [llength $items]}
-                    proc create_generated_clock {args} {incr ::generated}
-                """)
-                view = portable_sdc.read_text()
-                for mode in ["", *modes]:
-                    tcl.setvar("generated", 0)
+                def evaluate(script, mode):
+                    tcl = tkinter.Tcl()
                     tcl.setvar("CRG_MODE", mode)
-                    tcl.eval(view)
+                    tcl.eval("""
+                        foreach cmd {get_ports get_clocks get_cells} {
+                            proc $cmd {args} {return [lindex $args end]}
+                        }
+                        proc get_pins {args} {
+                            if {[lsearch -exact $args -of_objects] >= 0} {return [lindex $args 2]}
+                            return [lindex $args end]
+                        }
+                        foreach cmd {set_case_analysis set_clock_sense set_sense set_false_path
+                                     set_input_delay set_output_delay} {proc $cmd {args} {}}
+                        proc all_clocks {} {return {clk vclk_async_rst}}
+                        proc remove_from_collection {items excl} {return [lsearch -all -inline -not -exact $items $excl]}
+                        proc sizeof_collection {items} {return [llength $items]}
+                    """)
+                    periods, generated, pairs, bounds = {}, {}, Counter(), {}
+
+                    def clock(*args):
+                        periods[args[args.index("-name")+1]] = float(args[args.index("-period")+1])
+                        return ""
+
+                    def derived(*args):
+                        key = args[args.index("-name")+1]
+                        master = args[args.index("-master_clock")+1]
+                        kind = "-edges" if "-edges" in args else "-divide_by"
+                        generated[key] = (master, kind, args[args.index(kind)+1])
+                        return ""
+
+                    def groups(*args):
+                        if "-allow_paths" in args:
+                            members = [tcl.splitlist(args[i+1]) for i, arg in enumerate(args) if arg == "-group"]
+                            for x, y in permutations(members, 2):
+                                pairs.update(product(x, y))
+                        return ""
+
+                    def delay(value, *args):
+                        if "-through" in args or args[args.index("-from")+1].find("div_tx_buf") >= 0:
+                            bounds[args] = float(value)
+                        return ""
+
+                    for cmd, func in (("create_clock", clock), ("create_generated_clock", derived),
+                                      ("set_clock_groups", groups), ("set_max_delay", delay)):
+                        tcl.createcommand(cmd, func)
+                    tcl.eval(script)
+                    return periods, generated, pairs, bounds
+
+                for mode in ["", *modes]:
                     suffix = "mode_" + mode.lower() if mode else "func"
                     legacy = (out_dir / f"soc_overview/sdc/soc_full_{suffix}.sdc").read_text()
-                    expected = len(re.findall(r"(?m)^\s*create_generated_clock\s+", legacy))
-                    self.assertGreater(expected, 0)
-                    self.assertEqual(int(tcl.getvar("generated")), expected, suffix)
+                    periods, clocks, pairs, bounds = evaluate(view, mode)
+                    roots, expected, async_pairs, delays = evaluate(legacy, mode)
+                    self.assertTrue(clocks and pairs and bounds, suffix)
+                    self.assertEqual(clocks, expected, suffix)
+                    self.assertEqual(pairs, async_pairs, suffix)
+                    for actual, reference in ((periods, roots), (bounds, delays)):
+                        self.assertEqual(actual.keys(), reference.keys(), suffix)
+                        for key, val in reference.items():
+                            self.assertAlmostEqual(actual[key], val, delta=1e-4, msg=suffix)
 
             # 1. Verify full-chip YAML IR (NO JSON snapshot!)
             ov_dir = out_dir / "soc_overview"
@@ -706,7 +758,7 @@ class TestLargeSocStressAndYamlWorkflow(unittest.TestCase):
                 code = "\n".join(ln for ln in p.read_text(encoding="utf-8").splitlines() if not ln.lstrip().startswith("#"))
                 self.assertEqual(code.count("{"), code.count("}"), f"Unbalanced braces in {p}")
                 self.assertEqual(code.count("["), code.count("]"), f"Unbalanced brackets in {p}")
-                self.assertNotIn("{*}", code, f"Tcl 8.5-only '{{*}}' syntax found in {p}")
+                self.assertNotIn("{*}", code.replace("{*}$_async_args", ""), p)
                 if p.suffix == ".sdc":
                     for bad in ("eval ", "uplevel ", "get_attribute"):
                         self.assertNotIn(bad, code, f"Non-standard '{bad}' in {p}")

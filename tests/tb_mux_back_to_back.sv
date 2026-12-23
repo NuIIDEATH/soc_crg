@@ -2,8 +2,8 @@
 module tb_mux_back_to_back;
     bit rst_n, osc, sys, div4, pll, park;
     bit sel, enable, wr;
-    logic [11:0] addr;
-    logic [31:0] data, rd;
+    logic [11:0] addr = '0;
+    logic [31:0] data = '0, rd;
     wire ready, apb, err;
     bit cold;
     initial begin

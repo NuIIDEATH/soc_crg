@@ -127,27 +127,15 @@ class TestCadenceHandoff(unittest.TestCase):
         self.assertTrue(any(c[-1] == "high" and c[1] == "-reset" for c in calls))
         self.assertEqual([c for c in calls if c == ("check_cdc", "-extract")], [("check_cdc", "-extract")])
         extract_idx = calls.index(("check_cdc", "-extract"))
-        # ndff, reset, -set_order, and sync_enabler must all precede check_cdc -extract (no WCDC248/WCD010)
+        # ndff, reset and -set_order must all precede check_cdc -extract (no WCDC248/WCD010)
         self.assertTrue(any("ndff" in c and "crg_cdc_sync" in c for c in calls[:extract_idx]))
         self.assertTrue(any("reset" in c and "crg_rst_sync" in c for c in calls[:extract_idx]))
         self.assertTrue(any("-set_order" in c for c in calls[:extract_idx]))
-        maps = [c[-1] for c in calls[:extract_idx] if "sync_enabler" in c]
-        self.assertTrue(any("chip.cpu.u0.u_clk_tree." in m and "srcdomain clk_cpu_apb" in m for m in maps), maps)
-        self.assertTrue(any("grp_cap_en" in m for m in maps), maps)
-        self.assertTrue(any("div_cap_en" in m for m in maps), maps)
-        self.assertTrue(all("/" not in m for m in maps))
+        self.assertFalse(any("sync_enabler" in c for c in calls))
         func = cons.parent / "sdc/soc_full_vc_cdc.sdc"
         self.assertIn(("read_sdc", str(func)), calls)
         self.assertNotIn("set_false_path -through", func.read_text())
         self.assertIn("get_ports -quiet ext_pad_rst_n", func.read_text())
-        domains = {}
-        for line in func.read_text().splitlines():
-            if line.startswith("set CRG_DOM_"):
-                for clock in line.split("[list ")[1].split("]")[0].split():
-                    domains[clock] = line.split()[1]
-        for mapping in maps:
-            _, src, dst = (tcl.splitlist(pair)[1] for pair in tcl.splitlist(mapping))
-            self.assertNotEqual(domains[src], domains[dst])
         self.assertFalse(any("-waiver" in c for c in calls))
         for path in cons.glob("*_waiver.tcl"):
             tcl.eval(path.read_text())
@@ -567,7 +555,7 @@ class TestCadenceHandoff(unittest.TestCase):
             p_dir.write_text(dump_yaml(direct_doc), encoding="utf-8")
             analyze_crg(load_crg_spec(p_dir))
 
-            # R5-02: same-root asynchronous splits preserve distinct srcdomain/dstdomain in JG sync_enabler
+            # R5-02: same-root splits rely on structural recognition
             split_base = {
                 "config": {
                     "module_name": "split_crg", "crg_role": "TOP", "subsys_name": "SYS",
@@ -586,7 +574,7 @@ class TestCadenceHandoff(unittest.TestCase):
             p_sp1 = t / "split1.yaml"
             p_sp1.write_text(dump_yaml(split_base), encoding="utf-8")
             jg1 = generate_jaspergold_cdc_tcl(analyze_crg(load_crg_spec(p_sp1)))
-            self.assertIn("[list srcdomain ca] [list dstdomain cb]", jg1)
+            self.assertNotIn("sync_enabler", jg1)
             self.assertNotIn("[list srcdomain osc] [list dstdomain osc]", jg1)
 
             split_grp = {**split_base, "clock_groups": [], "clock_tree": [
@@ -596,7 +584,7 @@ class TestCadenceHandoff(unittest.TestCase):
             p_sp2 = t / "split2.yaml"
             p_sp2.write_text(dump_yaml(split_grp), encoding="utf-8")
             jg2 = generate_jaspergold_cdc_tcl(analyze_crg(load_crg_spec(p_sp2)))
-            self.assertIn("[list srcdomain ca] [list dstdomain cb]", jg2)
+            self.assertNotIn("sync_enabler", jg2)
 
             same_dom = {**split_base, "clock_groups": []}
             p_sp3 = t / "split_same.yaml"
@@ -608,7 +596,7 @@ class TestCadenceHandoff(unittest.TestCase):
             for label, top_flow, sub_flow, want_cmd, forbid_rx in (
                 ("top_asic_sub_fpga", "asic", "fpga", "set_sense -type clock -stop_propagation",
                  r"(?m)^\s*(?:_crg_dft_apply\s+)?set_clock_sense\b"),
-                ("top_fpga_sub_asic", "fpga", "asic", "set_clock_sense -stop_propagation",
+                ("top_fpga_sub_asic", "fpga", "asic", None,
                  r"(?m)^\s*(?:_crg_dft_apply\s+)?set_sense\b"),
             ):
                 with self.subTest(mixed_flow=label):
@@ -632,7 +620,10 @@ class TestCadenceHandoff(unittest.TestCase):
                     ]
                     for vp in views:
                         txt = vp.read_text(encoding="utf-8")
-                        self.assertIn(want_cmd, txt, str(vp))
+                        if want_cmd:
+                            self.assertIn(want_cmd, txt, str(vp))
+                        else:
+                            self.assertNotIn("set_clock_sense -stop_propagation", txt)
                         self.assertNotRegex(txt, forbid_rx, str(vp))
                     # Evaluate portable SDC with a strict single-dialect Tcl stub (only target command registered)
                     try:
@@ -854,7 +845,7 @@ class TestCadenceHandoff(unittest.TestCase):
                                              capture_output=True, text=True, check=False)
                         self.assertEqual(sim.returncode, 0, f"R6-01 ph={ph} {extra}:\n{sim.stdout}\n{sim.stderr}")
 
-            # R6-03: Parent explicit ASYNC rule propagates to child JG sync_enabler & deduplicates if repeated
+            # R6-03: Repeated ASYNC rules do not introduce manual enablers
             parent_doc = {
                 "config": {
                     "module_name": "p_crg", "crg_role": "TOP", "subsys_name": "TOP",
@@ -887,7 +878,6 @@ class TestCadenceHandoff(unittest.TestCase):
                 ],
                 "reset_tree": [],
             }
-            jg_outputs = []
             for dup in (False, True):
                 d_r603 = t / f"r603_{int(dup)}"
                 d_r603.mkdir()
@@ -897,11 +887,7 @@ class TestCadenceHandoff(unittest.TestCase):
                 out_603 = t / f"out_603_{int(dup)}"
                 self.assertEqual(main([str(d_r603 / "p_crg.yaml"), "-o", str(out_603)]), 0)
                 jg_txt = (out_603 / "soc_overview/constraints/soc_full_jaspergold_cdc.tcl").read_text(encoding="utf-8")
-                enablers = [ln for ln in jg_txt.splitlines() if "u_cc.div_cap_en" in ln and "sync_enabler" in ln]
-                self.assertEqual(len(enablers), 1, f"dup={dup}: {enablers}")
-                self.assertIn("[list srcdomain ca] [list dstdomain cb]", enablers[0])
-                jg_outputs.append(enablers)
-            self.assertEqual(jg_outputs[0], jg_outputs[1])
+                self.assertNotIn("sync_enabler", jg_txt)
 
             try:
                 import tkinter
@@ -1447,7 +1433,10 @@ class TestCadenceHandoff(unittest.TestCase):
         self.assertIn("en_latched = en | scan_en", icg)
 
     def test_vc_cdc_waiver_template(self):
-        import tkinter
+        try:
+            import tkinter
+        except ImportError:
+            self.skipTest("Tcl interpreter unavailable")
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
             out_blk = t / "blk"

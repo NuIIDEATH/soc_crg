@@ -4,7 +4,8 @@ module tb_stress_primitives;
     bit rst_n, fast, scan, se = 1, si, park;
     int half_scan = 2000;
     bit [5:0] done;
-    always #500 fast = !fast;
+    // Let coincident randomized stimulus settle before clock-edge sampling.
+    always #500 fast <= !fast;
     initial forever begin
         #(half_scan);
         if (!park) scan = !scan;
@@ -178,13 +179,15 @@ module tb_stress_primitives;
                 for (int k=0;k<4;k++) ratios[4*k+:4]=4'($urandom_range(1,8));
                 #($urandom_range(1,999));
                 update=!update;
-                wait (grp.do_atomic_upd);
-                #($urandom_range(1,1300));
+                do @(posedge fast); while (grp.do_atomic_upd !== 1'b1);
+                #1;  // Sample after the commit NBA, before the next parent edge.
+                assert (upd_ack == update && (&tick)) else $fatal(1, "missing atomic update");
+                // In ICG mode the alignment monitor checks the following rising edge.
+                @(posedge fast);
+                #2;
+                #($urandom_range(1, 496));
                 gates=4'($urandom);
                 requests=4'($urandom);
-                wait (upd_ack==update);
-                #1;
-                assert (&tick);
                 #12000;
                 assert (enabled==(gates|requests));
                 gates=15; requests=0;

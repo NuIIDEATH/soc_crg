@@ -110,9 +110,9 @@ class TestCdcTiming(unittest.TestCase):
         self.assertIn("set_clock_groups -asynchronous -allow_paths", s)
         self.assertIn("set _cdc_default_max 20.0", s)
         self.assertNotIn("-datapath_only", s)
-        self.assertIn("-through $_data -to $_sync_cell", s)
+        self.assertIn("-through $_data -to $_sync_pins", s)
         self.assertIn("set _sync_cell [get_cells", s)
-        self.assertEqual(s.count("-from $_mb_src -to $_mb_dst"), 3)
+        self.assertEqual(s.count("-from $_mb_src -to $_mb_dst"), 1)
         for inst in ("u_sync_load_tgl", "u_sync_upd_tgl", "u_sync_sw_en", "u_sync_div_ack_clk_data"):
             self.assertIn(inst + "/d_async", s)
         for sep in (".", "/"):
@@ -124,6 +124,26 @@ class TestCdcTiming(unittest.TestCase):
             self.assertIn(pattern, s)
         self.assertNotIn("gen_extra_asic", s)
         self.assertNotIn("u_sync_hw_req", s)
+
+    def test_input_pin_filter_fallback(self):
+        portable = self.generate()
+        self.generate("--legacy-sdc", inputs=[self.yaml])
+        for view in (portable, (self.root / "sdc/crossing_func.sdc").read_text()):
+            self.assertIn("proc _crg_sync_in_pins", view)
+            self.assertNotIn("-to $_sync_cell", view)
+            self.assertIn("-through $_data -to $_sync_pins", view)
+            tcl, calls = self.interpreter()
+            tcl.eval("""
+                proc get_pins {args} {
+                    if {[lsearch -exact $args -of_objects] < 0} {return [lindex $args end]}
+                    if {[lindex $args end] ne "DIRECTION==IN && !IS_CLOCK"} {error "unsupported attribute"}
+                    return mapped/D
+                }
+            """)
+            tcl.eval(view)
+            sync = [c for c in calls if c[0] == "set_max_delay" and "-through" in c]
+            self.assertTrue(sync)
+            self.assertTrue(all(c[-1] == "mapped/D" for c in sync))
 
     def test_recovery_and_exclusive_branches(self):
         self.yaml.write_text(SPEC.replace("src_type: PLL", "src_type: PLL\n    has_lock: true")
@@ -283,25 +303,27 @@ clock_tree:"""))
             domains = re.findall(r"(?m)^set CRG_DOM_\S+ \[list (.*?)\]", s)
             expected = {(a, b) for x, y in itertools.permutations(domains, 2)
                         for a in x.split() for b in y.split()}
+            tcl, calls = self.interpreter()
+            tcl.eval(s)
             actual = set()
-            for cmd in s.replace("\\\n", "").splitlines():
-                if not cmd.startswith("set_clock_groups "):
-                    continue
-                groups = re.findall(r"-group \[get_clocks -quiet \[list (.*?)\]\]", cmd)
-                pairs = {(a, b) for x, y in itertools.permutations(groups, 2)
-                         for a in x.split() for b in y.split()}
-                if "_exclusive" in cmd:
-                    expected -= pairs
-                elif "-allow_paths" in cmd:
-                    self.assertFalse(actual & pairs)
-                    actual.update(pairs)
+            layer = []
+            holds = []
+            for cmd in calls:
+                if cmd[0] == "set_clock_groups":
+                    groups = [tcl.splitlist(cmd[i+1]) for i, token in enumerate(cmd) if token == "-group"]
+                    pairs = {(a,b) for x,y in itertools.permutations(groups, 2) for a in x for b in y}
+                    if any("_exclusive" in token for token in cmd):
+                        expected -= pairs
+                    elif "-allow_paths" in cmd:
+                        self.assertFalse(actual & pairs)
+                        actual.update(pairs)
+                if (cmd[0] == "set_max_delay" and cmd[1] == "20.0") or "-hold" in cmd:
+                    target = layer if cmd[0] == "set_max_delay" else holds
+                    target.extend(itertools.product(tcl.splitlist(cmd[cmd.index("-from")+1]),
+                                                    tcl.splitlist(cmd[cmd.index("-to")+1])))
             self.assertEqual(expected, actual, path)
-            layer = [(a, b) for x, y in re.findall(r"(?m)^    \{([^{}]*)\} \{([^{}]*)\}$", s)
-                     for a in x.split() for b in y.split()]
             self.assertCountEqual(layer, expected, path)
-            if expected:
-                for command in ("set_max_delay $_cdc_default_max -ignore_clock_latency", "set_false_path -hold"):
-                    self.assertIn(command + " -from [get_clocks $_g_src] -to [get_clocks $_g_dst]", s)
+            self.assertCountEqual(holds, expected, path)
 
     def test_logical_exclusion_and_mixed_mux(self):
         self.yaml.write_text(SPEC + """clock_groups:
@@ -313,7 +335,7 @@ clock_tree:"""))
 """)
         s = self.generate()
         self.assertIn("-logically_exclusive", s)
-        self.assertNotIn("set _mb_src ", s)
+        self.assertNotIn("div_tx_buf_", s)
         self.assertNotIn("u_sync_load_tgl/d_async", s)
         self.generate(inputs=[ROOT / "examples/subsys_cpu_crg.xlsx"])
         cpu = (self.root / "sdc/cpu_subsys_crg.sdc").read_text()
@@ -380,11 +402,12 @@ clock_tree:"""))
             for path in paths:
                 with self.subTest(view=path.name):
                     view = path.read_text()
+                    self.assertIn("read_xdc -unmanaged", view)
                     self.assertNotIn("is_sequential == true", view)
                     if path.name in {"soc_full.sdc", "soc_full_func.sdc"}:
                         self.assertIn('-filter "IS_SEQUENTIAL"', view)
                     for token in ("sizeof_collection", "remove_from_collection", "-allow_paths",
-                                  "-ignore_clock_latency", "-of_objects", "set_false_path -hold"):
+                                  "-ignore_clock_latency", "set_clock_sense -stop_propagation", "set_false_path -hold"):
                         self.assertNotIn(token, view)
                     self.assertNotRegex(view, r"set_clock_groups\s+-asynchronous")
                     tcl, calls = self.interpreter(fpga=True)
@@ -455,7 +478,7 @@ clock_tree:"""))
         for path in files:
             with self.subTest(path=path.name):
                 s = path.read_text()
-                self.assertNotRegex(s, r"\b(get_attribute|get_db|get_property|all_fanout|proc|eval|global)\b|-of_objects|-datapath_only|/(CK|CP|D)\b")
+                self.assertNotRegex(s, r"\b(get_attribute|get_db|get_property|all_fanout|eval|global)\b|-datapath_only|/(CK|CP|D)\b")
                 tcl, calls = self.interpreter()
                 tcl.eval(s)
                 if path.name.endswith("_vc_cdc.sdc"):
@@ -591,7 +614,7 @@ clock_groups:
 """)
         s = self.generate()
         self.assertIn(" -asynchronous -allow_paths", s)
-        self.assertIn("{osc} {pll_fast}", s)
+        self.assertRegex(s, r"\{osc\}\s+\{pll_fast\}")
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(main([str(self.yaml), "-o", str(self.root), "--legacy-sdc"]), 0)
         self.assertTrue((self.root / "sdc/crossing_func.sdc").is_file())

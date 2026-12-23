@@ -481,11 +481,22 @@ class _TclSdcRunner:
         names = []
         options = iter(args)
         filt = ""
+        owners = None
         for arg in options:
             if arg == "-filter":
                 filt = next(options)
+            elif cmd == "get_pins" and arg == "-of_objects":
+                owners = next(options).split()
             elif arg not in ("-quiet", "-hier", "-hierarchical"):
                 names.extend(arg.split())
+        if owners is not None:
+            if not owners or not all(c.startswith("cell:") and c in self.objects for c in owners):
+                check("-quiet" in args, f"invalid cell collection {owners}")
+                return ""
+            # Model the data input without assuming a particular mapped pin name.
+            pins = ["pin:" + cell.removeprefix("cell:") + "/D" for cell in owners]
+            self.objects.update(pins)
+            return " ".join(pins)
         if cmd == "get_clocks":
             found = []
             for name in names:
@@ -547,6 +558,9 @@ class _TclSdcRunner:
                   f"empty or undefined clock group {groups}")
         elif cmd in ("set_case_analysis", "set_sense", "set_clock_sense"):
             self._targets(args[-1])
+        elif cmd == "set_max_delay" and "-through" in args:
+            targets = self._targets(args[args.index("-to") + 1])
+            check(all(t.startswith("pin:") for t in targets), "expected synchronizer input pins")
         elif cmd == "sizeof_collection":
             return str(len(args[0].split()))
         elif cmd == "all_clocks":

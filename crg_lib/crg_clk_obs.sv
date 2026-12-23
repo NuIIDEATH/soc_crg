@@ -49,12 +49,16 @@ module crg_clk_obs #(
         for (genvar lvl = 0; lvl < SEL_W; lvl++) begin : gen_lvl
             localparam int STAGE_N = POW2_N >> (lvl + 1);
             for (genvar j = 0; j < STAGE_N; j++) begin : gen_mux
+`ifdef CRG_TECH_FPGA
+                assign mux_lvl[lvl+1][j] = obs_sel[lvl] ? mux_lvl[lvl][2*j+1] : mux_lvl[lvl][2*j];
+`else
                 crg_dft_clk_mux u_obs_mux (
                     .clk0    (mux_lvl[lvl][2*j]),
                     .clk1    (mux_lvl[lvl][2*j+1]),
                     .sel     (obs_sel[lvl]),
                     .clk_out (mux_lvl[lvl+1][j])
                 );
+`endif
             end
         end
     endgenerate
@@ -65,12 +69,16 @@ module crg_clk_obs #(
     logic clk_gated_in;
     assign clk_mux_out = mux_lvl[SEL_W][0];
 
+`ifdef CRG_TECH_FPGA
+    assign clk_selected = scan_mode ? scan_clk : clk_mux_out;
+`else
     crg_dft_clk_mux u_obs_scan_mux (
         .clk0    (clk_mux_out),
         .clk1    (scan_clk),
         .sel     (scan_mode),
         .clk_out (clk_selected)
     );
+`endif
 
     // 3. Single reset synchronizer + CDC-safe input ICG & div_pow2 synchronizer
     logic               rst_sync_n;
@@ -150,12 +158,16 @@ module crg_clk_obs #(
         if (ALLOW_DIV1) begin : gen_allow_div1
             logic bypass_div1;
             assign bypass_div1 = (~scan_mode) & (obs_div_sync == '0);
+`ifdef CRG_TECH_FPGA
+            assign clk_obs_out = bypass_div1 ? clk_gated_in : obs_out_q;
+`else
             crg_dft_clk_mux u_obs_div1_mux (
                 .clk0    (obs_out_q),
                 .clk1    (clk_gated_in),
                 .sel     (bypass_div1),
                 .clk_out (clk_obs_out)
             );
+`endif
         end else begin : gen_debug_bus_safe
             assign clk_obs_out = obs_out_q;
         end

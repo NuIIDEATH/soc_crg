@@ -96,7 +96,23 @@ module properties;
 `endif
 `ifdef CHECK_occ
     (* anyseq *) reg scan, se, si;
+`ifdef JASPER
+    // Sample both gated clocks on the independent harness timebase.
+    reg [5:0] low_age;
+    always @(posedge gclk) begin
+        if (!rst_n) assume (!scan && se);
+        if (!rst_n || dut.shift_active) low_age <= 6'd0;
+        else if (low_age < 6'd32) low_age <= low_age + 6'd1;
+        if (rst_n && $past(rst_n) && $rose(dut.shift_active))
+            assume (low_age >= 6'd24);
+        if (rst_n) begin
+            assert (!(dut.fast_gated && dut.scan_gated));
+            cover (dut.fast_gated);
+        end
+    end
+`else
     always @($global_clock) if (!rst_n) assume (!scan && se);
+`endif
     crg_occ #(.CAPTURE_PULSES(4)) dut (
         .fast_clk(clk), .scan_clk(scan), .rst_n(rst_n), .scan_mode(1'b1), .atpg_mode(1'b1),
         .atspeed_mode(1'b1), .occ_bypass(1'b0), .scan_en(se), .occ_si(si),

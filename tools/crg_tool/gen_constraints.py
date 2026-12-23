@@ -832,7 +832,6 @@ def _divider_enablers(crg: AnalyzedCrg) -> list[tuple[str, str, str]]:
 
 def _jaspergold_script(
     name: str, crgs: list[AnalyzedCrg], paths: dict[str, str], soc: StitchedSoc | None = None,
-    lineage: dict[str, dict[str, list[_SdcLineage]]] | None = None,
 ) -> str:
     # Jasper's rule thresholds are global. Match the shortest legal chain in mixed designs.
     n_min = min((c.spec.config.cdc_sync_stages for c in crgs), default=2)
@@ -863,37 +862,6 @@ def _jaspergold_script(
     # A shared external POR is a root at every fanout pin. Only derived links are internal.
     internal = {(lk.dst_crg, lk.dst_signal) for lk in soc.reset_links if not lk.is_shared_root} if soc else set()
     is_stitched = soc is not None
-    # Pre-collect final cross-CRG async groups and explicit ASYNC clock_groups across all CRGs in scope (R6-03).
-    clocks_by_crg: dict[str, dict[str, list]] = {
-        c.spec.config.crg_id: (lineage[c.spec.config.crg_id] if lineage is not None else _compute_sdc_lineages(c))
-        for c in crgs
-    }
-    all_group_members: dict[str, set[str]] = defaultdict(set)
-    for clks_c in clocks_by_crg.values():
-        for lin_list in clks_c.values():
-            for lin in lin_list:
-                all_group_members[lin.async_group].add(lin.sdc_clk_name)
-    all_explicit_pairs: list[tuple[set[str], set[str]]] = []
-    all_explicit_split_clks: set[str] = set()
-    for c_rule in crgs:
-        clks_r = clocks_by_crg[c_rule.spec.config.crg_id]
-        for rule in c_rule.spec.clock_groups:
-            if rule.relation != "ASYNC":
-                continue
-            groups = [
-                {lin.sdc_clk_name for key in branch for lin in clks_r.get(key, [])}
-                for branch in rule.groups
-            ]
-            for a in groups:
-                all_explicit_split_clks |= a
-                for b in groups:
-                    if a is not b:
-                        all_explicit_pairs.append((a, b))
-
-    def _jg_domain_name(lin) -> str:
-        return lin.sdc_clk_name
-
-    schemes = []
     orders = []
     for crg in crgs:
         cfg = crg.spec.config
@@ -943,37 +911,6 @@ def _jaspergold_script(
             for child in roots:
                 if child != cfg.por_rst_name:
                     orders.append(f'check_cdc -reset -set_order [list "$_jg_prefix({cid}){cfg.por_rst_name}" "$_jg_prefix({cid}){child}"]')
-        clocks = clocks_by_crg[cid]
-        destinations = {f"u_clk_tree/u_{n.name}": n.parents[0] for n in crg.spec.clk_nodes
-                        if n.cell_type in {"DIV", "CLKEN"}}
-        destinations.update({f"u_clk_tree/u_sync_grp_{g.group_name}": g.parent_clk for g in crg.sync_div_groups})
-        seen_enablers: set[tuple[str, str, str]] = set()
-        for instance, enable, _ in _divider_enablers(crg):
-            inst = f"$_jg_prefix({cid})" + instance.replace("/", ".")
-            for src in clocks[cfg.apb_clk_name]:
-                for dst in clocks[destinations[instance]]:
-                    explicit = any(
-                        src.sdc_clk_name in a and dst.sdc_clk_name in b
-                        for a, b in all_explicit_pairs
-                    )
-                    if src.async_group == dst.async_group and not explicit:
-                        continue
-                    src_dom = _jg_domain_name(src)
-                    dst_dom = _jg_domain_name(dst)
-                    if src_dom == dst_dom:
-                        if explicit and src.sdc_clk_name != dst.sdc_clk_name:
-                            src_dom, dst_dom = src.sdc_clk_name, dst.sdc_clk_name
-                        else:
-                            continue
-                    en_key = (f"{inst}.{enable}", src_dom, dst_dom)
-                    if en_key in seen_enablers:
-                        continue
-                    seen_enablers.add(en_key)
-                    schemes.append(
-                        "check_cdc -scheme -add sync_enabler -map [list "
-                        f'[list enable "{inst}.{enable}"] [list srcdomain {src_dom}] '
-                        f'[list dstdomain {dst_dom}]]'
-                    )
         lines.append("")
     lines.extend([
         "# Register custom synchronizer schemes & reset ordering before CDC extraction (avoids WCDC248).",
@@ -985,7 +922,6 @@ def _jaspergold_script(
         "    check_cdc -scheme -add reset -module crg_rst_sync -map $CRG_RST_SYNC_MAP",
         "}",
         *orders,
-        *schemes,
         "check_cdc -extract",
         "",
         "# Optional formal proof",
@@ -1683,7 +1619,7 @@ def write_full_soc_constraints(soc: StitchedSoc, out_dir: Path) -> list[Path]:
     vc_parts.extend(_VC_RUN)
 
     # 3. JasperGold CDC/RDC Tcl
-    jg_script = _jaspergold_script(pfx, soc.crgs, dict(mod_defaults), soc, all_lins)
+    jg_script = _jaspergold_script(pfx, soc.crgs, dict(mod_defaults), soc)
 
     p_dt = out_dir / f"{pfx}_dont_touch.tcl"
     p_vc = out_dir / f"{pfx}_vc_spyglass.tcl"

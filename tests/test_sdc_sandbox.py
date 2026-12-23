@@ -1,5 +1,6 @@
 """Exercise the same Tcl verification paths used by the release CLI."""
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -11,11 +12,34 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
 from crg_gen import main
+from crg_tool.gen_sdc import _SYNC_INPUTS
 from crg_tool.yaml_io import dump_yaml, load_yaml
 from verify_artifacts import PathMatcher, _TclSdcRunner, verify
 
 
 class TestSandbox(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("verilator"), "requires RTL lint")
+    def test_primitive_macro_guards(self):
+        for defines in ([], ["-DCRG_FORMAL"], ["-DCRG_FORMAL", "-DJASPER"]):
+            subprocess.run(["verilator", "--lint-only", "-Wall", "-Icrg_lib",
+                            *defines, "crg_lib/crg_occ.sv"], cwd=ROOT, check=True)
+        # No global buffer model provided. Any use in the observation tree fails lint.
+        subprocess.run(["verilator", "--lint-only", "-Wall", "-Icrg_lib",
+                        "-DCRG_TECH_FPGA", "-DCRG_FPGA_MUX_USE_BUFGMUX",
+                        "-GALLOW_DIV1=1'b1", "crg_lib/crg_clk_obs.sv"], cwd=ROOT, check=True)
+
+    @unittest.skipUnless(shutil.which("peakrdl") and shutil.which("verilator"), "requires CSR and RTL tools")
+    def test_fpga_portable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            self.assertEqual(main([str(ROOT / "examples/subsys_cpu_crg.xlsx"),
+                                   "--cdc-target-flow", "fpga", "--run-peakrdl", "-o", tmp]), 0)
+            sdc = (out / "sdc/cpu_subsys_crg.sdc").read_text()
+            self.assertIn("read_xdc -unmanaged", sdc)
+            self.assertNotIn("set_clock_sense -stop_propagation", sdc)
+            self.assertNotIn("sync_enabler", (out / "constraints/cpu_subsys_crg_jaspergold_cdc.tcl").read_text())
+            self.assertGreater(verify(out)[0], 0)
+
     def test_objects_and_clocks(self):
         matcher = PathMatcher({"u/gen[0]/ff", "u/clk", "u/out"})
         self.assertTrue(matcher.match(r"/u/gen\[0\].ff_reg[*]"))
@@ -40,6 +64,23 @@ class TestSandbox(unittest.TestCase):
                     runner.run(script, {}, ())
                     self.assertEqual(runner.run_gens, {"d"})
 
+    def test_sync_input_collection(self):
+        for matcher in (PathMatcher({"sync", "sync/d_async"}), None):
+            script = _SYNC_INPUTS + """
+                create_clock -name c -period 2 [get_ports a]
+                set cells [get_cells -quiet sync]
+                set pins [_crg_sync_in_pins $cells]
+                if {$pins ne "pin:sync/D"} {error "unexpected endpoint"}
+                set_max_delay 1 -ignore_clock_latency -from [get_clocks c] -through [get_pins sync/d_async] -to $pins
+                foreach bad {{} sync cell:unknown} {
+                    if {[llength [get_pins -quiet -of_objects $bad -filter {direction==in}]]} {error "invalid owner"}
+                }
+            """
+            _TclSdcRunner(matcher, {"a"}, set(), set()).run(script, {}, ())
+            for bad in ("get_pins -of_objects sync", "set_max_delay 1 -through [get_pins sync/d_async] -to $cells"):
+                with self.assertRaises(ValueError):
+                    _TclSdcRunner(matcher, {"a"}, set(), set()).run(script + bad, {}, ())
+
     def test_no_backend(self):
         with patch.dict(sys.modules, tkinter=None), patch("shutil.which", return_value=None):
             with self.assertRaisesRegex(ValueError, "tkinter.*tclsh"):
@@ -49,6 +90,7 @@ class TestSandbox(unittest.TestCase):
     def test_tclsh(self):
         with patch.dict(sys.modules, tkinter=None):
             self.test_objects_and_clocks()
+            self.test_sync_input_collection()
             with self.assertRaisesRegex(ValueError, "exec"):
                 _TclSdcRunner(None, set(), set(), set()).run("exec echo pwned", {}, ())
 
