@@ -1239,13 +1239,16 @@ def _boundary_delays(crg, clocks):
     return lines
 
 
-def _external_launches(crg, clocks, option, ports):
-    """Hardware requests are untimed internally unless the parent supplies their launch clocks."""
+def _external_launches(blocks, option, ports, manifest, *, soc):
+    """Describe each optional launch once, using the same port key for Tcl and the manifest."""
     lines = []
-    for n in crg.spec.clk_nodes:
-        if not n.hw_cg or n.cell_type not in {"ICG", "SYNC_DIV", "CLKEN"}:
-            continue
-        name = "hw_clk_req_" + _pub_name(crg, n.name)
+    requests = [(c, hp, clocks, n, "hw_clk_req_" + _pub_name(c, n.name))
+                for c, hp, clocks in blocks for n in c.spec.clk_nodes
+                if n.hw_cg and n.cell_type in {"ICG", "SYNC_DIV", "CLKEN"}]
+    counts = Counter(r[-1] for r in requests)
+    for crg, hp, clocks, n, raw in requests:
+        cid = crg.spec.config.crg_id
+        name = f"{cid}__{raw}" if counts[raw] > 1 else raw
         parent = n.parents[0]
         inst = "u_clk_tree/u_" + n.name
         if n.name in crg.cbc_by_clk:
@@ -1256,18 +1259,35 @@ def _external_launches(crg, clocks, option, ports):
             group, _ = crg.sync_div_by_clk[n.name]
             parent = group.parent_clk
             inst = "u_clk_tree/u_sync_grp_" + group.group_name
+        captures = clocks.get(parent, [])
+        if not captures:
+            continue
+        item = dict(port=name, in_clks_key=name, dst_clk=parent,
+                    dst_domains=list(dict.fromkeys(l.async_group for l in captures)),
+                    dst_root_ports=list(dict.fromkeys(ports[l.root_source] for l in captures)))
+        if soc:
+            item["crg_id"] = cid
+        manifest["hw_req_inputs"].append(item)
+        if not option:
+            continue
+        if hp:
+            inst = hp.strip("/") + "/" + inst
         insts = [inst + "/gen_hw_req" + sep + "u_sync_hw_req" for sep in ("/", ".")]
         launch = _SdcLineage(name, name, "", 0)
         records = [_CdcPath(launch, dest, crg.spec.config.cdc_sync_stages,
                             [i + pin for i in insts for pin in ("/d_async", "/d_async[*]")], _first_stage_cells(insts))
-                   for dest in clocks.get(parent, [])]
-        lines.extend([f"if {{!$_standalone && [info exists CRG_IN_CLKS({name})] && [llength $CRG_IN_CLKS({name})]}} {{",
-                      f"set _names({name}) $CRG_IN_CLKS({name})",
-                      f'if {{![info exists CRG_IN_PERIOD({name})] || ![string is double -strict $CRG_IN_PERIOD({name})]}} {{error "Missing or invalid CRG_IN_PERIOD({name})"}}',
-                      f"set _period({name}) $CRG_IN_PERIOD({name})",
-                      f'if {{$_period({name}) <= 0}} {{error "Invalid CRG_IN_PERIOD({name})"}}'])
-        lines.extend(_cell_delays(records, option, 1, {**ports, name: name}))
-        lines.append("}")
+                   for dest in captures]
+        # Fold only whole conditional blocks across operating modes.
+        request = [
+            f"if {{!$_standalone && [info exists CRG_IN_CLKS({name})] && [llength $CRG_IN_CLKS({name})]}} {{",
+            f"    set _names({name}) $CRG_IN_CLKS({name})",
+            f"    if {{![info exists CRG_IN_PERIOD({name})] || ![string is double -strict $CRG_IN_PERIOD({name})]}} "
+            f'{{error "Missing or invalid CRG_IN_PERIOD({name})"}}',
+            f"    set _period({name}) $CRG_IN_PERIOD({name})",
+            f'    if {{$_period({name}) <= 0}} {{error "Invalid CRG_IN_PERIOD({name})"}}',
+        ]
+        request.extend("    " + cmd for cmd in _cell_delays(records, option, 1, {**ports, name: name}))
+        lines.append("\n".join([*request, "}"]))
     return lines
 
 
@@ -1286,6 +1306,44 @@ def _timing_text(lines, target):
         text = text.replace("[sizeof_collection ", "[llength ")
         text = text.replace('-filter "is_sequential == true"', '-filter "IS_SEQUENTIAL"')
     return text
+
+
+def _portable_resets(target, blocks):
+    soc = isinstance(target, StitchedSoc)
+    linked, shared, external = set(), {}, {}
+    if soc:
+        for link in target.reset_links:
+            dest = (link.dst_crg, link.dst_signal)
+            if link.is_shared_root:
+                shared[dest] = link.src_signal
+                shared[link.src_crg, link.src_signal] = link.src_signal
+            else:
+                linked.add(dest)
+        external = {(ep.dst_crg, ep.dst_signal): ep.up_sig for ep in target.external_rst_ins}
+    parents, local = {}, []
+    for c, _, _ in blocks:
+        cid = c.spec.config.crg_id
+        for src in c.spec.rst_sources:
+            key = (cid, src.name)
+            if key in linked:
+                continue
+            port = external.get(key, shared.get(key, src.name))
+            item = dict(port=port, src_type=src.src_type, active_low=src.active_low)
+            if key in external or key in shared or src.src_type in {"TOP_IN", "POR"}:
+                item["owner_when_integrated"] = "parent"
+                if port not in parents or src.src_type != "TOP_IN":
+                    parents[port] = item
+            else:
+                item["owner_when_integrated"] = "crg"
+                if soc:
+                    item["crg_id"] = cid
+                local.append(item)
+    return [*parents.values(), *local]
+
+
+def _clear_internal(port):
+    return (f"unset -nocomplain ::CRG_INTERNAL_ROOT_CLKS(${{_pfx}}{port}) "
+            f"::CRG_INTERNAL_ROOT_PERIOD(${{_pfx}}{port})")
 
 
 def _portable_view(target, mode):
@@ -1325,11 +1383,11 @@ def _portable_view(target, mode):
                 if lin.root_source == lin.sdc_clk_name:
                     roots_all[lin.root_source].append((cid, lin, source))
         for node in c.spec.clk_nodes:
-            if node.export_port and node.cell_type != "CLKEN":
+            if node.export_port:
                 exports.append((c, node, clocks.get(node.name, [])))
         records.extend(_cdc_paths(c, hp, clocks, rel))
     roots = {
-        k: sorted(v, key=lambda item: (item[0], item[2].name))[0][1:]
+        k: min(v, key=lambda item: (item[0], item[2].name))
         for k, v in sorted(roots_all.items())
     }
 
@@ -1339,24 +1397,60 @@ def _portable_view(target, mode):
             for lin in lineages[ep.dst_crg].get(ep.dst_signal, []):
                 external[lin.root_source] = ep.up_sig
     ports = {}
-    for k, (_, src) in roots.items():
+    for k, (_, _, src) in roots.items():
         pin = src.source_pin
         port = external.get(k, pin if soc and pin and pin.upper() != "CRG_PIN" and "/" not in pin else src.name)
         ports[k] = k if port in ports.values() else port
-    manifest = dict(schema_version="1.0", module=name, sdc_file=name + ".sdc",
-                    clock_inputs=[], clock_outputs=[], exclusive_pairs=[], internal_cdc_pairs=[])
+    manifest = dict(schema_version="1.1", module=name, sdc_file=name + ".sdc",
+                    hier_scope="stitched_container" if soc else "crg_inst",
+                    clock_inputs=[], clock_outputs=[], clken_outputs=[], domains=[],
+                    exclusive_pairs=[], internal_cdc_pairs=[], hw_req_inputs=[],
+                    reset_inputs=_portable_resets(target, blocks), modes=[])
+    domain_ports = defaultdict(dict)
+    local_domains = set()
+    profiles = {}
+    for c, _, _ in blocks:
+        cid = c.spec.config.crg_id
+        if not soc:
+            profiles[cid] = mode
+        elif target.mode_map:
+            profiles[cid] = target.mode_map.get(mode, {}).get(cid)
+        else:
+            profiles[cid] = next((r for r in c.resolved_modes if r.mode.name == mode), None)
+    if mode is not None:
+        snapshot = dict(name=mode if soc else mode.mode.name)
+        if soc:
+            snapshot["sub_modes"] = {
+                cid: dict(mode=r.mode.name if r else None, voltage_mv=r.mode.voltage_mv if r else None)
+                for cid, r in profiles.items()
+            }
+        else:
+            snapshot["voltage_mv"] = mode.mode.voltage_mv
+        manifest["modes"].append(snapshot)
     # Store complete Tcl statements. Grouping by dependency depth keeps every
     # master ahead of its generated clocks even when modes select different parents.
     parts = defaultdict(list)
     depth = {}
     lines = []
-    for key, (lin, src) in roots.items():
+    for key, (owner, lin, src) in roots.items():
         port = ports[key]
         period = 1000 / lin.freq_max
-        manifest["clock_inputs"].append(dict(port=port, role="cfg" if key in apb_roots else "func",
-                                              default_period_ns=period,
-                                              duty_cycle=round(src.duty_cycle, 4)))
         target_expr = st.root_targets[key] if soc else f"[get_ports {src.name}]"
+        pin = src.source_pin.strip()
+        if "/" in pin:
+            scope = "block_pin"
+        elif (pin and pin.upper() != "CRG_PIN") or (
+                soc and not pin and src.src_type in {"OSC", "PAD"} and target_expr.startswith("[get_ports ")):
+            scope = "port"
+        else:
+            scope = "crg_pin"
+        dom = lin.async_group
+        domain_ports[dom][port] = None
+        if src.src_type != "TOP_IN":
+            local_domains.add(dom)
+        manifest["clock_inputs"].append(dict(port=port, role="cfg" if key in apb_roots else "func",
+                                              default_period_ns=period, duty_cycle=round(src.duty_cycle, 4),
+                                              src_type=src.src_type, async_group=dom, source_pin_scope=scope))
         entries = roots_all[key]
         internal = (
             any(s.src_type == "LOCAL_PLL" for _, _, s in entries)
@@ -1368,17 +1462,25 @@ def _portable_view(target, mode):
         lines.extend(["if {$_standalone} {", f"    {root_cmd} {target_expr}",
                       *([f"    {root_cmd} -add {st.extra_roots[key]}"] if key in st.extra_roots else []),
                       f"    set _names({key}) {{{key}}}",
-                      f"    set _period({key}) {period:.12g}"])
+                      f"    set _period({key}) {period:.12g}",
+                      f"    set ::CRG_CLK_PERIOD({key}) $_period({key})",
+                      f'    set ::CRG_CLK_DOMAIN({key}) "${{_pfx}}{dom}"'])
         if internal:
+            lines.append("    " + _clear_internal(port))
+            rel_h = target.rel_hier_by_crg.get(owner, "").strip("/") if soc else ""
+            anchor_pin = f"{rel_h}/{src.name}" if rel_h else src.name
             anchor = (re.sub(r'"(?=[^"]+/)', '"${_hier}', target_expr)
-                      if target_expr.startswith("[get_pins ") else f'[get_pins "${{_hier}}{src.name}"]')
+                      if target_expr.startswith("[get_pins ") else f'[get_pins "${{_hier}}{anchor_pin}"]')
             if not soc and "/" in src.source_pin:
                 anchor = f'[get_pins "${{_blk}}{src.source_pin}"]'
             lines.extend([f"}} elseif {{![info exists CRG_IN_CLKS({port})]}} {{",
                           f'    set _names({key}) [list "${{_pfx}}{key}"]',
                           f"    set _period({key}) {period:.12g}",
                           f"    create_clock -name ${{_pfx}}{key} -period {period:.12g} -waveform {_fmt_waveform(period, src.duty_cycle)} {anchor}",
-                          f"    set ::CRG_INTERNAL_ROOT_CLKS(${{_pfx}}{port}) $_names({key})"])
+                          f"    set ::CRG_CLK_PERIOD(${{_pfx}}{key}) $_period({key})",
+                          f'    set ::CRG_CLK_DOMAIN(${{_pfx}}{key}) "${{_pfx}}{dom}"',
+                          f"    set ::CRG_INTERNAL_ROOT_CLKS(${{_pfx}}{port}) $_names({key})",
+                          f"    set ::CRG_INTERNAL_ROOT_PERIOD(${{_pfx}}{port}) $_period({key})"])
             if key in st.extra_roots:
                 extra = re.sub(r'"(?=[^"]+/)', '"${_hier}', st.extra_roots[key])
                 lines.append(f"    create_clock -name ${{_pfx}}{key} -period {period:.12g} "
@@ -1387,6 +1489,8 @@ def _portable_view(target, mode):
                       f"    if {{![info exists CRG_IN_CLKS({port})] || ![llength $CRG_IN_CLKS({port})] || ![info exists CRG_IN_PERIOD({port})] || ![string is double -strict $CRG_IN_PERIOD({port})] || $CRG_IN_PERIOD({port}) <= 0}} {{error \"Missing or invalid CRG clock input {port}\"}}",
                       f"    set _names({key}) $CRG_IN_CLKS({port})",
                       f"    set _period({key}) $CRG_IN_PERIOD({port})"])
+        if internal:
+            lines.append("    " + _clear_internal(port))
         if key in st.extra_roots:
             # Inherited clocks must propagate from the parent. Recreating them
             # here would replace their upstream waveform and master relation.
@@ -1400,7 +1504,15 @@ def _portable_view(target, mode):
         lines.append("}")
         parts["roots"].append("\n".join(lines))
         lines = []
-    for key, master, src, tgt, spec, div in st.generated:
+    root_for = {key: key for key in roots}
+    for key, master, src, tgt, spec, div, dom, override in st.generated:
+        root_for[key] = root_for[master]
+        domain_ports[dom][ports[root_for[key]]] = None
+        domain = f'"${{_pfx}}{dom}"'
+        if override:
+            local_domains.add(dom)
+        else:
+            domain = f"[expr {{[info exists ::CRG_CLK_DOMAIN($_mc)] ? $::CRG_CLK_DOMAIN($_mc) : {domain}}}]"
         src, tgt = (re.sub(r'"(?=[^"]+/)', '"${_hier}', x) for x in (src, tgt))
         lines.extend([f"set _period({key}) [expr {{$_period({master}) * {div}}}]",
                       f"set _names({key}) {{}}", "set _idx 0",
@@ -1408,10 +1520,19 @@ def _portable_view(target, mode):
                       f'    set _gname "${{_pfx}}{key}"',
                       f'    if {{[llength $_names({master})] > 1}} {{append _gname "_m${{_idx}}"}}',
                       f"    create_generated_clock -name $_gname -source {src} -master_clock [get_clocks $_mc] -add {spec} {tgt}",
+                      f"    set _mc_per [expr {{[info exists ::CRG_CLK_PERIOD($_mc)] ? $::CRG_CLK_PERIOD($_mc) : $_period({master})}}]",
+                      f"    set ::CRG_CLK_PERIOD($_gname) [expr {{$_mc_per * {div}}}]",
+                      f"    set ::CRG_CLK_DOMAIN($_gname) {domain}",
                       f"    lappend _names({key}) $_gname", "    incr _idx", "}"])
         depth[key] = depth.get(master, 0) + 1
         parts[depth[key]].append("\n".join(lines))
         lines = []
+    for dom, clocks in st.async_groups.items():
+        args = " ".join(f"$_names({k})" for k in dict.fromkeys(c.token for c in clocks))
+        value = f"[concat {args}]" if args else "{}"
+        parts["exports"].append(f"set ::CRG_DOMAIN_CLKS(${{_pfx}}{dom}) {value}")
+        manifest["domains"].append(dict(name=dom, tcl_key=dom, source_ports=list(domain_ports[dom]),
+                                        ownership="local" if dom in local_domains else "inherited"))
     counts = Counter(n.name for _, n, _ in exports)
     for c, node, lins in exports:
         port = node.name
@@ -1419,9 +1540,31 @@ def _portable_view(target, mode):
             port = c.spec.config.crg_id + "__" + port
         keys = list(dict.fromkeys(l.sdc_clk_name for l in lins))
         args = " ".join(f"$_names({k})" for k in keys)
-        parts["exports"].append(f"set ::CRG_OUT_CLKS(${{_pfx}}{port}) [concat {args}]")
-        item = dict(port=port, derived_from=list(dict.fromkeys(ports[l.root_source] for l in lins)),
-                    out_clks_key=port)
+        sources = list(dict.fromkeys(ports[l.root_source] for l in lins))
+        if node.cell_type == "CLKEN":
+            rm = profiles[c.spec.config.crg_id]
+            ratio = node.div_min if node.sw_ctrl else node.div_default
+            if rm:
+                ratio = rm.div_overrides.get(node.name, ratio)
+            ratio_expr = str(ratio) if keys else '""'
+            parents = f"[concat {args}]" if keys else "{}"
+            parts["exports"].extend([f"set ::CRG_CLKEN_RATIO(${{_pfx}}{port}) {ratio_expr}",
+                                     f"set ::CRG_CLKEN_PARENT_CLKS(${{_pfx}}{port}) {parents}"])
+            manifest["clken_outputs"].append(dict(port=port, derived_from=sources,
+                default_ratio=ratio if keys else None, out_ratio_key=port, parent_clks_key=port))
+            continue
+        if not keys:
+            names, period_expr = "{}", '""'
+        elif len(keys) == 1:
+            names, period_expr = args, f"$_period({keys[0]})"
+        else:
+            periods = ", ".join(f"$_period({k})" for k in keys)
+            names, period_expr = f"[concat {args}]", f"[expr {{min({periods})}}]"
+        parts["exports"].extend([f"set ::CRG_OUT_CLKS(${{_pfx}}{port}) {names}",
+                                 f"set ::CRG_OUT_PERIOD(${{_pfx}}{port}) {period_expr}"])
+        item = dict(port=port, derived_from=sources, out_clks_key=port, out_period_key=port,
+                    default_period_ns=min((1000 / l.freq_max for l in lins), default=None),
+                    async_groups=list(dict.fromkeys(l.async_group for l in lins)))
         if any(l.mux_tags for l in lins):
             item["mux_mode"] = "expand"
         elif any(n.cell_type in {"MUX", "GF_MUX"} and _pub_name(c, n.name) == _pub_name(c, node.name)
@@ -1469,10 +1612,15 @@ def _portable_view(target, mode):
     lines.append("}")
     controls.append("\n".join(lines))
     for group_name, flag, branches, cmd in exclusions:
-        controls.append(cmd)
+        controls.append("if {!$_defer_excl} {\n" + cmd + "\n}")
         expanded = " ".join("[concat " + " ".join(f"$_names({key})" for key in branch) + "]"
                             for branch in branches)
         controls.append(f'set ::CRG_EXCL_GROUPS(${{_pfx}}{group_name}) [list {flag} {expanded}]')
+    explicit = sorted(sorted(p) for p in rel.explicit - rel.exclusive)
+    manifest["explicit_async_pairs"] = dict(tcl_key="all", pairs=explicit)
+    args = " ".join(f"[list $_names({a}) $_names({b})]" for a, b in explicit)
+    value = f"[list {args}]" if args else "{}"
+    controls.append(f"set ::CRG_EXPLICIT_ASYNC_PAIRS(${{_pfx}}all) {value}")
     parts["async"] = groups
     lines = []
     reset_lines = _reset_boundary([(c, hp) for c, hp, _ in blocks], target if soc else None)
@@ -1493,14 +1641,19 @@ def _portable_view(target, mode):
     if not soc and reset_lines:
         lines.extend(_boundary_delays(target, st.lineages))
     parts["boundary"] = lines
+    option = None
     if cfg.cdc_constraint_mode == "layered":
         option = "-ignore_clock_latency" if cfg.cdc_target_flow == "asic" else "-datapath_only"
         parts["bounds"] = _cell_delays(records, option, cfg.cdc_sync_margin, ports)
-        if not soc:
-            external = _external_launches(target, st.lineages, option, ports)
-            if external:
-                parts["bounds"].append("\n".join(external))
-    review_notes: list[str] = []
+    parts["bounds"].extend(_external_launches(blocks, option, ports, manifest, soc=soc))
+    # Fold a complete MCP example as one unit, including in stitched (split-line) views.
+    review_notes = []
+    for cmd in body:
+        if cmd.startswith("# CLKEN '"):
+            review_notes.append(cmd)
+        elif cmd.startswith("#   set_multicycle_path ") and review_notes:
+            review_notes[-1] += "\n" + cmd
+    review_notes = [re.sub(r'"(?=[^"\n]+/)', '"${_hier}', note) for note in review_notes]
     for c, hp, clocks in blocks:
         bp = f"${{_hier}}{hp.strip('/')}/" if hp.strip("/") else "${_hier}"
         review_notes.extend(_emit_cbc_release_mcp_comments(c, bp, clocks, portable=True))
@@ -1515,9 +1668,14 @@ def _portable_view(target, mode):
     manifest["internal_cdc_pairs"] = [dict(src_port=a, dst_port=b, stages=n, has_multibit_bus=bus)
                                        for (a, b, n), bus in pairs.items()]
     manifest["exclusive_pairs"] = [
-        dict(name=name, relation=flag.lstrip("-"), branches=branches)
+        dict(name=name, tcl_key=name, relation=flag.lstrip("-"), branches=branches)
         for name, flag, branches, _ in exclusions
     ]
+    if mode is not None:
+        periods = {o["port"]: o["default_period_ns"] for o in manifest["clock_outputs"]}
+        ratios = {o["port"]: o["default_ratio"] for o in manifest["clken_outputs"]}
+        snapshot.update(gated_off_outputs=[p for p, v in {**periods, **ratios}.items() if v is None],
+                        output_periods_ns=periods, clken_ratios=ratios)
     return parts, manifest
 
 
@@ -1539,6 +1697,52 @@ def _portable_files(target, out_dir, emit_manifest):
     else:
         modes = [(r.mode.name, r) for r in target.resolved_modes]
         hier_key = target.spec.config.crg_id
+    default, manifest = _portable_view(target, None)
+    resolved = [(default, manifest)] + [_portable_view(target, profile) for _, profile in modes]
+    views = [v for v, _ in resolved]
+    # Keep the default contract for each key, adding keys found only in named modes.
+    manifest = dict(manifest, modes=[m for _, meta in resolved for m in meta["modes"]])
+
+    def union(field, key):
+        merged = {}
+        for _, meta in resolved:
+            for item in meta[field]:
+                merged.setdefault(item[key], item)
+        manifest[field] = list(merged.values())
+        return merged
+
+    inputs = union("clock_inputs", "port")
+    domains = union("domains", "name")
+    groups = union("exclusive_pairs", "name")
+    union("hw_req_inputs", "port")
+    internal = {k: i for k, i in inputs.items() if i.get("internal")}
+    # Clear only this instance's missing exports, leaving sibling instances intact.
+    for view, meta in resolved:
+        for dom in sorted(domains.keys() - {d["name"] for d in meta["domains"]}):
+            view["exports"].append(f"set ::CRG_DOMAIN_CLKS(${{_pfx}}{dom}) {{}}")
+        for group in sorted(groups.keys() - {g["name"] for g in meta["exclusive_pairs"]}):
+            view["controls"].append(f"unset -nocomplain ::CRG_EXCL_GROUPS(${{_pfx}}{group})")
+        for port in sorted(internal.keys() - {i["port"] for i in meta["clock_inputs"] if i.get("internal")}):
+            view["roots"].append(_clear_internal(port))
+
+    required = [i["port"] for i in manifest["clock_inputs"] if not i.get("internal")]
+    requests = [i["port"] for i in manifest["hw_req_inputs"]]
+    block_pin = not isinstance(target, StitchedSoc) and any(
+        i["source_pin_scope"] == "block_pin" for i in internal.values())
+    exports = ["OUT_CLKS", "OUT_PERIOD", "CLK_PERIOD", "CLK_DOMAIN", "DOMAIN_CLKS",
+               "EXPLICIT_ASYNC_PAIRS", "EXCL_GROUPS", "INTERNAL_ROOT_CLKS", "INTERNAL_ROOT_PERIOD"]
+    if manifest["clken_outputs"]:
+        exports.extend(["CLKEN_RATIO", "CLKEN_PARENT_CLKS"])
+    header = [
+        "# Modes: " + (", ".join(m["name"] for m in manifest["modes"]) or "default only"),
+        "# Required Inputs (integrated): CRG_IN_CLKS(p) / CRG_IN_PERIOD(p) for " + (", ".join(required) or "none"),
+        "# Optional Inputs: internal overrides " + (", ".join(internal) or "none"),
+        "# Hardware request inputs: " + (", ".join(requests) or "none"),
+        "# CRG_DEFER_EXCL_GROUPS (default 0), CRG_SYNC_PAIRS, CRG_DFT_MODE",
+        "# Exported Globals: " + " ".join("::CRG_" + x for x in exports),
+    ]
+    if block_pin:
+        header.append("# Optional CRG_BLK_HIER overrides the parent scope for internal block pins.")
     lines = [
         "# CRG_SDC_HIER / CRG_HIER unset or empty selects standalone. Otherwise provide CRG_IN_CLKS(port)",
         "# and CRG_IN_PERIOD(port) in ns. CRG_CLK_PREFIX prefixes derived clocks and exports.",
@@ -1556,17 +1760,19 @@ def _portable_files(target, out_dir, emit_manifest):
         'set _standalone [expr {$_hier_in eq ""}]',
         'set _hier ""',
         'if {!$_standalone} {set _hier "[string trimright $_hier_in /]/"}',
-        'set _blk [join [lrange [split [string trim $_hier /] /] 0 end-1] /]',
-        'if {[info exists CRG_BLK_HIER]} {set _blk [string trim $CRG_BLK_HIER /]}',
-        'if {$_blk ne ""} {append _blk /}',
+        'set _defer_excl [expr {[info exists CRG_DEFER_EXCL_GROUPS] && $CRG_DEFER_EXCL_GROUPS}]',
         'set _pfx [expr {[info exists CRG_CLK_PREFIX] ? $CRG_CLK_PREFIX : ""}]',
         'if {[string first / $_pfx] >= 0} {error "CRG_CLK_PREFIX cannot contain /"}',
         'set _dft [expr {[info exists CRG_DFT_MODE] && $CRG_DFT_MODE}]',
         'set _mode [expr {[info exists CRG_MODE] ? $CRG_MODE : ""}]',
     ]
     cfg = target.crg_by_mod[target.entry_crg_id].spec.config if isinstance(target, StitchedSoc) else target.spec.config
-    default, manifest = _portable_view(target, None)
-    views = [default] + [_portable_view(target, profile)[0] for _, profile in modes]
+    if block_pin:
+        lines.extend([
+            'set _blk [join [lrange [split [string trim $_hier /] /] 0 end-1] /]',
+            'if {[info exists CRG_BLK_HIER]} {set _blk [string trim $CRG_BLK_HIER /]}',
+            'if {$_blk ne ""} {append _blk /}',
+        ])
     lines.append('if {$_mode eq ""} {')
     for index, view in enumerate(views):
         if index:
@@ -1605,6 +1811,9 @@ def _portable_files(target, out_dir, emit_manifest):
     shared("exports")
     lines.extend(["# [3] Functional propagation and boundary controls", "if {!$_dft} {"])
     shared("controls")
+    lines.extend(["} else {", "    set ::CRG_EXPLICIT_ASYNC_PAIRS(${_pfx}all) {}"])
+    for group in groups:
+        lines.append(f"    unset -nocomplain ::CRG_EXCL_GROUPS(${{_pfx}}{group})")
     lines.extend(["}", "", "# [4] Standalone clock groups and default ceiling", "if {$_standalone} {"])
     if any(view["async"] for view in views):
         for view in views:
@@ -1618,10 +1827,10 @@ def _portable_files(target, out_dir, emit_manifest):
     # Review templates are comments, not executable mode commands.
     lines.extend(dict.fromkeys(line for view in views for line in view["review"]))
     lines.extend(['# [6] Clear instance-local state',
-                  'unset -nocomplain _hier_in _standalone _hier _blk _extra_pins _pfx _mode _view _dft _names _period _mc _idx _gname _k _sw_csr _sw_rst'])
+                  'unset -nocomplain _hier_in _standalone _hier _blk _extra_pins _pfx _mode _view _dft _defer_excl _names _period _mc _mc_per _idx _gname _k _sw_csr _sw_rst'])
     name = manifest["module"]
     sdc = out_dir / manifest["sdc_file"]
-    write_script(sdc, _timing_text(lines, target) + "\n")
+    write_script(sdc, "\n".join([*header, _timing_text(lines, target), ""]))
     meta = out_dir / f"{name}_sdc_manifest.yaml"
     if emit_manifest:
         meta.write_text(dump_yaml(manifest), encoding="utf-8")
@@ -1685,7 +1894,7 @@ class _BlockEmitState:
     root_targets: dict[str, str] = field(default_factory=dict)
     shared_pins: dict[tuple[str, str], list[str]] = field(default_factory=dict)
     portable: bool = False
-    generated: list[tuple] = field(default_factory=list)
+    generated: list[tuple[str, str, str, str, str, int, str, bool]] = field(default_factory=list)
     lineages: dict[str, list[_SdcLineage]] = field(default_factory=dict)
     async_groups: dict[str, list[_ClkExpr]] = field(default_factory=lambda: defaultdict(list))
     phys_excl_groups: dict[str, list[list[_ClkExpr]]] = field(default_factory=dict)
@@ -1781,7 +1990,7 @@ def _emit_gen_node_for_lineages(
         if node.cell_type in {"MUX", "GF_MUX"}:
             suffix = f"[{next(reversed(lin.mux_tags.values()))}]"
         internal = _pin_get(p_var, f"u_clk_tree/{inst}/clk_in{suffix}")
-        st.generated.append((gname, lin.sdc_clk_name, internal, tgt_pin, spec, eff_div))
+        st.generated.append((gname, lin.sdc_clk_name, internal, tgt_pin, spec, eff_div, dom, bool(node.async_group)))
         gclk_default = f'"${{{clk_prefix_var}}}{gname}"' if clk_prefix_var else gname
 
         if lin.is_multi_var:
@@ -2141,16 +2350,31 @@ def _emit_func_or_mode_body(
             incoming.extend(local_lineages.get(p, []))
 
         if node.cell_type == "CLKEN":
+            if st.portable:
+                off = mode_profile is not None and (pub in mode_off or cname in mode_off)
+                if not incoming or off:
+                    if incoming and node.icg_sw_ctrl:
+                        pins = ["sw_en", "clken_out"]
+                        if node.hw_cg:
+                            pins.append("hw_req")
+                        for pin in pins:
+                            obj = _pin_get(p_var, f"u_clk_tree/u_{cname}/{pin}")
+                            lines.append(f"set_case_analysis 0 {obj}")
+                    local_lineages[cname] = []
+                    continue
             eff_div = mode_div_ovr.get(cname, node.div_min if node.sw_ctrl else node.div_default)
+            local_lineages[cname] = list(incoming)
+            if st.portable and eff_div <= 1:
+                continue
+            hold = eff_div - 1 if st.portable else max(1, eff_div - 1)
             clken_pin = _pin_get(p_var, f"u_clk_tree/u_{cname}/clken_out")
             clken_notes.append(
                 f"# CLKEN '{pub}' (ratio=/{eff_div}, NOT a generated clock): apply on consumer FFs:\n"
                 f"#   set_multicycle_path {eff_div} -setup -from $regs -to $regs\n"
-                f"#   set_multicycle_path {max(1, eff_div - 1)} -hold  -from $regs -to $regs\n"
+                f"#   set_multicycle_path {hold} -hold  -from $regs -to $regs\n"
                 f"#   set_multicycle_path 1 -setup -through {clken_pin} -to $regs\n"
                 f"#   set_multicycle_path 0 -hold  -through {clken_pin} -to $regs"
             )
-            local_lineages[cname] = list(incoming)
             continue
 
         if node.cell_type in {"DIV", "SYNC_DIV"}:

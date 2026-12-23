@@ -471,6 +471,178 @@ clock_tree:"""))
             self.assertEqual(mode.clk_freqs["selected"], 0)
             self.assertNotIn("selected", mode.mux_locks)
 
+    def test_runtime_period_and_domain_lineage(self):
+        self.yaml.write_text(SPEC.replace("src_type: PLL",
+            "src_type: LOCAL_PLL\n    has_lock: true\n    source_pin: u_pll/OUT"))
+        script = self.generate()
+        self.assertIn("CRG_BLK_HIER", script)
+        self.assertIn("# Modes: default only", script)
+        meta = load_yaml((self.root / "sdc/crossing_sdc_manifest.yaml").read_text())
+        self.assertEqual(meta["hier_scope"], "crg_inst")
+        self.assertEqual(meta["clock_inputs"][1]["source_pin_scope"], "block_pin")
+        tcl, _ = self.interpreter()
+        tcl.eval(script)
+        self.assertEqual(float(tcl.getvar("CRG_CLK_PERIOD(pll_fast)")), 0.5)
+        self.assertEqual(float(tcl.getvar("CRG_OUT_PERIOD(clk_data)")), 1)
+        self.assertEqual(tcl.eval("set CRG_CLKEN_PARENT_CLKS(clk_enable)"), "pll_fast")
+        self.assertEqual(tcl.eval("set CRG_CLKEN_RATIO(clk_enable)"), "2")
+        self.assertEqual(tcl.eval("set CRG_DOMAIN_CLKS(fast)"), "pll_fast clk_data clk_grouped")
+        tcl.eval("set CRG_HIER u; set CRG_IN_CLKS(osc) cfg; set CRG_IN_PERIOD(osc) 10")
+        for prefix in ("npu0_", "npu1_"):
+            tcl.setvar("CRG_CLK_PREFIX", prefix)
+            tcl.eval(script)
+            self.assertEqual(tcl.getvar(f"CRG_CLK_DOMAIN({prefix}clk_data)"), prefix + "fast")
+            self.assertEqual(float(tcl.getvar(f"CRG_INTERNAL_ROOT_PERIOD({prefix}pll_fast)")), 0.5)
+        tcl.eval("""
+            set CRG_IN_CLKS(pll_fast) {ext_1g ext_24m}
+            set CRG_IN_PERIOD(pll_fast) 1.0
+            array set CRG_CLK_PERIOD {ext_1g 1.0 ext_24m 41.6667}
+            array set CRG_CLK_DOMAIN {ext_1g top_dom_a ext_24m top_dom_b}
+        """)
+        tcl.eval(script)
+        for i, (clk, per, dom) in enumerate([("ext_1g", 1, "top_dom_a"), ("ext_24m", 41.6667, "top_dom_b")]):
+            for key, factor in [(clk, 1), (f"npu1_clk_data_m{i}", 2)]:
+                self.assertAlmostEqual(float(tcl.getvar(f"CRG_CLK_PERIOD({key})")), factor * per)
+                self.assertEqual(tcl.getvar(f"CRG_CLK_DOMAIN({key})"), dom)
+        self.assertEqual(float(tcl.getvar("CRG_OUT_PERIOD(npu1_clk_data)")), 2)
+        self.assertEqual(tcl.eval("set CRG_CLKEN_PARENT_CLKS(npu1_clk_enable)"), "ext_1g ext_24m")
+        for suffix in ("CLKS", "PERIOD"):
+            self.assertEqual(tcl.eval(f"info exists CRG_INTERNAL_ROOT_{suffix}(npu1_pll_fast)"), "0")
+            self.assertEqual(tcl.eval(f"info exists CRG_INTERNAL_ROOT_{suffix}(npu0_pll_fast)"), "1")
+        self.assertEqual(tcl.eval("info exists _mc_per"), "0")
+
+    def test_portable_switch_and_defer(self):
+        import shutil
+        from crg_tool.yaml_io import dump_yaml
+        from verify_artifacts import verify
+        data = load_yaml(SPEC)
+        data["modes"] = [dict(name="TURBO", voltage_mv=900), dict(name="LP", voltage_mv=650)]
+        data["clk_sources"][1]["async_group"] = "slow"
+        data["clock_groups"] = [dict(group_name="cut", relation="ASYNC", groups=[["osc"], ["pll_fast"]])]
+        data["clock_tree"][-1].update(div_ratio="1-8 4", icg_mode="SW_ON_HW", modes=dict(TURBO="/4", LP="OFF"))
+        data["clock_tree"].extend([
+            dict(subsystem="SYS", clk_name="clk_aux", clk_src="pll_fast", icg_mode="SW_ON",
+                 modes=dict(LP="OFF"), export_port=True),
+            dict(subsystem="SYS", clk_name="clk_mix", clk_src="osc,clk_aux", mux_type="GF_MUX",
+                 sta_mux_policy="EXPAND", export_port=True),
+        ])
+        self.yaml.write_text(dump_yaml(data))
+        csr = ["--run-peakrdl"] if shutil.which("peakrdl") else []
+        script = self.generate(*csr)
+        if csr:
+            self.assertEqual(verify(self.root, tool="verilator" if shutil.which("verilator") else "none")[0], 1)
+        self.assertNotIn("CRG_BLK_HIER", script)
+        self.assertNotIn("ratio=/1,", script)
+        self.assertIn("set_multicycle_path 3 -hold", script)
+        meta = load_yaml((self.root / "sdc/crossing_sdc_manifest.yaml").read_text())
+        self.assertEqual(meta["explicit_async_pairs"], dict(tcl_key="all", pairs=[["osc", "pll_fast"]]))
+        self.assertEqual(meta["modes"][0]["clken_ratios"]["clk_enable"], 4)
+        self.assertEqual(meta["modes"][1]["gated_off_outputs"], ["clk_aux", "clk_enable"])
+        self.assertEqual(meta["modes"][1]["voltage_mv"], 650)
+        tcl, calls = self.interpreter()
+        tcl.eval("""
+            set CRG_HIER chip
+            array set CRG_IN_CLKS {osc ref pll_fast core}
+            array set CRG_IN_PERIOD {osc 11 pll_fast 0.7}
+            set CRG_DEFER_EXCL_GROUPS 1
+            set CRG_CLK_PREFIX pfx0_
+            set CRG_MODE TURBO
+        """)
+        tcl.eval(script)
+        self.assertFalse(any("-physically_exclusive" in c for c in calls))
+        self.assertEqual(tcl.eval("set CRG_CLKEN_RATIO(pfx0_clk_enable)"), "4")
+        self.assertEqual(tcl.eval("set CRG_EXPLICIT_ASYNC_PAIRS(pfx0_all)"), "{ref core}")
+        self.assertEqual(tcl.eval("array names CRG_EXCL_GROUPS"), "pfx0_grp_mux_clk_mix")
+        self.assertAlmostEqual(float(tcl.getvar("CRG_OUT_PERIOD(pfx0_clk_mix)")), 0.7)
+        tcl.eval("set CRG_MODE LP; set CRG_CLK_PREFIX pfx1_")
+        tcl.eval(script)
+        def sibling():
+            return {a: tcl.eval(f"array get {a} pfx1_*") for a in tcl.eval("info globals CRG_*").split()
+                    if tcl.eval(f"array exists {a}") == "1"}
+        saved = sibling()
+        calls.clear()
+        tcl.eval("set CRG_CLK_PREFIX pfx0_")
+        tcl.eval(script)
+        for pin in ("sw_en", "hw_req", "clken_out"):
+            self.assertIn(("set_case_analysis", "0", "chip/u_clk_tree/u_clk_enable/" + pin), calls)
+        for var in ("OUT_PERIOD(pfx0_clk_aux)", "OUT_CLKS(pfx0_clk_aux)", "CLKEN_RATIO(pfx0_clk_enable)",
+                    "CLKEN_PARENT_CLKS(pfx0_clk_enable)"):
+            self.assertEqual(tcl.eval("set CRG_" + var), "")
+        self.assertEqual(tcl.eval("array names CRG_EXCL_GROUPS pfx0_*"), "")
+        tcl.eval("set CRG_MODE TURBO; set CRG_DEFER_EXCL_GROUPS 0")
+        tcl.eval(script)
+        self.assertTrue(any("-physically_exclusive" in c for c in calls))
+        tcl.eval("set CRG_DFT_MODE 1")
+        tcl.eval(script)
+        self.assertEqual(tcl.eval("set CRG_EXPLICIT_ASYNC_PAIRS(pfx0_all)"), "")
+        self.assertEqual(tcl.eval("array names CRG_EXCL_GROUPS pfx0_*"), "")
+        self.assertEqual(tcl.eval("info exists _defer_excl"), "0")
+        self.assertEqual(sibling(), saved)
+
+    def test_stitched_portable_contract(self):
+        import shutil
+        from crg_tool.yaml_io import dump_yaml
+        spec = self.root / "spec"
+        shutil.copytree(ROOT / "examples/hierarchical", spec)
+        npu = spec / "subsys_npu_crg.yaml"
+        data = load_yaml(npu.read_text())
+        next(c for c in data["clk_sources"] if c["name"] == "pll_npu")["source_pin"] = "board_npu"
+        npu.write_text(dump_yaml(data))
+        cpu = spec / "subsys_cpu_crg.yaml"
+        data = load_yaml(cpu.read_text())
+        data["clock_tree"].append(dict(subsystem="CPU", clk_name="clk_extra", clk_src="clk_cpu_core2",
+                                       icg_mode="SW_ON_HW", export_port=True))
+        cpu.write_text(dump_yaml(data))
+        self.generate(inputs=[spec / "top_crg.yaml"])
+        folder = self.root / "soc_overview/sdc"
+        script = (folder / "soc_full.sdc").read_text()
+        meta = load_yaml((folder / "soc_full_sdc_manifest.yaml").read_text())
+        self.assertEqual(meta["schema_version"], "1.1")
+        self.assertEqual(meta["hier_scope"], "stitched_container")
+        self.assertNotIn("CRG_BLK_HIER", script)
+        self.assertFalse({"reset_outputs", "csr_bus"} & meta.keys())
+        self.assertEqual([r["owner_when_integrated"] for r in meta["reset_inputs"] if r["port"] == "por_rst_n"],
+                         ["parent"])
+        self.assertTrue(any(r["owner_when_integrated"] == "crg" and r["crg_id"] == "top_crg"
+                            for r in meta["reset_inputs"]))
+        lp = next(m for m in meta["modes"] if m["name"] == "LP")
+        self.assertEqual(lp["sub_modes"]["cpu_cluster0"], dict(mode="LP", voltage_mv=650))
+        self.assertNotIn("voltage_mv", lp)
+        self.assertIsNone(lp["output_periods_ns"]["cpu_cluster0__clk_extra"])
+        req = "cpu_cluster0__hw_clk_req_clk_extra"
+        hw = next(x for x in meta["hw_req_inputs"] if x["port"] == req)
+        self.assertEqual(hw["dst_root_ports"], ["pll_cpu", "pll_sys"])
+        self.assertEqual(hw["crg_id"], "cpu_cluster0")
+        domain = next(d for d in meta["domains"] if d["name"] == "npu__dom_pll_npu")
+        self.assertEqual(domain["source_ports"], ["board_npu"])
+        tcl, calls = self.interpreter()
+        tcl.eval(script)
+        self.assertEqual(tcl.eval("set CRG_CLK_DOMAIN(npu_pll_npu)"), domain["name"])
+        self.assertEqual(float(tcl.getvar("CRG_CLK_PERIOD(npu_pll_npu)")), 1.0)
+        for out in meta["clock_outputs"]:
+            self.assertAlmostEqual(float(tcl.getvar("CRG_OUT_PERIOD(" + out["port"] + ")")),
+                                   out["default_period_ns"], delta=out["default_period_ns"] * 5e-6)
+        for i in meta["clock_inputs"]:
+            if not i.get("internal"):
+                tcl.setvar(f'CRG_IN_CLKS({i["port"]})', "top_" + i["port"])
+                tcl.setvar(f'CRG_IN_PERIOD({i["port"]})', i["default_period_ns"])
+        tcl.eval("set CRG_HIER chip; set CRG_CLK_PREFIX x_")
+        tcl.setvar(f"CRG_IN_CLKS({req})", "aux")
+        tcl.setvar(f"CRG_IN_PERIOD({req})", 0.2)
+        calls.clear()
+        tcl.eval(script)
+        self.assertTrue(any(c[0] == "create_clock" and c[-1] == "chip/u_npu_sub/u_npu_crg/pll_npu" for c in calls))
+        self.assertTrue(any(c[0] == "set_max_delay" and "aux" in c and "chip/u_cpu_sub/u_cluster0/u_cpu_crg/" in str(c)
+                            for c in calls))
+        self.assertEqual(float(tcl.getvar("CRG_INTERNAL_ROOT_PERIOD(x_board_npu)")), 1)
+        self.assertIn("x_npu_pll_npu", tcl.eval("set CRG_DOMAIN_CLKS(x_npu__dom_pll_npu)").split())
+        self.assertEqual(tcl.eval("set CRG_CLKEN_RATIO(x_cpu_cluster0__aclken_cpu_dbg)"), "3")
+        self.assertTrue(tcl.eval("set CRG_CLKEN_PARENT_CLKS(x_cpu_cluster0__aclken_cpu_dbg)"))
+        calls.clear()
+        tcl.eval(f"unset CRG_IN_PERIOD({req}); set CRG_MODE LP")
+        tcl.eval(script)
+        self.assertFalse(any("aux" in c for c in calls))
+
     def test_tcl_all_views(self):
         self.generate(inputs=sorted(p for p in (ROOT / "examples").glob("*.xlsx") if not p.name.startswith("~$")))
         files = list(self.root.rglob("*.sdc"))
@@ -487,7 +659,7 @@ clock_tree:"""))
                     continue
                 meta = load_yaml(path.with_name(path.stem + "_sdc_manifest.yaml").read_text())
                 self.assertEqual(meta["module"], path.stem)
-                self.assertEqual(meta["schema_version"], "1.0")
+                self.assertEqual(meta["schema_version"], "1.1")
                 self.assertEqual(meta["sdc_file"], path.name)
                 for key in ("clock_inputs", "clock_outputs", "exclusive_pairs", "internal_cdc_pairs"):
                     self.assertIsInstance(meta[key], list)
