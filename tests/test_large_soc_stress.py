@@ -718,7 +718,7 @@ class TestLargeSocStressAndYamlWorkflow(unittest.TestCase):
             self.assertFalse((ov_dir / "sdc" / "crg_sdc_utils.tcl").exists())
             self.assertFalse((ov_dir / "sdc" / "clk_name_map.tcl").exists())
             self.assertIn("(12 CRG instance(s), scope=soc_full)", func_sdc)
-            self.assertTrue((ov_dir / "sdc" / "soc_full_top_integ.tcl").exists())
+            self.assertFalse((ov_dir / "sdc" / "soc_full_top_integ.tcl").exists())
             self.assertNotIn("CRG_HIER_", func_sdc)
             self.assertIn("set CRG_ALL_CLKS [list ", func_sdc)
             for k in range(4):

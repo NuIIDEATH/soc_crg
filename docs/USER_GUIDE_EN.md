@@ -54,7 +54,7 @@ python3 tools/crg_gen.py <spec1.xlsx|yaml> [spec2.xlsx|yaml ...] [OPTIONS]
 | `--cdc-sync-margin` | `0.8` | Multibit handshake bus skew fraction in `(0, 1]`. | Keep `0.8` unless tighter margin is mandated by signoff rules. |
 | `--cdc-target-flow` | `asic` | Selects `asic` (`-ignore_clock_latency` + hold exemptions) or `fpga` (`-datapath_only`). | Keep `asic` for ASIC tapeout; switch to `fpga` for prototyping. |
 | `--emit-manifest / --no-emit-manifest` | On | Controls emission of `<scope>_sdc_manifest.yaml` alongside portable `.sdc`. | Keep enabled for automated top-level integration scripts. |
-| `--legacy-sdc` | Off | Emits legacy split `*_func.sdc` / `*_mode_*.sdc` / `*_top_integ.tcl` files instead of single-file portable `.sdc`. | Enable only for legacy flows that cannot consume single-file portable `.sdc`. |
+| `--legacy-sdc` | Off | Emits legacy split `*_func.sdc` / `*_mode_*.sdc` files instead of single-file portable `.sdc`. | Enable only for legacy flows that cannot consume single-file portable `.sdc`. |
 | `--hier <PATH>` | — | Overrides instance path for single-block companion scripts (default is bare block even with `block_hier`; legacy scripts retain configured instance). | Pass `--hier` for subsystem-top scripts; set `CRG_HIER` at load time for portable `.sdc`. |
 
 > **IR ABI Drift Audit**: `python3 tools/crg_diff.py old_ir.yaml new_ir.yaml [--fail-on-breaking] [--json]` compares both `crg_block_ir` and `soc_full_crg_ir` snapshots, classifying changes into `BREAKING` vs `NON-BREAKING`.

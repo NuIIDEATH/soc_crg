@@ -97,8 +97,7 @@ class TestCdcTiming(unittest.TestCase):
                 self.assertIn("/u_clk_data/div_latched_q*", portable)
                 structural = next(self.root.rglob("*_vc_cdc.sdc")).read_text()
                 self.generate("--legacy-sdc", inputs=[self.yaml])
-                for view in (portable, structural, (self.root / "sdc/crossing_func.sdc").read_text(),
-                             (self.root / "sdc/crossing_top_integ.tcl").read_text()):
+                for view in (portable, structural, (self.root / "sdc/crossing_func.sdc").read_text()):
                     for name, waveform in (("clk_data", "-divide_by " + ratio[0]), ("clk_grouped", expected)):
                         lines = [l for l in view.splitlines() if "create_generated_clock" in l and "u_anchor_" + name in l]
                         self.assertTrue(lines, name)
@@ -183,23 +182,6 @@ reset_tree:"""))
         self.assertTrue(all("-physically_exclusive" in c for c in groups))
         self.assertIn("-physically_exclusive", tcl.eval("array get ::CRG_EXCL_GROUPS i0_*"))
         self.assertFalse(any("dead_clr_force_n_q" in str(c) for c in calls))
-        self.generate("--legacy-sdc", inputs=[self.yaml])
-        tcl, calls = self.interpreter()
-        tcl.eval((self.root / "sdc/crossing_top_integ.tcl").read_text())
-        tcl.eval("proc get_clocks {args} {if {[lsearch -exact $args -of_objects] >= 0} {return {}}; return [lindex $args end]}")
-        tcl.eval("apply_crossing_crg_sdc -hier chip/crg -prefix i0_ -defer_async_groups")
-        memberships = tcl.eval("set ::CRG_DEFERRED_ASYNC_GROUPS")
-        branch_sets = [set(tcl.splitlist(tcl.splitlist(item)[1])) for item in tcl.splitlist(memberships)]
-        self.assertEqual(len(branch_sets), 2)
-        self.assertFalse(branch_sets[0] & branch_sets[1])
-        exclusions = next(c for c in calls if "-physically_exclusive" in c)
-        for i, token in enumerate(exclusions):
-            if token == "-group":
-                descendants = set(tcl.splitlist(exclusions[i + 1]))
-                self.assertGreaterEqual(len(descendants), 2)
-                self.assertTrue(any(descendants <= domain for domain in branch_sets))
-        tcl.eval("apply_crg_deferred_async_groups")
-        self.assertTrue(all(c.count("-group") == 2 for c in calls if "-asynchronous" in c))
         self.yaml.write_text(self.yaml.read_text().replace("EXPAND", "LOCK_FIRST"))
         locked = self.generate()
         self.assertIn("u_ch_icg/clk_in", locked)
@@ -804,7 +786,7 @@ clock_groups:
         from crg_tool.script_io import write_script
         from unittest.mock import patch
         import os
-        path = self.root / "crossing_top_integ.tcl"
+        path = self.root / "crossing_func.sdc"
         with patch.dict(os.environ, {"SOURCE_DATE_EPOCH": "0"}):
             write_script(path, "return\n")
         self.assertIn("1970-01-01T00:00:00", path.read_text())

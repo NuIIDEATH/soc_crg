@@ -1767,14 +1767,13 @@ class TestSocCrgFullSuite(unittest.TestCase):
             self.assertEqual(cli_main([*(str(p) for p in excels), "-o", str(out_dir)]), 0)
 
             ov_sdc = out_dir / "soc_overview" / "sdc"
-            # SDC outputs: func + VC CDC + 4 full-chip modes + Track B top_integ.tcl (zero Scan SDCs)!
+            # SDC outputs: func + VC CDC + 4 full-chip modes (zero Scan SDCs, zero top_integ.tcl)!
             expected_ov_sdcs = [
                 "soc_full_func.sdc",
                 "soc_full_mode_lp.sdc",
                 "soc_full_mode_mid.sdc",
                 "soc_full_mode_nom.sdc",
                 "soc_full_mode_turbo.sdc",
-                "soc_full_top_integ.tcl",
                 "soc_full_vc_cdc.sdc",
             ]
             self.assertEqual(sorted(p.name for p in ov_sdc.iterdir()), expected_ov_sdcs)
@@ -1782,7 +1781,7 @@ class TestSocCrgFullSuite(unittest.TestCase):
                 if fname.endswith(".sdc"):
                     self._verify_sdc_clock_integrity(ov_sdc / fname)
 
-            # Verify V2 Track A static container SDC (zero CRG_* input globals, CRG_ALL_CLKS export) + Track B Tcl
+            # Verify V2 static container SDC (zero CRG_* input globals, CRG_ALL_CLKS export)
             bu_txt = (ov_sdc / "soc_full_func.sdc").read_text(encoding="utf-8")
             self.assertNotIn("CRG_HIER_", bu_txt)
             self.assertNotIn("CRG_EXT_CLK_", bu_txt)
@@ -1795,11 +1794,6 @@ class TestSocCrgFullSuite(unittest.TestCase):
             self.assertLess(bu_txt.index("CRG Instance: top_crg"), bu_txt.index("CRG Instance: cpu_subsys_crg"))
             self.assertLess(bu_txt.index("CRG Instance: top_crg"), bu_txt.index("CRG Instance: npu_subsys_crg"))
             self.assertLess(bu_txt.index("CRG Instance: top_crg"), bu_txt.index("CRG Instance: peri_subsys_crg"))
-
-            integ_txt = (ov_sdc / "soc_full_top_integ.tcl").read_text(encoding="utf-8")
-            self.assertIn("proc _crg_detect_pin_clks", integ_txt)
-            self.assertIn("proc apply_soc_full_crg_sdc", integ_txt)
-            self.assertIn("proc apply_crg_deferred_async_groups", integ_txt)
 
             # Feature 4: Verify full-chip Operating Mode SDCs (LP & NOM)
             full_lp = (ov_sdc / "soc_full_mode_lp.sdc").read_text(encoding="utf-8")
@@ -2445,7 +2439,7 @@ class TestSocCrgFullSuite(unittest.TestCase):
 
     def test_v2_refactor_suite(self) -> None:
         """V2 Refactor Regression Suite: Source Pin, 3-level [SUB_CRGS] + Partial Stitch,
-        Sub Modes mapping, ECO bit locks (incl. bit:35), and Dual-Track SDC + top_integ.tcl.
+        Sub Modes mapping, ECO bit locks (incl. bit:35), and legacy split SDCs.
         """
         from crg_tool.graph import analyze_crg
         from crg_tool.schema import SpecValidationError, load_crg_spec
@@ -2716,11 +2710,8 @@ reset_tree:
             self.assertIn("create_generated_clock -name u_mid_u_leaf_0_clk_leaf_core", full_turbo)
             self.assertIn("-divide_by 2", full_turbo)
 
-            # Dual-Track Track B Tcl check
-            integ_tcl = (out_full / "soc_overview" / "sdc" / "soc_full_top_integ.tcl").read_text(encoding="utf-8")
-            self.assertIn("proc _crg_detect_pin_clks", integ_tcl)
-            self.assertIn("proc apply_soc_full_crg_sdc", integ_tcl)
-            self.assertIn("proc apply_crg_deferred_async_groups", integ_tcl)
+            # Verify legacy top_integ.tcl is no longer emitted
+            self.assertFalse((out_full / "soc_overview" / "sdc" / "soc_full_top_integ.tcl").exists())
 
             # APB offset chaining check: u_leaf_0 = 0x0001_0000 + 0x0000_2000 = 0x0001_2000
             full_rdl = (out_full / "soc_overview" / "csr" / "soc_crg_top.rdl").read_text(encoding="utf-8")
@@ -2877,18 +2868,9 @@ reset_tree:
             wo_sh = (wo_ov / "csr" / "gen_cpu_infra_crg_csr.sh").read_text(encoding="utf-8")
             self.assertIn("cpu_infra_crg_crg_top.rdl", wo_sh)
 
-            # P0-1: Track B *_top_integ.tcl (balanced braces/brackets, dual-vendor detect, deferred async)
-            wo_integ = (wo_ov / "sdc" / "cpu_infra_crg_top_integ.tcl").read_text(encoding="utf-8")
-            self.assertIn("proc _crg_pin_or_port {path}", wo_integ)
-            self.assertIn("get_clocks -quiet -of_objects $obj", wo_integ)
-            self.assertNotIn("get_db $obj .clocks.base_name", wo_integ)
-            self.assertIn("sizeof_collection $c_col", wo_integ)
-            self.assertIn("foreach_in_collection c $c_col", wo_integ)
-            self.assertIn("CRG_DEFERRED_ASYNC_GROUPS", wo_integ)
-            self.assertEqual(wo_integ.count("{"), wo_integ.count("}"))
-            self.assertEqual(wo_integ.count("["), wo_integ.count("]"))
-            # Single-block top_integ.tcl also emitted
-            self.assertTrue((out_wo / "cpu_infra_crg" / "sdc" / "cpu_infra_crg_top_integ.tcl").exists())
+            # Verify deprecated *_top_integ.tcl is no longer emitted
+            self.assertFalse((wo_ov / "sdc" / "cpu_infra_crg_top_integ.tcl").exists())
+            self.assertFalse((out_wo / "cpu_infra_crg" / "sdc" / "cpu_infra_crg_top_integ.tcl").exists())
 
             # 3. P1-1: pcie0/lane0 & pcie1/lane0 sibling [SUB_CRGS] without AMBIGUOUS + P1-2 nominal fallback
             lane_y = t / "lane_crg.yaml"
@@ -3218,29 +3200,8 @@ reset_tree:
             self.assertIn("append_to_collection _ext_rst_pins", vc_tcl)
             self.assertNotIn("lappend _ext_rst_pins", vc_tcl)
 
-            # P0-2 & P0-3 & P2-1: Track B *_top_integ.tcl checks (pure functional/mode, zero -scan)
-            integ = (ov / "sdc" / "cpu_crg_top_integ.tcl").read_text(encoding="utf-8")
-            self.assertNotIn("-scan", integ)
-            # Default mode dynamic divider uses div_min (2, not div_default 4)
-            self.assertIn("-divide_by 2", integ)
-            # SYNC_DIV OFF in mode LOW gates u_anchor_*/clk_in & sw_clk_en[0]
-            self.assertIn("u_anchor_clk_b_sync/clk_in", integ)
-            self.assertIn("u_sync_grp_grp_b/sw_clk_en\\[0\\]", integ)
-            # clk_obs truncation + externally owned CDC in Track B
-            self.assertIn("u_clk_tree/u_clk_obs/u_obs_in_icg/en", integ)
-            self.assertNotIn("set_max_delay", integ)
-            self.assertNotIn("div_tx_buf_*_q*", integ)
-            self.assertNotIn("set_multicycle_path 2 -setup -start", integ)
-            # P0-3: Independent LOCAL_PLL domains queued separately as pure strings & emitted per-group
-            self.assertIn('lappend ::CRG_DEFERRED_ASYNC_GROUPS [list "${_pfx}grp_cpu_crg_dom_plla_async" $_priv_dom_clks 0]', integ)
-            self.assertIn('lappend ::CRG_DEFERRED_ASYNC_GROUPS [list "${_pfx}grp_cpu_crg_dom_pllb_async" $_priv_dom_clks 0]', integ)
-            self.assertIn("set gname [lindex $item 0]", integ)
-            self.assertIn("-master_clock $_mc", integ)
-            for line in integ.splitlines():
-                if line.strip().startswith("create_generated_clock "):
-                    self.assertIn(" -add ", line)
-            self.assertEqual(integ.count("{"), integ.count("}"))
-            self.assertEqual(integ.count("["), integ.count("]"))
+            # Verify deprecated *_top_integ.tcl is no longer emitted
+            self.assertFalse((ov / "sdc" / "cpu_crg_top_integ.tcl").exists())
 
     def test_v2_3_signoff_fixes(self) -> None:
         """Verify CRG_V2_AUDIT_FIX_3 (soc_crg_v2_3.md): P0-1..2, P1-1..2, P2."""
@@ -3314,23 +3275,7 @@ reset_tree:
             out_dir = t / "out_v23"
             self.assertEqual(cli_main([str(_dual_mount_parent(pcie_y, "pcie", 0x100000, 0x100000)), "-o", str(out_dir)]), 0)
             ov = out_dir / "pcie_parent_overview"
-            integ = (ov / "sdc" / "pcie_parent_top_integ.tcl").read_text(encoding="utf-8")
-
-            # Every expanded MUX branch must retain pre-existing clocks.
-            self.assertIn("-master_clock $_mc -divide_by 1 -add", integ)
-            self.assertNotIn("-combinational [get_pins", integ)
-
-            # P0-2: DIV -> ICG channel OFF gates ICG (u_clk_div_icg/u_icg/en), NEVER DIV stage (u_clk_div_icg_div/u_icg/en)
-            self.assertIn("u_clk_tree/u_clk_div_icg/u_icg/en", integ)
-            self.assertNotIn("_div/u_icg/en", integ)
-
-            # P1-2: Multi-instance LOCAL_PLL async domains have {cid}__ prefix per instance
-            self.assertIn("grp_pcie_parent_pcie0__dom_pcie_async", integ)
-            self.assertIn("grp_pcie_parent_pcie1__dom_pcie_async", integ)
-            self.assertNotIn("-scan", integ)
-
-            self.assertEqual(integ.count("{"), integ.count("}"))
-            self.assertEqual(integ.count("["), integ.count("]"))
+            self.assertFalse((ov / "sdc" / "pcie_parent_top_integ.tcl").exists())
 
     def test_v2_1_dft_handoff_suite(self) -> None:
         """Verify CRG_V2_1_DFT_HANDOFF_PLAN (soc_crg_v2_1_dft.md): 3 OCC modes, scan_mux, 3-vendor handoff & Verilator -Wall."""
@@ -3422,7 +3367,6 @@ reset_tree:
 
                 top_sv = (out_d / "rtl" / "dft_demo_crg.sv").read_text(encoding="utf-8")
                 clk_sv = (out_d / "rtl" / "dft_demo_crg_clk_tree.sv").read_text(encoding="utf-8")
-                integ_tcl = (out_d / "sdc" / "dft_demo_crg_top_integ.tcl").read_text(encoding="utf-8")
                 dt_tcl = (out_d / "constraints" / "dft_demo_crg_dont_touch.tcl").read_text(encoding="utf-8")
                 ns_tcl = (out_d / "constraints" / "dft_demo_crg_dft_nonscan.tcl").read_text(encoding="utf-8")
                 case_tcl = (out_d / "constraints" / "dft_demo_crg_dft_crg_case.tcl").read_text(encoding="utf-8")
@@ -3454,7 +3398,6 @@ reset_tree:
                 self.assertIn("u_dft_scan_mux_osc_occ", clk_sv)
                 self.assertIn(".sel     (dft_non_atspeed_scan)", clk_sv)
                 self.assertIn(".sel     (dft_root_scan)", clk_sv)
-                self.assertNotIn("-scan", integ_tcl)
 
                 # 3. Commercial 3-vendor DFT handoff files
                 self.assertNotIn("_crg_mark_non_scan", dt_tcl)
@@ -3984,8 +3927,8 @@ reset_tree:
             )
             out_blk = t / "out_blk"
             self.assertEqual(cli_main([str(blk_y), "-o", str(out_blk)]), 0)
-            integ_blk = (out_blk / "sdc" / "blk_v3_crg_top_integ.tcl").read_text(encoding="utf-8")
-            self.assertIn("u_infra/u_pll/OUT", integ_blk)
+            func_blk = (out_blk / "sdc" / "blk_v3_crg_func.sdc").read_text(encoding="utf-8")
+            self.assertIn("u_infra/u_pll/OUT", func_blk)
 
             ns_blk = (out_blk / "constraints" / "blk_v3_crg_dft_nonscan.tcl").read_text(encoding="utf-8")
             self.assertIn("get_instances -silent", ns_blk)
@@ -5312,11 +5255,8 @@ reset_tree:
             self.assertIn("-divide_by 2", soc_lp_sdc)
 
             # 2. P1-2: Upstream OFF TOP_IN must NOT emit set_case_analysis 0 on FIXED_ON ICG constant pin
-            soc_integ = (out_dir / "soc_overview" / "sdc" / "soc_full_top_integ.tcl").read_text(encoding="utf-8")
             self.assertNotIn("u_clk_sub_fixed_icg/en", soc_lp_sdc)
             self.assertNotIn("u_clk_sub_fixed_icg/u_icg/en", soc_lp_sdc)
-            self.assertNotIn("u_clk_sub_fixed_icg/en", soc_integ)
-            self.assertNotIn("u_clk_sub_fixed_icg/u_icg/en", soc_integ)
 
             # 3. P2-1 & P2-2: 3-row DVFS Legend skip-layer bus_y >= 118.0 & halo dvfs-pruned CSS/JS
             ex_dir = _REPO_ROOT / "examples"
@@ -5606,7 +5546,7 @@ reset_tree:
         from crg_tool.gen_constraints import generate_vc_spyglass_tcl
         from crg_tool.gen_rdl import _resolve_peakrdl_env
         from crg_tool.gen_rtl import CRG_LIB_FILES
-        from crg_tool.gen_sdc import generate_func_sdc, generate_top_integ_tcl
+        from crg_tool.gen_sdc import generate_func_sdc
         from crg_tool.schema import spec_to_yaml_dict
 
         verilator = shutil.which("verilator")
@@ -5963,10 +5903,6 @@ reset_tree: []
             cpu_func = generate_func_sdc(cpu_crg, hier_prefix=cpu_crg.spec.config.hier_instance)
             self.assertIn('[get_pins "u_cpu_sub/u_cpu_crg/clk_sys_div4"]', cpu_func)
             self.assertIn('[get_pins "u_cpu_sub/u_cpu_crg/clk_sys_root"]', cpu_func)
-            cpu_integ = generate_top_integ_tcl(cpu_crg, hier_prefix=cpu_crg.spec.config.hier_instance)
-            self.assertIn('set _hier "u_cpu_sub/u_cpu_crg"', cpu_integ)
-            self.assertIn("-block_hier", cpu_integ)
-            self.assertNotIn("-scan", cpu_integ)
             self.assertNotIn("set_multicycle_path 2 -setup -start", cpu_func)
             self.assertIn("set_max_delay $_cdc_default_max -ignore_clock_latency", cpu_func)
             top_crg_ex = analyze_crg(load_crg_spec(_REPO_ROOT / "examples" / "top_crg.xlsx"))
@@ -6741,13 +6677,7 @@ reset_tree: []
             self.assertNotIn("create_clock -name clk_phy_rx", bi_sdc)
             self.assertIn("create_generated_clock -name clk_phy_rx", bi_sdc)
             self.assertNotIn("create_clock -name clk_phy_obs", bi_sdc)
-            from crg_tool.gen_sdc import generate_top_integ_tcl
             from crg_tool.gen_diagram import _build_full_soc_clock_layout
-            bi_integ = generate_top_integ_tcl(soc_bi)
-            self.assertLess(
-                bi_integ.index("set _clks_phy_bi__clk_phy_rx"),
-                bi_integ.index("set _clks_top_bi__clk_phy_rx $_clks_phy_bi__clk_phy_rx"),
-            )
             bi_lg = _build_full_soc_clock_layout(soc_bi)
             self.assertTrue(
                 any(e.src == "phy_bi__clk_phy_rx" and e.dst == "top_bi__clk_rx_mac_div" for e in bi_lg.edges),
@@ -7423,10 +7353,8 @@ endmodule
                 (out_dir / "peri_subsys_crg" / "sdc", "peri_subsys_crg"),
                 (out_dir / "soc_overview" / "sdc", "soc_full"),
             ):
-                for suf in ("scan_stuckat.sdc", "scan_atspeed.sdc", "scan_atspeed_shift.sdc"):
+                for suf in ("scan_stuckat.sdc", "scan_atspeed.sdc", "scan_atspeed_shift.sdc", "top_integ.tcl"):
                     self.assertFalse((sdc_dir / f"{pfx}_{suf}").exists(), f"Stale {pfx}_{suf} was not removed!")
-                integ = (sdc_dir / f"{pfx}_top_integ.tcl").read_text(encoding="utf-8")
-                self.assertNotIn("-scan", integ)
 
             # 2. MBIST commercial DFT handoff verification
             for case_p, ho_p in (

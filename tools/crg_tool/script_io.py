@@ -65,8 +65,6 @@ def write_script(path: Path, body: str, *, spec_sha256: str = "") -> None:
         tool, command = "VC SpyGlass CDC W-2024.09 / RDC U-2023.03", f"source [file join $CRG_CONSTRAINT_DIR {name}]  (after review)"
     elif name.endswith(("_vc_spyglass.tcl", "_vc_cdc.tcl")):
         tool, command = "VC SpyGlass CDC W-2024.09 / RDC U-2023.03", f"source [file join $CRG_CONSTRAINT_DIR {name}]  (after elaborate)"
-    elif name.endswith("_top_integ.tcl"):
-        tool, command = "Integration Tcl", f"source [file join $CRG_SDC_DIR {name}]"
     elif path.suffix == ".sdc":
         tool, command = "Timing constraints (SDC 2.2)", f"read_sdc [file join $CRG_SDC_DIR {name}]"
     elif name.endswith("_cts_innovus.tcl"):

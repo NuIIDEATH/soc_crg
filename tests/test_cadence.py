@@ -72,8 +72,6 @@ class TestCadenceHandoff(unittest.TestCase):
                     self.assertIn("-master_clock ", line)
                     self.assertIn(" -add ", line)
                     self.assertEqual(sum(opt in line for opt in ("-combinational", "-divide_by", "-edges")), 1)
-            if path.name.endswith("_top_integ.tcl"):
-                self.assertNotIn("_crg_crg_sdc", path.read_text())
         top = (self.out / "top_crg/sdc/top_crg_func.sdc").read_text()
         sva = (self.out / "top_crg/dv/top_crg_sva.sv").read_text()
         self.assertIn("u_rst_cause.eff_por_rst_n", sva)
@@ -486,19 +484,6 @@ class TestCadenceHandoff(unittest.TestCase):
                     self.assertEqual(tcl.eval("array exists CRG_HIER"), "0")
                     tcl.call("source", str(sdc_path))
                     self.assertGreater(len(clks), 0)
-            # Track B _crg_detect_pin_clks must not call get_db $hpin .clocks.base_name
-            tcl2 = tkinter.Tcl()
-            tcl2.eval("""
-                proc get_pins {args} {return [lindex $args end]}
-                proc get_ports {args} {return [lindex $args end]}
-                proc get_clocks {args} {return {clk_a clk_b}}
-                proc get_object_name {x} {return $x}
-                proc sizeof_collection {x} {return [llength $x]}
-                proc foreach_in_collection {v l body} {uplevel 1 [list foreach $v $l $body]}
-                proc get_db {obj attr args} {error "IMPDBTCL-248: illegal hpin get_db"}
-            """)
-            tcl2.call("source", str(self.out / "soc_overview/sdc/soc_full_top_integ.tcl"))
-            self.assertEqual(tcl2.eval("_crg_detect_pin_clks u_top_crg/u_clk_tree/clk_out"), "clk_a clk_b")
 
     def test_audit_2026_12_21_r5_regressions(self):
         """Lock down all R5 findings (R5-01..06 & R5-V1)."""
@@ -615,7 +600,6 @@ class TestCadenceHandoff(unittest.TestCase):
                         out_p / "soc_overview/sdc/soc_full.sdc",
                         out_l / "soc_overview/sdc/soc_full_func.sdc",
                         out_l / "soc_overview/sdc/soc_full_vc_cdc.sdc",
-                        out_l / "soc_overview/sdc/soc_full_top_integ.tcl",
                         out_p / "soc_overview/constraints/soc_full_dft_crg_case.tcl",
                     ]
                     for vp in views:
