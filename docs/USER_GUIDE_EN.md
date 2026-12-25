@@ -20,6 +20,20 @@ Using a **3-Sheet workbook (`.xlsx`)** or **Git-friendly YAML (`.yaml`/`.yml`)**
 | `diagram/` | `<mod>_{clock,reset}_tree.{html,svg,drawio}`, `<mod>_clock_tree_mode_<m>.svg` | **Architecture / Review**: Zero-CDN offline interactive schematic viewer (search, trace, async domain highlight, DVFS switcher), per-mode static SVGs, and editable XML. |
 | `docs/` | `<mod>_spec.md`, `<mod>_ir.yaml`, `soc_full_overview.md` | **All Teams / FW**: Markdown architecture specification, copy-pasteable Firmware Bring-Up sequences, and machine-readable post-analysis IR. |
 
+### 1.1 Excel Input & Interactive Deliverable Preview (`examples/hierarchical/top_crg.xlsx --run-peakrdl`)
+
+| Excel Input — `1_Overview` (`[SUB_CRGS]` / `[CLK_SOURCES]` / `[RST_SOURCES]`) | Excel Input — `2_Clock_Tree` (MUX / DIV / ICG / OCC & DVFS Modes) |
+| :---: | :---: |
+| ![Excel Input 1_Overview](images/excel_input_overview.png) | ![Excel Input 2_Clock_Tree](images/excel_input_clock_tree.png) |
+
+| Full-Chip Interactive Clock Tree (`TURBO` DVFS) | Subsystem DVFS (`LP` Mode) + CSR Overlay & Inspector |
+| :---: | :---: |
+| ![Full-Chip Interactive Clock Tree](images/soc_clock_tree_interactive.png) | ![CPU Subsystem Clock Tree in LP DVFS Mode](images/cpu_clock_tree_dvfs_lp.png) |
+
+| Interactive Reset Tree & Cold-POR `RST_CAUSE` | Offline CSR Address Map & Trace Workbench (`soc_csr_gen` v1.1) |
+| :---: | :---: |
+| ![Top CRG Interactive Reset Tree](images/soc_reset_tree_interactive.png) | ![Offline CSR HTML with Trace Workbench v2](images/soc_csr_workbench.png) |
+
 ---
 
 ## 2. CLI Reference (`crg_gen.py`)

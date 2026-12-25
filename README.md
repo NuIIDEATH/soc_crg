@@ -3,6 +3,22 @@
 Production-grade Clock & Reset Generator (CRG) automation toolchain for hierarchical SoCs.
 The generator uses Python 3.10+ with [`soc_csr_gen`](https://github.com/NuIIDEATH/soc_csr_gen) (`csr-gen`) for SystemRDL 2.0 emission and in-process PeakRDL compilation. It produces SystemVerilog RTL, SystemRDL 2.0 register definitions, APB3/APB4/AXI4-Lite CSR RTL + `*_hwif.rpt`, UVM RAL, C headers, single-file offline interactive CSR HTML, IP-XACT, portable SDC 2.2 constraints + v1.1 manifests, synthesis/CTS/CDC/RDC/DFT scripts, and interactive diagrams.
 
+## Visual Preview
+
+From 3-sheet Excel SSOT input to interactive RTL/CSR/Diagram deliverables ([`examples/hierarchical/top_crg.xlsx`](examples/hierarchical/top_crg.xlsx), 5-instance dual-CPU SoC, `--run-peakrdl`, zero external CDN):
+
+| Excel Input — `1_Overview` (`[SUB_CRGS]` / `[CLK_SOURCES]` / `[RST_SOURCES]`) | Excel Input — `2_Clock_Tree` (MUX / DIV / ICG / OCC & DVFS Modes) |
+| :---: | :---: |
+| ![Excel Input 1_Overview](docs/images/excel_input_overview.png) | ![Excel Input 2_Clock_Tree](docs/images/excel_input_clock_tree.png) |
+
+| Full-Chip Interactive Clock Tree (`TURBO` DVFS) | Subsystem DVFS (`LP` Mode) + CSR Overlay & Inspector |
+| :---: | :---: |
+| ![Full-Chip Interactive Clock Tree](docs/images/soc_clock_tree_interactive.png) | ![CPU Subsystem Clock Tree in LP DVFS Mode](docs/images/cpu_clock_tree_dvfs_lp.png) |
+
+| Interactive Reset Tree & Cold-POR `RST_CAUSE` | Offline CSR Address Map & Trace Workbench (`soc_csr_gen` v1.1) |
+| :---: | :---: |
+| ![Top CRG Interactive Reset Tree](docs/images/soc_reset_tree_interactive.png) | ![Offline CSR HTML with Trace Workbench v2](docs/images/soc_csr_workbench.png) |
+
 ## 3-Sheet XLSX & YAML SSOT Specification
 
 Clock and reset topologies stay cleanly decoupled (supporting 1:1, 1:N, N:1, and 1:N CBC fan-out) across three compact English sheets with native XLSX data-validation dropdowns (losslessly convertible to/from Git-friendly YAML 1.2):

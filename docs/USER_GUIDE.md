@@ -20,6 +20,20 @@
 | `diagram/` | `<mod>_{clock,reset}_tree.{html,svg,drawio}`、`<mod>_clock_tree_mode_<m>.svg` | **架构 / 评审**：零 CDN 离线交互式原理图（支持搜索、溯源、时钟域高亮、DVFS 切换）、按模式静态 SVG 与可编辑图形文件 |
 | `docs/` | `<mod>_spec.md`、`<mod>_ir.yaml`、`soc_full_overview.md` | **全团队 / FW**：Markdown 架构规格书、固件 Bring-Up 编程序列、机器可读后分析 IR |
 
+### 1.1 规格输入与交互式交付物预览（`examples/hierarchical/top_crg.xlsx --run-peakrdl`）
+
+| Excel 输入 — `1_Overview`（`[SUB_CRGS]` / `[CLK_SOURCES]` / `[RST_SOURCES]`） | Excel 输入 — `2_Clock_Tree`（MUX / DIV / ICG / OCC 与 DVFS 档位） |
+| :---: | :---: |
+| ![Excel 输入 1_Overview](images/excel_input_overview.png) | ![Excel 输入 2_Clock_Tree](images/excel_input_clock_tree.png) |
+
+| 全芯片交互式时钟树（`TURBO` DVFS 跨层映射） | 子系统 DVFS（`LP` 档位）+ CSR Overlay & Inspector |
+| :---: | :---: |
+| ![全芯片交互式时钟树](images/soc_clock_tree_interactive.png) | ![子系统时钟树 LP DVFS 与 CSR 检视器](images/cpu_clock_tree_dvfs_lp.png) |
+
+| 交互式复位树与 Cold-POR `RST_CAUSE` | 单文件离线 CSR 文档与 Trace Workbench（`soc_csr_gen` v1.1） |
+| :---: | :---: |
+| ![交互式复位树](images/soc_reset_tree_interactive.png) | ![离线 CSR 地址映射与 Trace Workbench](images/soc_csr_workbench.png) |
+
 ---
 
 ## 2. 命令行工具参考（`crg_gen.py`）
