@@ -175,12 +175,12 @@ def _diff_block_ir(old_ir: dict[str, Any], new_ir: dict[str, Any]) -> tuple[list
                 non_breaking.append(msg)
 
     for section, key in (("rst_nodes", "name"), ("cbc_bindings", "rst_node"), ("sync_div_groups", "group_name")):
-        current = {row[key]: row for row in new_ir.get(section, [])}
-        for row in old_ir.get(section, []):
+        current = {row[key]: row for row in (new_ir.get(section) or [])}
+        for row in (old_ir.get(section) or []):
             if row != current.get(row[key]):
                 breaking.append(f"{section}: '{row[key]}' removed or changed")
-    old_sources = {r["name"]: r for r in old_ir.get("clk_sources", [])}
-    new_sources = {r["name"]: r for r in new_ir.get("clk_sources", [])}
+    old_sources = {r["name"]: r for r in (old_ir.get("clk_sources") or [])}
+    new_sources = {r["name"]: r for r in (new_ir.get("clk_sources") or [])}
     for name, src in old_sources.items():
         if name in new_sources and src.get("has_lock") != new_sources[name].get("has_lock"):
             breaking.append(f"clk_sources: '{name}' has_lock changed")

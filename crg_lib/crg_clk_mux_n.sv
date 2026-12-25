@@ -57,7 +57,11 @@ module crg_clk_mux_n #(
             logic [NUM_CLK-1:0] grant_q;
             logic [NUM_CLK-1:1] grant_ack;
 `ifdef CRG_FORMAL
+`ifndef JASPER
+`ifndef VERILATOR
             always @($global_clock) if (rst_n) assert ($onehot0(grant_q));
+`endif
+`endif
 `endif
             logic [NUM_CLK-1:0] clk_gated;
 

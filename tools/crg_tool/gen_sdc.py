@@ -694,7 +694,13 @@ def _emit_half_cycle_div_review_comments(
         pkeys = list(dict.fromkeys(l.sdc_clk_name for l in lineages.get(node.parents[0], [])))
         if not pkeys:
             continue
-        cell_pat = f'"{p_var}u_clk_tree/u_{node.name}/clk_neg_q*"'
+        if node.sw_ctrl:
+            cell_pat = f'"{p_var}u_clk_tree/u_{node.name}/clk_neg_q*"'
+        else:
+            cell_pat = (
+                f'-quiet [list "{p_var}u_clk_tree/u_{node.name}/gen_div_n.gen_odd_duty.clk_neg_q*" '
+                f'"{p_var}u_clk_tree/u_{node.name}/gen_div_n/gen_odd_duty/clk_neg_q*"]'
+            )
         lines.append(
             f"# Half-cycle posedge->negedge timing review for odd/dynamic DIV '{node.name}' (check DCD at max freq):"
         )
@@ -3033,7 +3039,7 @@ def _generate_full_soc_func_or_mode(
 
     if capture_state is not None:
         lineages_out.update(lineages_by_crg)
-        return "\n".join(lines) if vc_cdc else _timing_text(lines, soc)
+        return "\n".join(lines)
     grp_lines = _emit_clock_groups_section(
         st.async_groups,
         st.phys_excl_groups,

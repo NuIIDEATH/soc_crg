@@ -8,7 +8,6 @@ config:
   subsys_name: CPU
   block_hier: ""
   crg_hier: u_cpu_crg
-  apb_base_addr: "0x0000_0000"
   apb_addr_width: 12
   apb_data_width: 32
   apb_clk_name: clk_cpu_apb
@@ -26,6 +25,7 @@ config:
   default_mux_policy: LOCK_MAX
   auto_clk_anchor: true
   dft_occ_mode: PLACEHOLDER
+  apb_base_addr: "0x0000_0000"
 modes:
   - name: LP
     voltage_mv: 650

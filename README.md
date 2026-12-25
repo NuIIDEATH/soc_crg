@@ -1,7 +1,7 @@
 # SoC CRG Automation Toolchain (v2.2.2)
 
 Production-grade Clock & Reset Generator (CRG) automation toolchain for hierarchical SoCs.
-The generator uses Python 3.10+ with [`soc_csr_gen`](https://github.com/NuIIDEATH/soc_csr_gen) (`csr-gen`) for SystemRDL 2.0 emission and in-process PeakRDL compilation. It produces SystemVerilog RTL, SystemRDL 2.0 register definitions, APB3/APB4/AXI4-Lite CSR RTL + `*_hwif.rpt`, UVM RAL, C headers, single-file offline interactive CSR HTML, IP-XACT, SDC 2.2 constraints, integration Tcl, CDC/RDC and DFT scripts, and interactive diagrams.
+The generator uses Python 3.10+ with [`soc_csr_gen`](https://github.com/NuIIDEATH/soc_csr_gen) (`csr-gen`) for SystemRDL 2.0 emission and in-process PeakRDL compilation. It produces SystemVerilog RTL, SystemRDL 2.0 register definitions, APB3/APB4/AXI4-Lite CSR RTL + `*_hwif.rpt`, UVM RAL, C headers, single-file offline interactive CSR HTML, IP-XACT, portable SDC 2.2 constraints + v1.1 manifests, synthesis/CTS/CDC/RDC/DFT scripts, and interactive diagrams.
 
 ## 3-Sheet XLSX & YAML SSOT Specification
 
@@ -33,9 +33,9 @@ Clock and reset topologies stay cleanly decoupled (supporting 1:1, 1:N, N:1, and
   - Lock-free atomic W1S/W1C `_SET` / `_CLR` strobes (`singlepulse` -> `hwset`/`hwclr`), cold-POR `cold_arst_n` separation (`activelow; async;`), pinned `reg_offset`, standalone `csr/gen_csr.sh` fallback, and full-chip aggregated `soc_overview/csr/soc_crg_top.rdl`.
   - **Paired Settled Status Registers (default `Y`)**: `CLK_EN_STATUS_<SUBSYS>` (`enable_clk_en_status`) & `RST_STATUS_<SUBSYS>` (`enable_rst_status`) sample a 1-cycle settled FF Q-pin in the target clock/CBC domain and synchronize via `crg_cdc_sync` (`cdc_sync_stages=2..4`) into APB — matching `CLK_EN_<SUBSYS>` / `SW_RST_<SUBSYS>` bit-for-bit (including ECO `bit:N` locks) so polling `== 0` guarantees zero subsequent clock edges before power-down/ISO and `== 1` confirms reset deassertion.
   - **Signal-Level Bidirectional DAG & HW Integration**: Signal-level DAG stitching supports bidirectional Top $\leftrightarrow$ PHY/Sub-CRG clocks/resets (e.g. PHY-recovered clocks returning to Top CRG) and `clk_obs_out` cascading, plus optional `export_hw_status` (PMU/GIC hardware status pins) and cross-CRG DFT port consistency DRC.
-- **Single-file timing constraints**
-  - Load `<module>.sdc` for standalone or hierarchical timing. Select an operating point with `CRG_MODE`. The top level owns asynchronous groups and the default ceiling. Each instance constrains its internal CDC cells.
-  - `<module>_sdc_manifest.yaml` describes clock inputs, outputs, exclusive branches and CDC pairs. Use `--no-emit-manifest` to omit it. `--legacy-sdc` selects the previous split-file interface.
+- **Single-file portable timing constraints & Manifest v1.1**
+  - Load `<module>.sdc` for standalone or hierarchical timing (`CRG_SDC_HIER` / `CRG_HIER`, `CRG_MODE`, `CRG_DEFER_EXCL_GROUPS`). The top level owns asynchronous groups and the default ceiling; each instance constrains its internal CDC cells and exports per-clock timing/domain globals (`::CRG_OUT_CLKS`, `::CRG_OUT_PERIOD`, `::CRG_CLK_PERIOD`, `::CRG_CLK_DOMAIN`, `::CRG_DOMAIN_CLKS`, `::CRG_EXPLICIT_ASYNC_PAIRS`, `::CRG_EXCL_GROUPS`, `::CRG_INTERNAL_ROOT_CLKS`, `::CRG_INTERNAL_ROOT_PERIOD`, `::CRG_CLKEN_RATIO`, `::CRG_CLKEN_PARENT_CLKS`).
+  - `<module>_sdc_manifest.yaml` (schema `1.1`) describes `clock_inputs`, `clock_outputs`, `clken_outputs`, `domains`, `hw_req_inputs`, `reset_inputs`, `modes`, `exclusive_pairs`, `explicit_async_pairs`, and `internal_cdc_pairs`. Use `--no-emit-manifest` to omit it; `--legacy-sdc` emits split static `*_func.sdc` / `*_mode_*.sdc` files.
   - **Implementation and test** — `*_dont_touch.tcl` protects clock and reset boundaries. The DFT package includes scan exclusions, case analysis for shift, capture and MBIST, and an OCC insertion manifest. Separate files describe power domains and CDC/RDC checks.
   - **Zero-Intrusive Auto SVA (`dv/<mod>_sva.sv` & `<mod>_sva.f`)**: 10 categories of concurrent assertions & coverage (`GF_MUX` `$onehot0`, MUX OOB clamp, dynamic divider CDC stability/clamp, CBC clock-gate/reset protocol, `RST_CAUSE` stickiness, `RST_MASK` masking, APB OOB/X-guard, PLL lock-gate zero-leakage, `CLK_EN_STATUS_*` physical stop safety, `RST_STATUS_*` settled consistency) guarded by `` `ifndef SYNTHESIS `` / `` `ifndef VERILATOR ``, with opt-in `bind` gated by `` `ifdef CRG_SVA_AUTO_BIND `` (disabled by default; excluded from synthesis `crg_filelist.f`).
 - **Interactive Schematics, Per-Mode DVFS SVGs & CSR Overlay**:
@@ -132,7 +132,8 @@ For a stitched run, elaborate the integration wrapper with the full-chip filelis
 ## Documentation
 
 - [Verification results and signoff checklist (中文)](docs/EDA_REFERENCE_REVIEW.md)
-
+- [Automated verification & artifact checker (中文)](docs/VERIFICATION.md)
+- [LLM YAML SSOT contract](docs/CRG_LLM_YAML_CONTRACT.md)
 - User Guide: [docs/USER_GUIDE.md](docs/USER_GUIDE.md) | [docs/USER_GUIDE_EN.md](docs/USER_GUIDE_EN.md)
 - Developer Guide: [docs/DEVELOPER_GUIDE.md](docs/DEVELOPER_GUIDE.md) | [docs/DEVELOPER_GUIDE_EN.md](docs/DEVELOPER_GUIDE_EN.md)
 

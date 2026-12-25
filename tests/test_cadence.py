@@ -2970,3 +2970,113 @@ class TestCadenceHandoff(unittest.TestCase):
                 capture_output=True, text=True, check=False,
             )
             self.assertEqual(dr_h.returncode, 0, dr_h.stdout + dr_h.stderr)
+
+    def test_full_audit_2026_12_25_regressions(self):
+        import shutil
+        import subprocess
+        from crg_tool.gen_diagram import _build_full_soc_clock_layout
+        from crg_tool.gen_sva import generate_sva_sv
+        from crg_tool.graph import SpecValidationError
+        from crg_tool.soc_stitch import stitch_soc_crgs
+        from crg_tool.xlsx_io import read_xlsx
+        from crg_tool.yaml_io import dump_yaml, load_yaml
+
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+
+            # 1. P0: Stitched FPGA portable SDC must retain SW-reset set_false_path (no orphaned _sw_csr/_sw_rst)
+            out_fpga = t / "out_fpga"
+            rc = main([
+                str(ROOT / "examples/hierarchical/top_crg.yaml"),
+                "--cdc-target-flow", "fpga",
+                "-o", str(out_fpga),
+            ])
+            self.assertEqual(rc, 0)
+            fpga_sdc = (out_fpga / "soc_overview/sdc/soc_full.sdc").read_text(encoding="utf-8")
+            self.assertIn("set _sw_csr", fpga_sdc)
+            self.assertIn("set_false_path -from $_sw_csr -through $_sw_rst", fpga_sdc)
+
+            # 2. P1: Verilator -Wall passes on crg_clk_mux_n (CRG_FORMAL+JASPER) and crg_cbc edge cycle params
+            verilator = shutil.which("verilator")
+            if verilator:
+                crg_lib = ROOT / "crg_lib"
+                mux_cmd = [
+                    verilator, "--lint-only", "-Wall", "-DCRG_FORMAL", "-DJASPER",
+                    f"-I{crg_lib}", "-y", str(crg_lib), "+libext+.sv",
+                    str(crg_lib / "crg_clk_mux_n.sv"),
+                    "--top-module", "crg_clk_mux_n",
+                ]
+                r_mux = subprocess.run(mux_cmd, capture_output=True, text=True, check=False)
+                self.assertEqual(r_mux.returncode, 0, r_mux.stdout + r_mux.stderr)
+                for post_cyc in (0, 1):
+                    cbc_cmd = [
+                        verilator, "--lint-only", "-Wall",
+                        f"-I{crg_lib}", "-y", str(crg_lib), "+libext+.sv",
+                        "-GPRE_CYC=1", "-GHOLD_CYC=1", f"-GPOST_CYC={post_cyc}",
+                        str(crg_lib / "crg_cbc.sv"),
+                        "--top-module", "crg_cbc",
+                    ]
+                    r_cbc = subprocess.run(cbc_cmd, capture_output=True, text=True, check=False)
+                    self.assertEqual(r_cbc.returncode, 0, r_cbc.stdout + r_cbc.stderr)
+
+            # 3. P1: Mode target '/<div_ratio>' on divider-less channel with pll_hint must fail DRC
+            cpu_yaml = load_yaml((ROOT / "examples/hierarchical/subsys_cpu_crg.yaml").read_text(encoding="utf-8"))
+            # Add a divider-less BUF channel off pll_cpu and request pll_cpu@1600/2 in turbo mode
+            cpu_yaml["clock_tree"].append({
+                "clk_name": "clk_cpu_direct",
+                "clk_src": "pll_cpu",
+                "div_type": "NONE",
+                "icg_mode": "FIXED_ON",
+                "subsystem": "CPU",
+                "modes": {"turbo": "pll_cpu@2000/2"},
+            })
+            bad_mode_p = t / "bad_mode_cpu.yaml"
+            bad_mode_p.write_text(dump_yaml(cpu_yaml), encoding="utf-8")
+            with self.assertRaisesRegex(SpecValidationError, "without divider"):
+                analyze_crg(load_crg_spec(bad_mode_p))
+
+            # 4. P1: Regenerated hierarchical top_crg.xlsx has blank Lock Gate on OSC/SCAN & csr_cpuif row
+            wb_rows = read_xlsx(ROOT / "examples/hierarchical/top_crg.xlsx")["1_Overview"]
+            cfg_map = {str(r[0]).strip(): str(r[1]).strip() for _, r in wb_rows if len(r) >= 2 and str(r[0]).strip()}
+            self.assertEqual(cfg_map.get("csr_cpuif"), "apb3-flat")
+            in_clk_src = False
+            lock_col = None
+            checked_src = set()
+            for _, r in wb_rows:
+                c0 = str(r[0]).strip() if r else ""
+                if c0.startswith("[CLK_SOURCES]"):
+                    in_clk_src = True
+                    continue
+                if in_clk_src and c0.startswith("["):
+                    break
+                if in_clk_src and c0 == "Source Name":
+                    lock_col = [str(x).strip() for x in r].index("Lock Gate")
+                    continue
+                if in_clk_src and c0 and lock_col is not None and len(r) >= 2:
+                    stype = str(r[1]).strip().upper()
+                    if stype in {"OSC", "TOP_IN", "SCAN"}:
+                        lock_val = str(r[lock_col]).strip() if lock_col < len(r) else ""
+                        self.assertEqual(lock_val, "", f"Lock Gate should be blank for {c0} ({stype})")
+                        checked_src.add(c0)
+            self.assertIn("osc_24m", checked_src)
+            self.assertIn("dft_scan_clk", checked_src)
+
+            # 5. P1: Full-SoC clock diagram must not show false ASYNC split on direct source->node edges
+            from crg_tool.schema import expand_sub_crgs
+            _, hier_specs, _ = expand_sub_crgs(ROOT / "examples/hierarchical/top_crg.yaml")
+            soc = stitch_soc_crgs([analyze_crg(s) for s in hier_specs])
+            lg = _build_full_soc_clock_layout(soc)
+            edge_map = {(e.src, e.dst): e for e in lg.edges}
+            for pair in (
+                ("peri__ext_gmac_rx_clk", "peri__clk_gmac_rx"),
+                ("peri__pll_audio", "peri__clk_i2s0_div"),
+            ):
+                self.assertIn(pair, edge_map, f"Missing expected edge {pair}")
+                self.assertFalse(edge_map[pair].async_split, f"False async_split on {pair}")
+
+            # 6. P1: SVA CBC protocol assertion disables during dft_cg_en
+            top_crg = analyze_crg(load_crg_spec(ROOT / "examples/hierarchical/top_crg.yaml"))
+            sva_text = generate_sva_sv(top_crg)
+            self.assertIn("property p_cbc_proto_", sva_text)
+            for blk in re.findall(r"property p_cbc_proto_.*?endproperty", sva_text, flags=re.S):
+                self.assertIn("dft_cg_en", blk)

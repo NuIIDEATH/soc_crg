@@ -14,19 +14,20 @@
 ├── tools/
 │   ├── crg_gen.py                 # Unified CLI (Standalone / Multi-CRG Stitch / Format Conversion / Check-Only / JSON / Contract)
 │   ├── crg_diff.py                # Block & Full-Chip IR ABI/Timing Drift Auditor (BREAKING vs NON-BREAKING)
+│   ├── verify_artifacts.py        # Artifact cross-consistency verifier (RTL/RDL/IR/SDC/CTS/Manifest/filelists)
 │   └── crg_tool/
 │       ├── __init__.py            # Package version (__version__ = "2.2.2")
 │       ├── xlsx_io.py             # Zero-dependency OpenXML (.xlsx) reader & styled writer (formulas, DV, CF, merges)
 │       ├── yaml_io.py             # Zero-dependency YAML 1.2 serializer & parser
-│       ├── excel_template.py          # 3-Sheet XLSX builder + hidden formula engine (_MC / _MD)
+│       ├── excel_template.py      # 3-Sheet XLSX builder + hidden formula engine (_MC / _MD)
 │       ├── schema.py              # Strongly-typed IR, XLSX/YAML parsers, channel lowering, recursive [SUB_CRGS]
 │       ├── graph.py               # Single-CRG DAG topo-sort, freq propagation, CBC/SyncDiv binding, Mode solver, CSR alloc & DRC
 │       ├── soc_stitch.py          # Multi-CRG stitching, signal-level bidirectional DAG topo-sort, clk_obs_out cascade, LCA paths, Sub Modes re-solve & global DFT/APB DRC
 │       ├── gen_rdl.py             # CSR IR adapter delegating SystemRDL 2.0 & in-process PeakRDL exports to soc_csr_gen
 │       ├── gen_rtl.py             # SystemVerilog-2012 RTL generator (clk_tree / rst_tree / top / filelist + collect_top_ports SSOT)
-│       ├── script_io.py           # SOURCE_DATE_EPOCH
-│       ├── gen_sdc.py             # SDC 2.2, YAML manifest, DFT Tcl
-│       ├── gen_constraints.py     # Synthesis/PnR/CTS (dont_touch), CDC/RDC, DFT scan exclusions, DFT/UPF Handoff YAML
+│       ├── script_io.py           # Unified script header writer (SOURCE_DATE_EPOCH, Spec-SHA256 provenance, write_script)
+│       ├── gen_sdc.py             # SDC 2.2 portable constraints, v1.1 YAML manifest, DFT case Tcl, legacy split SDC
+│       ├── gen_constraints.py     # Synthesis/PnR (dont_touch), CTS (cts_innovus), CDC/RDC, DFT scan exclusions, DFT/UPF Handoff YAML
 │       ├── gen_sva.py             # Zero-intrusive explicit-port SVA & coverage generator (dv/<mod>_sva.sv & <mod>_sva.f, +define+CRG_SVA_AUTO_BIND)
 │       ├── gen_diagram.py         # Zero-CDN interactive HTML+SVG, pure SVG & editable XML (.drawio) schematic generators
 │       └── gen_docs.py            # Markdown architecture specs, Firmware Bring-Up guides & post-analysis YAML IR
@@ -48,7 +49,7 @@ CrgSpec (channels lowered into atomic MUX -> DIV/SYNC_DIV/CLKEN -> ICG -> OCC no
    ▼  [graph.py] analyze_crg()
 AnalyzedCrg (topo order, freq bounds, anchor pins, CBC/SyncDiv bindings, ResolvedModes, CSR map, block DRC)
    │
-   ├─► Standalone Mode ──► gen_rdl / gen_rtl / gen_sdc / gen_constraints / gen_diagram / gen_docs
+   ├─► Standalone Mode ──► gen_rdl / gen_rtl / gen_sdc / gen_constraints / gen_sva / gen_diagram / gen_docs
    │
    ▼  [soc_stitch.py] stitch_soc_crgs()
 StitchedSoc (inter-CRG topo order, CrossLinks, Partial Stitch external pins, LCA relative paths, mode_map, global DRC)
@@ -66,7 +67,7 @@ StitchedSoc (inter-CRG topo order, CrossLinks, Partial Stitch external pins, LCA
 | `ClkNode` | `schema.py` | `_lower_clock_row()` splits each `2_Clock_Tree` row into 1–4 atomic `ClkNode`s sharing the same `channel_name` (used for CSR naming and Mode mapping). |
 | `AnalyzedCrg` | `graph.py` | Read-only input to all backend generators. Holds `clk_topo_order`, `clk_anchor_inst`, `locked_plls`, `cbc_bindings`, `sync_div_groups`, `resolved_modes`, and `registers`. |
 | `StitchedSoc` | `soc_stitch.py` | Tracks `is_partial` (no `TOP` role), `scope_name` (`soc_full` or entry CRG ID), `rel_hier_by_crg` (LCA-stripped paths), and `mode_map`. |
-| `_SdcLineage` | `gen_sdc.py` | Tracks active SDC clock names, root sources, async domains, and MUX branch tags. Shared across `gen_sdc.py`, `gen_constraints.py`, `gen_diagram.py`, and `gen_docs.py` via `_compute_sdc_lineages()` for 1:1 consistency. |
+| `_SdcLineage` | `gen_sdc.py` | Tracks active SDC clock names, root sources, async domains, and MUX branch tags. Standalone uses `_compute_sdc_lineages()`; stitched views derive branch names from `_generate_full_soc_func_or_mode(..., lineages_out=...)` for 1:1 consistency. |
 
 ---
 
@@ -86,7 +87,7 @@ Before modifying any generator or `crg_lib` primitive, verify these **4 strict c
 | `gen_hw_req/u_sync_hw_req` | `gen_sdc.py`, `gen_constraints.py` | Hardware request synchronizer |
 | `gen_dynamic/u_sync_load_tgl` | `gen_sdc.py` | Dynamic CLKEN load toggle |
 | `gen_dynamic/u_sync_upd_tgl` | `gen_sdc.py` | Atomic group update toggle |
-| `u_clk_tree/u_<div >/u_div_out_mux/sel`, `u_odd_even_mux/sel` | `gen_sdc.py`, `dont_touch.tcl` | Static `/1` and even/odd `case_analysis` targets for dynamic integer dividers. |
+| `u_clk_tree/u_<div>/u_div_out_mux/sel`, `u_odd_even_mux/sel` | `gen_sdc.py`, `dont_touch.tcl` | Static `/1` and even/odd `case_analysis` targets for dynamic integer dividers. |
 | `u_clk_tree/u_sync_grp_<g>/gen_sync_50duty/gen_ch[i]/u_div_mux/sel` | `gen_sdc.py`, `dont_touch.tcl` | Static `case_analysis` targets for `SYNC_50DUTY` divider group channels. |
 | `u_clk_tree/u_pll_gate_*/u_sync_{pll_lock,pll_en}/*` | `constraints/*_cts_*.tcl` | CTS ignore-pin targets for pre-gate PLL lock synchronizers (loaded during PnR/CTS after clocks are built). |
 | `u_clk_tree/u_dft_scan_mux_*`, `u_clk_tree/u_dft_pll_bypass_*` | `gen_rtl.py`, `gen_constraints.py` | DFT clock selection and hierarchy preservation |

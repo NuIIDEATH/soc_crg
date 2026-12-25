@@ -7,6 +7,7 @@ license = { text = "MIT" }
 requires-python = ">=3.10"
 dependencies = [
     "csr-gen @ git+https://github.com/NuIIDEATH/soc_csr_gen.git",
+    "openpyxl>=3.1",
     "peakrdl>=1.1",
 ]
 

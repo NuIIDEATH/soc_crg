@@ -2746,6 +2746,9 @@ def _build_single_clock_layout(crg: AnalyzedCrg, active_mode: ResolvedMode | Non
             continue  # Omit unconnected DFT scan clock from functional tree diagram
         src_csr = _build_src_csr_detail(crg, s.name, is_reset=False)
         snap = mode_snap.get(s.name)
+        src_lins = lineages.get(s.name) or []
+        src_sdc_name = src_lins[0].sdc_clk_name if src_lins else s.name
+        src_dom = src_lins[0].async_group if src_lins else s.async_group
         info = {
             "id": s.name,
             "title": s.name,
@@ -2753,10 +2756,10 @@ def _build_single_clock_layout(crg: AnalyzedCrg, active_mode: ResolvedMode | Non
             "badge": CELL_STYLES.get(s.src_type, ("", "", "", s.src_type))[3],
             "kind": s.src_type,
             "clk_gen_pill": "PRI-CLK",
-            "clk_gen_names": s.name,
-            "domain_label": s.async_group,
-            "domain_key": s.async_group,
-            "domain_list": [s.async_group],
+            "clk_gen_names": src_sdc_name,
+            "domain_label": src_dom,
+            "domain_key": src_dom,
+            "domain_list": [src_dom],
             "csr_badge": src_csr["badge"],
             "csr_overlay": src_csr["overlay"],
             "dvfs_badge": dvfs_badges.get(s.name, ""),
@@ -3042,7 +3045,9 @@ def _build_full_soc_clock_layout(soc: StitchedSoc, active_mode_name: str | None 
                         p_list.append(ref_gid)
                         edge_styles[(ref_gid, gid)] = "ref_clk"
                         ref_is_local_node = s.ref_clk in c.clk_nodes_map
-                lpll_sdc_name = lins[s.name][0].sdc_clk_name if (s.name in lins and lins[s.name]) else s.name
+                lpll_lin = lins[s.name][0] if (s.name in lins and lins[s.name]) else None
+                lpll_sdc_name = lpll_lin.sdc_clk_name if lpll_lin else s.name
+                lpll_dom = lpll_lin.async_group if lpll_lin else s.async_group
                 lpll_node = {
                     "id": gid,
                     "title": s.name,
@@ -3056,9 +3061,9 @@ def _build_full_soc_clock_layout(soc: StitchedSoc, active_mode_name: str | None 
                     "has_cbc": False,
                     "clk_gen_pill": "PRI-CLK",
                     "clk_gen_names": lpll_sdc_name,
-                    "domain_label": s.async_group,
-                    "domain_key": s.async_group,
-                    "domain_list": [s.async_group],
+                    "domain_label": lpll_dom,
+                    "domain_key": lpll_dom,
+                    "domain_list": [lpll_dom],
                     "csr_badge": src_csr["badge"],
                     "csr_overlay": src_csr["overlay"],
                     "dvfs_badge": dvfs_badges.get(gid, ""),
@@ -3068,8 +3073,8 @@ def _build_full_soc_clock_layout(soc: StitchedSoc, active_mode_name: str | None 
                         "Signal": s.name,
                         "SDC Clock Role": "create_clock (Subsystem Local PLL)",
                         "Active SDC Clock(s)": lpll_sdc_name,
-                        "Async Domain (CRG_ASYNC_GRP)": s.async_group,
-                        "Sync / Async Relation": f"Root of synchronous domain {s.async_group}; Mutually -asynchronous to all other domains",
+                        "Async Domain (CRG_ASYNC_GRP)": lpll_dom,
+                        "Sync / Async Relation": f"Root of synchronous domain {lpll_dom}; Mutually -asynchronous to all other domains",
                         "Type": "Subsystem Local PLL",
                         "Owner CRG": f"{mod} ({cfg.subsys_name})",
                         "Ref Clock": s.ref_clk or "-",
@@ -3086,6 +3091,9 @@ def _build_full_soc_clock_layout(soc: StitchedSoc, active_mode_name: str | None 
                     body_nodes.append(lpll_node)
                     topo.append(gid)
             else:
+                root_lin = lins[s.name][0] if (s.name in lins and lins[s.name]) else None
+                root_sdc_name = root_lin.sdc_clk_name if root_lin else s.name
+                root_dom = root_lin.async_group if root_lin else s.async_group
                 root_sources.append(
                     {
                         "id": gid,
@@ -3094,10 +3102,10 @@ def _build_full_soc_clock_layout(soc: StitchedSoc, active_mode_name: str | None 
                         "badge": CELL_STYLES.get(s.src_type, ("", "", "", s.src_type))[3],
                         "kind": s.src_type,
                         "clk_gen_pill": "PRI-CLK",
-                        "clk_gen_names": lins[s.name][0].sdc_clk_name,
-                        "domain_label": s.async_group,
-                        "domain_key": s.async_group,
-                        "domain_list": [s.async_group],
+                        "clk_gen_names": root_sdc_name,
+                        "domain_label": root_dom,
+                        "domain_key": root_dom,
+                        "domain_list": [root_dom],
                         "csr_badge": src_csr["badge"],
                         "csr_overlay": src_csr["overlay"],
                         "dvfs_badge": dvfs_badges.get(gid, ""),
@@ -3367,7 +3375,7 @@ def _build_full_soc_reset_layout(soc: StitchedSoc) -> LayoutGraph:
         if c.rst_cause_sources:
             cgid = _gid(mod, "u_rst_cause")
             por_gid = top_in_map.get((mod, cfg.por_rst_name), _gid(mod, cfg.por_rst_name))
-            c_parents = [por_gid] + [_gid(mod, s.name) for s in c.rst_cause_sources]
+            c_parents = [por_gid] + [top_in_map.get((mod, s.name), _gid(mod, s.name)) for s in c.rst_cause_sources]
             for p in c_parents:
                 edge_styles[(p, cgid)] = "ref_clk"
             rc_reg = next((r for r in c.registers if r.name == "RST_CAUSE"), None)

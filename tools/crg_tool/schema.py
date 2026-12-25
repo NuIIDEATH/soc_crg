@@ -2012,7 +2012,7 @@ def spec_to_yaml_dict(spec: CrgSpec) -> dict[str, Any]:
                 continue
             if k.startswith("mode:"):
                 row_m[k.split(":", 1)[1].upper()] = v
-            else:
+            elif k in _YAML_CLK_TREE_KEYS:
                 d[k] = v
         if row_m:
             d["modes"] = row_m
@@ -2020,7 +2020,7 @@ def spec_to_yaml_dict(spec: CrgSpec) -> dict[str, Any]:
 
     rst_tree: list[dict[str, Any]] = []
     for row in spec.raw_rst_rows:
-        d = {k: v for k, v in row.items() if not _is_na(v)}
+        d = {k: v for k, v in row.items() if k in _YAML_RST_TREE_KEYS and not _is_na(v)}
         rst_tree.append(d)
 
     doc: dict[str, Any] = {
@@ -2144,9 +2144,10 @@ def export_spec_to_xlsx(spec: CrgSpec, out_xlsx: str | Path) -> Path:
             fc = f":{s.src_signal}"
         else:
             fc = s.from_crg
+        lock_cell = "Y" if s.has_lock else ("N" if s.src_type in {"PLL", "LOCAL_PLL", "PAD"} else "")
         clk_source_rows.append([
             s.name, s.src_type, s.freq_mhz_max, s.duty_cycle,
-            s.async_group, fc, s.ref_clk, "Y" if s.has_lock else "N", s.source_pin, s.description,
+            s.async_group, fc, s.ref_clk, lock_cell, s.source_pin, s.description,
         ])
 
     rst_source_rows: list[list[Any]] = []
@@ -2162,11 +2163,16 @@ def export_spec_to_xlsx(spec: CrgSpec, out_xlsx: str | Path) -> Path:
     mode_names = [m.name for m in spec.modes]
     clk_rows: list[list[Any]] = []
     for r in spec.raw_clk_rows:
+        raw_mux = _clean_opt(r.get("mux_type", ""))
+        if not raw_mux or raw_mux.upper() == "NONE":
+            mux_cell = "GF_MUX" if len(_split_list(r.get("clk_src", ""))) >= 2 else "NONE"
+        else:
+            mux_cell = raw_mux
         clk_rows.append([
             r.get("subsystem", ""),
             r.get("clk_name", ""),
             r.get("clk_src", ""),
-            _clean_opt(r.get("mux_type", "")) or "NONE",
+            mux_cell,
             _clean_opt(r.get("sta_mux_policy", "")),
             (_clean_opt(r.get("div_type", "")) or "NONE").upper(),
             _clean_opt(r.get("div_ratio", "")),

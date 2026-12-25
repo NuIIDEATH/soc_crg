@@ -9,8 +9,9 @@ __pycache__/
 .ruff_cache/
 .mypy_cache/
 
-# Generated CRG outputs
+# Generated CRG outputs & local reference docs
 output/
+reference/
 
 # Verilator / simulation / EDA build artifacts
 obj_dir/

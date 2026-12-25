@@ -3,9 +3,31 @@
 // global clocking event advances independently of the internally toggled `clk`.
 // Inputs are unconstrained unless noted.
 `ifdef JASPER
+`define CRG_F_STEP @(posedge gclk)
 module properties (
     input logic gclk,
     input logic grst_n
+`ifdef CHECK_clk_mux_n
+    , input logic [1:0] other
+    , input logic [2:0] request
+`endif
+`ifdef CHECK_cbc
+    , input logic       parent
+    , input logic       req
+    , input logic [2:0] sw
+    , input logic [2:0] hw
+`endif
+`ifdef CHECK_sync_div_grp
+    , input logic [15:0] ratio
+    , input logic [3:0]  sw
+    , input logic [3:0]  hw
+    , input logic        toggle
+`endif
+`ifdef CHECK_occ
+    , input logic scan
+    , input logic se
+    , input logic si
+`endif
 );
     global clocking @(posedge gclk); endclocking
     reg clk;
@@ -21,6 +43,7 @@ module properties (
     end
     wire rst_n = grst_n && (age >= 6'd4);
 `else
+`define CRG_F_STEP @($global_clock)
 module properties;
     reg clk = 0;
     reg [5:0] age = 0;
@@ -32,17 +55,26 @@ module properties;
 `endif
 
 `ifdef CHECK_clk_mux_n
+`ifndef JASPER
     (* anyseq *) reg [1:0] other;
     (* anyseq *) reg [2:0] request;
+`endif
     wire [2:0] active;
     crg_clk_mux_n #(.NUM_CLK(3)) dut (
         .clk_in({other,clk}), .rst_n(rst_n), .sel_1hot(request),
         .scan_mode(1'b0), .atspeed_mode(1'b0), .dft_rst_bypass(1'b0),
         .dft_rst_n(1'b1), .active_sel(active));
+`ifdef JASPER
+    reg seen_ch1_no_ch0;
+`else
     reg seen_ch1_no_ch0 = 0;
-    always @($global_clock) begin
+`endif
+    always `CRG_F_STEP begin
         assume ($onehot(request));
-        if (rst_n) assert ($onehot0(active));
+        if (rst_n) begin
+            assert ($onehot0(active));
+            assert ($onehot0(dut.gen_gf_n.grant_q));
+        end
         if (!rst_n || active[0]) seen_ch1_no_ch0 <= 1'b0;
         else if (active == 3'b010) seen_ch1_no_ch0 <= 1'b1;
         cover (active == 3'b001 && rst_n);
@@ -52,11 +84,17 @@ module properties;
     end
 `endif
 `ifdef CHECK_cbc
+`ifndef JASPER
     (* anyseq *) reg parent, req;
     (* anyseq *) reg [2:0] sw, hw;
+`endif
     wire target = parent && req;
+`ifdef JASPER
+    reg [4:0] stable;
+`else
     reg [4:0] stable = 0;
-    always @($global_clock)
+`endif
+    always `CRG_F_STEP
         if (!rst_n || target != $past(target)) stable <= 0;
         else if (stable < 30) stable <= stable + 1;
     for (genvar i=0;i<2;i++) begin
@@ -67,7 +105,7 @@ module properties;
             .sw_clk_en(sw), .hw_clk_req(hw), .dft_scan_mode(1'b0), .dft_cg_en(1'b0),
             .dft_rst_bypass(1'b0), .dft_rst_n(1'b1), .clk_en_out(en),
             .rst_out_n(released), .cbc_busy(busy), .sw_req_ack(ack));
-        always @($global_clock) begin
+        always `CRG_F_STEP begin
             if (rst_n && i==0 && $changed(released)) assert (!en);
             if (stable>=30 && target==$past(target)) begin
                 assert (!busy && released==target && ack==target);
@@ -78,9 +116,11 @@ module properties;
     end
 `endif
 `ifdef CHECK_sync_div_grp
+`ifndef JASPER
     (* anyseq *) reg [15:0] ratio;
     (* anyseq *) reg [3:0] sw, hw;
     (* anyseq *) reg toggle;
+`endif
     for (genvar i=0;i<2;i++) begin
         wire [3:0] enabled, out_clk;
         crg_sync_div_grp #(.NUM_CH(4),.DIV_W(4),.MODE_ICG(i!=0)) dut (
@@ -88,14 +128,16 @@ module properties;
             .sw_clk_en(sw), .hw_clk_req(hw), .scan_mode(1'b0), .atspeed_mode(1'b0),
             .scan_en(1'b0), .dft_cg_en(1'b0), .dft_rst_bypass(1'b0), .dft_rst_n(1'b1),
             .clk_en_stat(enabled), .clk_out(out_clk));
-        always @($global_clock) begin
-            if (clk && rst_n) assert ((out_clk & ~enabled)==0);
+        always `CRG_F_STEP begin
+            if (rst_n) assert ((out_clk & ~enabled)==0);
             cover (rst_n && !enabled);
         end
     end
 `endif
 `ifdef CHECK_occ
+`ifndef JASPER
     (* anyseq *) reg scan, se, si;
+`endif
 `ifdef JASPER
     // Sample both gated clocks on the independent harness timebase.
     reg [5:0] low_age;
@@ -118,4 +160,5 @@ module properties;
         .atspeed_mode(1'b1), .occ_bypass(1'b0), .scan_en(se), .occ_si(si),
         .dft_rst_bypass(1'b0), .dft_rst_n(1'b1));
 `endif
+`undef CRG_F_STEP
 endmodule

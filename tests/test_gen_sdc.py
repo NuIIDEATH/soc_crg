@@ -987,7 +987,7 @@ sub_crgs:
                 self.assertRegex(text, r"(?m)^# set_multicycle_path 2 -hold  -rise_from \[get_cells \"[^\"]*u_rst_tree/u_cbc_rst_cbc_hi/rst_fsm_n_q\*\"\]")
                 self.assertNotIn("-fall_from", text)
                 self.assertRegex(text, r"(?m)^# report_timing -rise_from \[get_clocks [^\]]+\] -fall_to \[get_cells \"[^\"]*u_clk_tree/u_clk_dyn_div/clk_neg_q\*\"\]")
-                self.assertRegex(text, r"(?m)^# report_timing -rise_from \[get_clocks [^\]]+\] -fall_to \[get_cells \"[^\"]*u_clk_tree/u_clk_odd_div/clk_neg_q\*\"\]")
+                self.assertRegex(text, r"(?m)^# report_timing -rise_from \[get_clocks [^\]]+\] -fall_to \[get_cells -quiet \[list \"[^\"]*u_clk_tree/u_clk_odd_div/gen_div_n\.gen_odd_duty\.clk_neg_q\*\" \"[^\"]*u_clk_tree/u_clk_odd_div/gen_div_n/gen_odd_duty/clk_neg_q\*\"\]\]")
                 self.assertNotIn("u_clk_even_div/clk_neg_q", text)
                 # P1-3: gen_ch[0] must be Tcl-escaped and include Cadence dot variant
                 self.assertRegex(text, r"(?m)^# report_timing -rise_from \[get_clocks [^\]]+\] -fall_to \[get_cells -quiet \[list \"[^\"]*u_clk_tree/u_sync_grp_g50/gen_sync_50duty\.gen_ch\\\[0\\\]\.clk_neg_q\*\" \"[^\"]*u_clk_tree/u_sync_grp_g50/gen_sync_50duty/gen_ch\\\[0\\\]/clk_neg_q\*\"\]\]")

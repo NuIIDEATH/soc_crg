@@ -1123,7 +1123,7 @@ def generate_full_soc_overview_md(soc: StitchedSoc, *, legacy_sdc=False) -> str:
             f"`{soc.crg_by_mod[soc.entry_crg_id].spec.config.dft_scan_clk}`) "
             "in parallel to every CRG instance below.",
             *occ_chain_lines,
-            "- **CSR Slave Address Decoding**: Each CRG exposes a dedicated slave window (`s_apb_*` for APB3/APB4 or `s_axil_*` for AXI4-Lite) sized to `2^apb_addr_width` bytes; unmapped upper offsets return `pslverr=1` / `SLVERR`. Global base addresses may be managed here or delegated to an upper-level `soc_csr_gen` Map sheet (`soc_crg_top.xlsx`).",
+            f"- **CSR Slave Address Decoding**: Each CRG exposes a dedicated slave window (`s_apb_*` for APB3/APB4 or `s_axil_*` for AXI4-Lite) sized to `2^apb_addr_width` bytes; unmapped upper offsets return `pslverr=1` / `SLVERR`. Global base addresses may be managed here or delegated to an upper-level `soc_csr_gen` Map sheet (`{soc.scope_name}_crg_top.xlsx`).",
             "",
             "| CRG Instance | RTL Module | Hier Instance | CSR Bus | Base Addr | End Addr | Addr Width | CSR Clock / Reset |",
             "| :--- | :--- | :--- | :--- | :--- | :--- | ---: | :--- |",

@@ -1688,14 +1688,15 @@ def collect_top_ports(crg: AnalyzedCrg) -> list[TopPortSpec]:
 
     # 7. Exported Reset Outputs
     rst_usage_map = {
-        "SYNC": "Synchronized active-low deassert (async assert); connect directly to async- or sync-reset downstream IP.",
-        "ASYNC_PASS": "Unsynchronized pass-through active-low reset; downstream IP MUST provide its own local reset synchronizer.",
-        "CBC_ASYNC": "CBC-sequenced active-low reset (clocks gated OFF before assert/release); connect to async-reset IP.",
-        "CBC_SYNC_CLKON": "CBC-sequenced active-low reset (clocks forced ON during hold for sync-reset FFs, then parked OFF); connect to sync-reset IP.",
+        "SYNC": "Synchronized {pol} deassert (async assert); connect directly to async- or sync-reset downstream IP.",
+        "ASYNC_PASS": "Unsynchronized pass-through {pol} reset; downstream IP MUST provide its own local reset synchronizer.",
+        "CBC_ASYNC": "CBC-sequenced {pol} reset (clocks gated OFF before assert/release); connect to async-reset IP.",
+        "CBC_SYNC_CLKON": "CBC-sequenced {pol} reset (clocks forced ON during hold for sync-reset FFs, then parked OFF); connect to sync-reset IP.",
     }
     for rname in export_rsts:
         rn = crg.rst_nodes_map[rname]
         pol_lbl = "Active-Low" if rn.active_low else "Active-High"
+        pol_l = "active-low" if rn.active_low else "active-high"
         ports.append(
             TopPortSpec(
                 name=rname,
@@ -1705,7 +1706,7 @@ def collect_top_ports(crg: AnalyzedCrg) -> list[TopPortSpec]:
                 clock_domain=rn.sync_clk if rn.rst_mode != "ASYNC_PASS" else "ASYNC",
                 active_polarity=pol_lbl,
                 origin=f"3_Reset_Tree[{rname}] (Mode={rn.rst_mode}, Export=Y)",
-                usage=rst_usage_map.get(rn.rst_mode, f"{pol_lbl} reset output ({rn.rst_mode})."),
+                usage=rst_usage_map.get(rn.rst_mode, "{pol} reset output (" + rn.rst_mode + ").").format(pol=pol_l),
             )
         )
 

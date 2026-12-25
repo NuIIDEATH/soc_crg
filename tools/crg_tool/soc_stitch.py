@@ -777,8 +777,14 @@ def stitch_soc_crgs(crgs: list[AnalyzedCrg], *, entry_crg_id: str = "") -> Stitc
         for rm_entry in entry_crg.resolved_modes:
             pmode = rm_entry.mode.name
             mapping: dict[str, ResolvedMode] = {entry_id: rm_entry}
-            # Iterate in topological order so parents always resolve before children (supports 3+ CLI & SUB_CRGS tiers)
-            non_entry = [c for c in ordered if c.spec.config.crg_id != entry_id]
+            # Sort by mount depth first, then topological order so mount parents always resolve before children
+            non_entry = sorted(
+                (c for c in ordered if c.spec.config.crg_id != entry_id),
+                key=lambda x: (
+                    len([p for p in x.spec.config.mount_path.strip("/").split("/") if p]),
+                    ordered_pos.get(x.spec.config.crg_id, 0),
+                ),
+            )
             for child_c in non_entry:
                 cid = child_c.spec.config.crg_id
                 mscope = child_c.spec.config.mount_scope.strip("/")

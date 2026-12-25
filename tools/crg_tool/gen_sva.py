@@ -241,7 +241,8 @@ def generate_sva_sv(crg: AnalyzedCrg) -> str:
             rn = crg.rst_nodes_map[cb.rst_node]
             rst_host_expr = f"u_rst_tree.{cb.rst_node}" if rn.active_low else f"u_rst_tree.{cb.rst_node}_int_n"
             p_cbc_rst = _add_port(f"cbc_rst_n_{cb.rst_node}", rst_host_expr)
-            dis_cbc = f"!{p_por_dft} || {p_dft_rb} || {p_dft_sm}"
+            p_dft_cg = _add_port("dft_cg_en", cfg.dft_cg_en)
+            dis_cbc = f"!{p_por_dft} || {p_dft_rb} || {p_dft_sm} || {p_dft_cg}"
             for gclk, w_en in zip(cb.gated_clks, cb.clk_en_wires):
                 p_wen = _add_port(w_en, w_en)
                 if cb.sync_rst_ip:

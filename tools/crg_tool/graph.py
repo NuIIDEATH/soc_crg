@@ -1345,6 +1345,8 @@ def solve_single_mode(
 
                             if div_n is not None and not (dmin <= chosen_div <= dmax):
                                 _err(f"{ctx}: divider '/{chosen_div}' out of range [{dmin}..{dmax}]")
+                            elif div_n is None and chosen_div != 1:
+                                _err(f"{ctx}: '/{chosen_div}' specified on channel without divider")
                             if div_n is not None:
                                 div_overrides[div_name] = chosen_div
                             out_freq = cur_freq.get(chosen_parent, 0.0) / max(1, chosen_div)

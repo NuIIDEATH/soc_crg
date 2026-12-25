@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Generate 4 Clean English 3-Sheet Hierarchical SoC CRG Excel Specs:
-  - Sheet 1: `1_Overview`   ([CONFIG], [CLK_SOURCES] 9-col w/o Typ, [RST_SOURCES], [MODES], [CLOCK_GROUPS])
+"""Generate 4 Clean English 3-Sheet Hierarchical SoC CRG Excel & YAML Specs:
+  - Sheet 1: `1_Overview`   ([CONFIG], [SUB_CRGS], [CLK_SOURCES] 10-col w/ Source Pin, [RST_SOURCES], [MODES], [CLOCK_GROUPS])
   - Sheet 2: `2_Clock_Tree` (Div Type + Div Ratio + Auto-NA + Default Freq + 8 Live Mode cols)
   - Sheet 3: `3_Reset_Tree` (1 row = 1 Reset node w/ Auto-NA)
 """

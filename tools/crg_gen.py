@@ -203,7 +203,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cdc-target-flow", choices=("asic", "fpga"))
     parser.add_argument("--emit-manifest", action=argparse.BooleanOptionalAction, default=True,
                         help="Write the integration clock manifest (default on)")
-    parser.add_argument("--legacy-sdc", action="store_true", help="Use split functional/mode files and integration Tcl")
+    parser.add_argument("--legacy-sdc", action="store_true", help="Use split functional and mode overlay SDC files")
     args = parser.parse_args(argv)
     sdc_options = dict(emit_manifest=args.emit_manifest, legacy_sdc=args.legacy_sdc)
     delay = args.cdc_default_max_delay

@@ -14,19 +14,20 @@
 ├── tools/
 │   ├── crg_gen.py                 # 统一 CLI 入口（单块 / 多块拼接 / 双向格式转换 / Check-Only / JSON 报告 / 契约）
 │   ├── crg_diff.py                # 单块 & 全芯片 IR ABI/时序漂移审计器（BREAKING vs NON-BREAKING）
+│   ├── verify_artifacts.py        # 交付物交叉一致性核对器（RTL/RDL/IR/SDC/CTS/Manifest/文件清单）
 │   └── crg_tool/
 │       ├── __init__.py            # 版本号（__version__ = "2.2.2"）
 │       ├── xlsx_io.py             # 零依赖 OpenXML (.xlsx) 读写引擎（支持公式、下拉、条件格式、合并单元格）
 │       ├── yaml_io.py             # 零依赖 YAML 1.2 序列化与解析器
-│       ├── excel_template.py          # 3-Sheet XLSX 生成器 + 隐藏公式引擎（_MC / _MD）
+│       ├── excel_template.py      # 3-Sheet XLSX 生成器 + 隐藏公式引擎（_MC / _MD）
 │       ├── schema.py              # 强类型 IR 定义、XLSX/YAML 解析器、通道降级（Lowering）、递归 [SUB_CRGS] 展开
 │       ├── graph.py               # 单 CRG DAG 拓扑排序、频率传播、4-Mode CBC/SYNC_DIV 绑定、Operating Modes 求解、CSR 分配与 DRC
 │       ├── soc_stitch.py          # 多 CRG 拼接、信号级双向 DAG 拓扑排序、clk_obs_out 级联、LCA 路径、Sub Modes 跨层重解与跨块 DFT/APB DRC
 │       ├── gen_rdl.py             # CSR IR 适配器，委托 soc_csr_gen 产出 SystemRDL 2.0 与进程内 PeakRDL 交付物
 │       ├── gen_rtl.py             # SystemVerilog-2012 RTL 生成器（clk_tree / rst_tree / top / filelist + collect_top_ports SSOT）
-│       ├── script_io.py           # SOURCE_DATE_EPOCH
-│       ├── gen_sdc.py             # SDC 2.2, YAML manifest, DFT Tcl
-│       ├── gen_constraints.py     # 综合/PnR/CTS (dont_touch)、CDC/RDC、DFT 扫描排除项、DFT/UPF Handoff YAML 生成器
+│       ├── script_io.py           # 统一脚本头写出（SOURCE_DATE_EPOCH、Spec-SHA256 溯源摘要、write_script）
+│       ├── gen_sdc.py             # SDC 2.2 便携约束、v1.1 YAML 清单、DFT case Tcl 与旧版分文件 SDC
+│       ├── gen_constraints.py     # 综合/PnR（dont_touch）、CTS（cts_innovus）、CDC/RDC、DFT 扫描排除项、DFT/UPF Handoff YAML
 │       ├── gen_sva.py             # 零侵入外挂 SVA 断言与功能覆盖率生成器（dv/<mod>_sva.sv & <mod>_sva.f，+define+CRG_SVA_AUTO_BIND）
 │       ├── gen_diagram.py         # 零 CDN 交互式 HTML+SVG、纯 SVG 与可编辑 XML (.drawio) 原理图生成器
 │       └── gen_docs.py            # Markdown 架构文档、固件 Bring-Up 指南与后分析 YAML IR 生成器
@@ -50,7 +51,7 @@ CrgSpec（通道已降级为原子 MUX -> DIV/SYNC_DIV/CLKEN -> ICG -> OCC 节�
    ▼  [graph.py] analyze_crg()
 AnalyzedCrg（拓扑序、频率上下界、Anchor 引脚、CBC/SyncDiv 绑定、ResolvedMode、CSR 寄存器表、单块 DRC）
    │
-   ├─► 单块模式 ──► gen_rdl / gen_rtl / gen_sdc / gen_constraints / gen_diagram / gen_docs
+   ├─► 单块模式 ──► gen_rdl / gen_rtl / gen_sdc / gen_constraints / gen_sva / gen_diagram / gen_docs
    │
    ▼  [soc_stitch.py] stitch_soc_crgs()
 StitchedSoc（多 CRG 拓扑序、CrossLink、Partial Stitch 外部边界引脚、LCA 相对路径、跨层 mode_map、跨块 DRC）
@@ -88,7 +89,7 @@ StitchedSoc（多 CRG 拓扑序、CrossLink、Partial Stitch 外部边界引脚�
 | `gen_hw_req/u_sync_hw_req` | `gen_sdc.py`, `gen_constraints.py` | 硬件请求同步器 |
 | `gen_dynamic/u_sync_load_tgl` | `gen_sdc.py` | 动态 CLKEN 装载请求 |
 | `gen_dynamic/u_sync_upd_tgl` | `gen_sdc.py` | 同步分频组原子更新请求 |
-| `u_clk_tree/u_<div >/u_div_out_mux/sel`, `u_odd_even_mux/sel` | `gen_sdc.py`, `dont_touch.tcl` | 动态分频器 `/1` 与奇偶分频的静态 `case_analysis` 路径。 |
+| `u_clk_tree/u_<div>/u_div_out_mux/sel`, `u_odd_even_mux/sel` | `gen_sdc.py`, `dont_touch.tcl` | 动态分频器 `/1` 与奇偶分频的静态 `case_analysis` 路径。 |
 | `u_clk_tree/u_sync_grp_<g>/gen_sync_50duty/gen_ch[i]/u_div_mux/sel` | `gen_sdc.py`, `dont_touch.tcl` | `SYNC_50DUTY` 分频组各通道的静态 `case_analysis` 路径。 |
 | `u_clk_tree/u_pll_gate_*/u_sync_{pll_lock,pll_en}/*` | `constraints/*_cts_*.tcl` | PLL 预门控同步器的 CTS ignore pin 路径（布局布线建钟后加载）。 |
 | `u_clk_tree/u_dft_scan_mux_*`, `u_clk_tree/u_dft_pll_bypass_*` | `gen_rtl.py`, `gen_constraints.py` | 测试时钟选择与层次保护 |

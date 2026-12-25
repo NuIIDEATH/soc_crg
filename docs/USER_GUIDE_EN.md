@@ -12,12 +12,12 @@ Using a **3-Sheet workbook (`.xlsx`)** or **Git-friendly YAML (`.yaml`/`.yml`)**
 | Directory | Key Deliverables | Target Team & Purpose |
 | :--- | :--- | :--- |
 | `specs/` | `<mod>.yaml`, `<mod>.xlsx` | Parsed source snapshots under the output root for one block or inside the full or partial overview directory for stitched designs. |
-| `csr/` | `<mod>_csr.rdl`, `<mod>_csr.xlsx`, `gen_csr.sh`, `soc_crg_top.rdl`, `soc_crg_top.xlsx` | **RTL / DV / FW**: SystemRDL 2.0 & styled CSR Block/Map Excel workbooks emitted via `soc_csr_gen` (supporting `apb3-flat`/`apb4-flat`/`axi4-lite-flat`, optional SoC-managed base addresses, atomic `_SET`/`_CLR`, and cold/warm reset separation). In-process PeakRDL generates RTL, `*_hwif.rpt`, UVM RAL, C Headers, single-file offline HTML docs, and IP-XACT. |
+| `csr/` | `<mod>_csr.rdl`, `<mod>_csr.xlsx`, `gen_csr.sh`, `soc_crg_top.rdl`, `soc_crg_top.xlsx`, `gen_soc_csr.sh` | **RTL / DV / FW**: SystemRDL 2.0 & styled CSR Block/Map Excel workbooks emitted via `soc_csr_gen` (supporting `apb3-flat`/`apb4-flat`/`axi4-lite-flat`, optional SoC-managed base addresses, atomic `_SET`/`_CLR`, and cold/warm reset separation). In-process PeakRDL generates RTL, `*_hwif.rpt`, UVM RAL, C Headers, single-file offline HTML docs, and IP-XACT. |
 | `rtl/` | `<mod>.sv`, `<mod>_clk_tree.sv`, `<mod>_rst_tree.sv`, `crg_filelist.f`, `crg_filelist_abs.f` | **RTL / DV / Synthesis**: Synthesizable SystemVerilog-2012 RTL featuring 1-bit toggle CDC handshakes, 4-mode CBC sequencers, phase-aligned divider groups, and DFT bypasses. |
-| `sdc/` | `<mod>.sdc`, `<mod>_sdc_manifest.yaml`, `<mod>_vc_cdc.sdc` | Timing, integration metadata and structural analysis |
-| `constraints/` | `<mod>_dont_touch.tcl`, `<mod>_dft_nonscan.tcl`, `<mod>_dft_crg_case.tcl`, `<mod>_dft_handoff.yaml`, `<mod>_upf_handoff.yaml`, crossing checks and waiver templates | Protect hierarchy and clock anchors, configure CDC/RDC checks, and hand off DFT modes and power domains. |
+| `sdc/` | `<mod>.sdc`, `<mod>_sdc_manifest.yaml` (v1.1), `<mod>_vc_cdc.sdc` | Portable timing constraints, v1.1 integration manifest, and structural analysis view |
+| `constraints/` | `<mod>_dont_touch.tcl`, `constraints/*_cts_*.tcl`, `<mod>_dft_nonscan.tcl`, `<mod>_dft_crg_case.tcl`, `<mod>_dft_handoff.yaml`, `<mod>_{vc_spyglass,vc_cdc,jaspergold_cdc}.tcl`, waiver templates (`*_vc_cdc_waiver.tcl`, `*_jg_{cdc,superlint}_waiver.tcl`); stitched overview also emits `<scope>_upf_handoff.yaml` | Protect hierarchy and clock anchors, configure CTS skew groups and ignore pins, configure CDC/RDC checks, and hand off DFT modes and power domains. |
 | `dv/` | `<mod>_sva.sv`, `<mod>_sva.f` | **DV / Formal**: Zero-intrusive `bind` SVA (10 assertion categories + coverage; opt-in via `+define+CRG_SVA_AUTO_BIND`, disabled by default; excluded from synthesis `crg_filelist.f`). |
-| `diagram/` | `<mod>_{clock,reset}_tree.{html,svg,drawio}` | **Architecture / Review**: Zero-CDN offline interactive schematic viewer (search, trace, async domain highlight), pure SVG, and editable XML. |
+| `diagram/` | `<mod>_{clock,reset}_tree.{html,svg,drawio}`, `<mod>_clock_tree_mode_<m>.svg` | **Architecture / Review**: Zero-CDN offline interactive schematic viewer (search, trace, async domain highlight, DVFS switcher), per-mode static SVGs, and editable XML. |
 | `docs/` | `<mod>_spec.md`, `<mod>_ir.yaml`, `soc_full_overview.md` | **All Teams / FW**: Markdown architecture specification, copy-pasteable Firmware Bring-Up sequences, and machine-readable post-analysis IR. |
 
 ---
@@ -70,7 +70,7 @@ Each explicit export directory overrides only that format. A snapshot reflects t
 * **`[CONFIG]`**: Global module and feature settings.
   * `crg_role`: `TOP` (full-chip root) or `SUBSYS` (subsystem CRG; triggers **Partial Stitch** if stitched without a `TOP` CRG).
   * `block_hier` / `crg_hier`: Physical container path inside the block and the CRG instance name (combined as `hier_instance`).
-  * `apb_base_addr` / `apb_addr_width`: naturally aligned APB base address and aperture width (`8..20` bits). Note: In `[SUB_CRGS]`, parent `APB Offset` and child `apb_base_addr` are **additive** (recommended: set child `apb_base_addr = 0x0` and manage base addresses centrally in parent `[SUB_CRGS]`).
+  * `apb_base_addr` / `apb_addr_width`: naturally aligned APB base address (optional — omit/leave blank to delegate global base allocation to an upper-level `soc_csr_gen` SoC Map) and aperture width (`8..20` bits). Note: In `[SUB_CRGS]`, parent `APB Offset` and child `apb_base_addr` are **additive** (recommended: omit or set child `apb_base_addr = 0x0` and manage base addresses centrally in parent `[SUB_CRGS]`).
   * `csr_cpuif`: CSR slave bus interface (`apb3-flat` default | `apb4-flat` | `axi4-lite-flat`).
   * `dft_occ_mode`:
     * `PLACEHOLDER` (default) instantiates `crg_occ_stub` for in-place replacement during OCC insertion.
@@ -165,7 +165,7 @@ set child_clocks $::CRG_OUT_CLKS(cpu0_clk_cpu_core0)
 
 Pass `child_clocks` and its shortest period to the next instance. Refresh the input arrays and synchronous pairs before each load. Exported clocks persist across instances. `CRG_SYNC_PAIRS` accepts input port pairs in either order. `CRG_DFT_MODE=1` skips functional case analysis, propagation stops and internal CDC bounds. Hardware requests accept optional launch clock lists and periods in integrated designs.
 
-`--emit-manifest` writes a version 1.0 functional clock manifest by default. Use `--no-emit-manifest` to disable it or `--legacy-sdc` for the split-file interface. A cell exception also affects synchronous capture alternatives on the same register. The generator preserves synchronous timing for such mixed endpoints and emits a comment. Check asynchronous budgets in a mode that selects a single MUX branch.
+`--emit-manifest` writes a version **1.1** functional clock manifest by default (`hier_scope`, `clock_inputs` with `default_period_ns`/`duty_cycle`/`src_type`/`async_group`/`source_pin_scope`, `clock_outputs` with `default_period_ns`/`async_groups`/`out_period_key`, `clken_outputs`, `domains`, `hw_req_inputs`, `reset_inputs`, `modes`, `exclusive_pairs`, `explicit_async_pairs`, and `internal_cdc_pairs`). Portable `.sdc` also exports `::CRG_OUT_PERIOD`, `::CRG_CLK_PERIOD`, `::CRG_CLK_DOMAIN`, `::CRG_DOMAIN_CLKS`, `::CRG_EXPLICIT_ASYNC_PAIRS`, `::CRG_INTERNAL_ROOT_PERIOD`, `::CRG_CLKEN_RATIO`, and `::CRG_CLKEN_PARENT_CLKS`, and accepts `CRG_SDC_HIER` and `CRG_DEFER_EXCL_GROUPS`. Use `--no-emit-manifest` to disable the manifest or `--legacy-sdc` for split static `*_func.sdc` / `*_mode_*.sdc` files. A cell exception also affects synchronous capture alternatives on the same register. The generator preserves synchronous timing for such mixed endpoints and emits a comment. Check asynchronous budgets in a mode that selects a single MUX branch.
 
 #### Inline CDC timing and hierarchy checks
 
