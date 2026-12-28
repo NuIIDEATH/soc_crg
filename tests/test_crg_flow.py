@@ -97,8 +97,8 @@ _CSR_LINT = str(_REPO_ROOT / "tests/csr_lint.vlt")
 
 
 def cli_main(args):
-    """Exercise the split-file compatibility contract in this regression suite."""
-    return generate(["--legacy-sdc", *args])
+    """Run crg_gen CLI with default static 3-dialect SDC + Manifest v1.2."""
+    return generate(list(args))
 
 
 def _dual_mount_parent(child: Path, name: str, base: int, stride: int = 0x10000) -> Path:
@@ -1754,12 +1754,11 @@ class TestSocCrgFullSuite(unittest.TestCase):
             self.assertIn("E2E cpu_subsys_crg APB", sim.stdout)
 
     def test_bottomup_sdc_methodology_and_integration(self) -> None:
-        """Verify Pure Standard SDC 2.2 architecture & all 4 subsystem/top-level integration features:
-        - ZERO `crg_sdc_utils.tcl` / `clk_name_map.tcl` clutter (8 pure standard SDCs in soc_overview/sdc/: func + 4 modes + 3 scans)
-        - Feature 1: `CRG_EXT_CLK_*` & `CRG_SRC_PIN_*` (port/pin auto-detect) in both per-block and full-chip SDCs
-        - Feature 2: Split `CRG_SKIP_ASYNC_GROUPS` vs `CRG_SKIP_PHYS_EXCL` + exported `CRG_DOM_<mod>_<dom>` / `CRG_DOM_soc_<dom>`
-        - Feature 3: Multi-clock `CRG_TOP_IN_*` propagation via inline `foreach _mc` + `[concat ...]`
-        - Feature 4: Full-chip MMMC Operating Mode SDCs (`soc_full_mode_{lp,mid,nom,turbo}.sdc`) with stable clock names
+        """Verify static 3-dialect SDC + Manifest v1.2 methodology & full-chip integration:
+        - Feature 1: Static root/generated clocks with CRG_HIER_PREFIX / CRG_BLK_HIER_PREFIX
+        - Feature 2: Static exclusive & async clock groups + CRG_ALL_CLKS / CRG_DOM_* exports
+        - Feature 3: Static 5-mode DFT SDCs under sdc/<dialect>/dft_modes/
+        - Feature 4: Full-chip MMMC Operating Mode SDCs with stable clock names
         """
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
@@ -3428,9 +3427,9 @@ reset_tree:
                 self.assertTrue(all(p["external_occ_required"] == (exp_mode == "EXTERNAL") for p in ho["occ_insertion_points"]))
                 self.assertTrue(len(ho["dft_control_ports"]) == 1)
                 self.assertTrue(len(ho["reset_bypass_map"]) == 1)
-                self.assertIn("u_dft_demo_crg/u_rst_cause", ho["non_scan_hinsts"])
-                self.assertIn("u_dft_demo_crg/u_clk_tree/u_clk_obs", ho["non_scan_hinsts"])
-                self.assertIn("u_dft_demo_crg/u_rst_tree/u_cbc_*", ho["non_scan_hinsts"])
+                self.assertIn("u_rst_cause", ho["non_scan_hinsts"])
+                self.assertIn("u_clk_tree/u_clk_obs", ho["non_scan_hinsts"])
+                self.assertIn("u_rst_tree/u_cbc_*", ho["non_scan_hinsts"])
 
                 # 4. Verilator -Wall lint across all 3 modes (+ crg_occ_stub.sv)
                 if verilator:
@@ -3939,8 +3938,8 @@ reset_tree:
             self.assertIn('_crg_mark_nonscan_leaf "${_hp}mux_sel_1hot_*"', ns_blk)
 
             ho_blk = load_yaml((out_blk / "constraints" / "blk_v3_crg_dft_handoff.yaml").read_text(encoding="utf-8"))
-            self.assertIn("u_infra/u_crg/div_load_tgl_*", ho_blk["non_scan_leaf_patterns"])
-            self.assertIn("u_infra/u_crg/mux_sel_1hot_*", ho_blk["non_scan_leaf_patterns"])
+            self.assertIn("div_load_tgl_*", ho_blk["non_scan_leaf_patterns"])
+            self.assertIn("mux_sel_1hot_*", ho_blk["non_scan_leaf_patterns"])
 
             # Partial stitch with 40% duty external clock + full-chip atspeed CRG_DOM_* + Sub Modes order
             sub_duty_y = t / "sub_duty.yaml"
@@ -8181,7 +8180,7 @@ reset_tree:
             init_y = t / "demo.yaml"
             self.assertEqual(cli_main(["--init-yaml", str(init_y)]), 0)
             demo_out = t / "demo_out"
-            has_peakrdl = (shutil.which("peakrdl") is not None) or (_REPO_ROOT / ".venv" / "bin" / "peakrdl").exists()
+            has_peakrdl = _resolve_peakrdl_env() is not None
             self.assertEqual(
                 cli_main(
                     [str(init_y), "-o", str(demo_out), "--crg-lib-rel", str(lib_dir)]
@@ -8505,7 +8504,7 @@ endmodule
             t = Path(tmp)
             verilator = shutil.which("verilator")
             lib_dir = _REPO_ROOT / "crg_lib"
-            has_peakrdl = (shutil.which("peakrdl") is not None) or (_REPO_ROOT / ".venv" / "bin" / "peakrdl").exists()
+            has_peakrdl = _resolve_peakrdl_env() is not None
 
             # 1. Dynamic CDC max_delay: 2 GHz domain -> 0.50 ns, single domain keeps native setup
             hi_y = t / "hi_2ghz.yaml"

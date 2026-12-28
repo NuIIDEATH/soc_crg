@@ -56,8 +56,9 @@ def write_script(path: Path, body: str, *, spec_sha256: str = "", dialect: str =
     prefix = "#"
     eff_dialect = dialect.lower().strip()
     if not eff_dialect and path.suffix == ".sdc":
+        parent_names = (path.parent.name, path.parent.parent.name)
         for d in ("synopsys", "cadence", "vivado"):
-            if d in path.parts:
+            if d in parent_names:
                 eff_dialect = d
                 break
     if path.suffix == ".sh":

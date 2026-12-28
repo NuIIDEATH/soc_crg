@@ -2664,7 +2664,7 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
                 "    logic        csr_pslverr;",
                 "    generate",
                 f"        if ({aw} > CSR_ADDR_W) begin : gen_apb_oob_chk",
-                f"            assign apb_addr_oob = |s_apb_paddr[{aw-1}:CSR_ADDR_W];",
+                f"            assign apb_addr_oob = s_apb_psel & (|s_apb_paddr[{aw-1}:CSR_ADDR_W]);",
                 "        end else begin : gen_apb_no_oob",
                 "            assign apb_addr_oob = 1'b0;",
                 "        end",

@@ -362,13 +362,31 @@ clock_tree:"""))
             tcl.eval("""
                 rename sizeof_collection {}
                 rename remove_from_collection {}
+                proc get_pins {args} {
+                    set idx [lsearch -exact $args -of_objects]
+                    if {$idx >= 0} {
+                        set objs [lindex $args [expr {$idx + 1}]]
+                        if {[llength $objs] == 0} { error "Common 17-55: empty -of_objects" }
+                        return $objs
+                    }
+                    return [lindex $args end]
+                }
                 proc get_cells {args} {
-                    set index [lsearch -exact $args -filter]
-                    if {$index < 0} {return [lindex $args end]}
-                    set filter [lindex $args [expr {$index + 1}]]
-                    if {[string match "NAME =~ *" $filter]} {return $filter}
-                    if {$filter ne "IS_SEQUENTIAL"} {error "Unexpected cell filter $filter"}
-                    return [lindex $args [expr {$index - 1}]]
+                    set pos {}
+                    set i 0
+                    while {$i < [llength $args]} {
+                        set a [lindex $args $i]
+                        if {$a eq "-filter"} {
+                            incr i
+                            set filter [lindex $args $i]
+                            if {[string match "NAME =~ *" $filter]} {return $filter}
+                            if {$filter ne "IS_SEQUENTIAL"} {error "Unexpected cell filter $filter"}
+                        } elseif {$a ne "-quiet"} {
+                            lappend pos $a
+                        }
+                        incr i
+                    }
+                    return [lindex $pos end]
                 }
             """)
         return tcl, calls
@@ -503,7 +521,8 @@ clock_tree:"""))
                  sta_mux_policy="EXPAND", export_port=True),
         ])
         self.yaml.write_text(dump_yaml(data))
-        csr = ["--run-peakrdl"] if shutil.which("peakrdl") else []
+        from crg_tool.gen_rdl import _resolve_peakrdl_env
+        csr = ["--run-peakrdl"] if _resolve_peakrdl_env() is not None else []
         turbo_core = self.generate(*csr, view="core", mode="TURBO")
         lp_core = (self.root / "sdc/cadence/modes/crossing_mode_lp_core.sdc").read_text()
         if csr:
@@ -636,6 +655,17 @@ clock_tree:"""))
         warnings = tcl.eval("set ::warnings")
         self.assertIn("stderr", warnings)
         self.assertIn("missing CDC cells or input at u_b/u_clk_tree/u_clk_data/u_sync_load_tgl", warnings)
+        # #01: Vivado empty get_cells must NOT invoke get_pins -of_objects "" (Common 17-55)
+        viv_core = (self.root / "sdc/vivado/modes/crossing_default_core.sdc").read_text()
+        tcl_v, calls_v = self.interpreter(fpga=True)
+        tcl_v.eval("rename puts native_puts; proc puts {channel msg} {lappend ::warnings $channel $msg}")
+        tcl_v.eval("set CRG_HIER_PREFIX u_b; proc get_cells {args} {return {}}")
+        tcl_v.eval(viv_core)
+        self.assertFalse(any(c[0] == "set_max_delay" for c in calls_v))
+        # #05: Single-CRG standalone DFT mode SDC uses bare top-level get_ports
+        dft_sa = (self.root / "sdc/cadence/dft_modes/crossing_dft_stuckat_shift_standalone.sdc").read_text()
+        self.assertIn("[get_ports dft_scan_mode]", dft_sa)
+        self.assertNotIn("CRG_HIER_PREFIX", dft_sa)
 
     def test_manifest_switch(self):
         self.generate("--emit-manifest")

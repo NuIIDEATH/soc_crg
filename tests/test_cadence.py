@@ -21,7 +21,7 @@ class TestCadenceHandoff(unittest.TestCase):
         cls.addClassCleanup(tmp.cleanup)
         cls.out = Path(tmp.name) / "nested" / "out"
         specs = sorted(p for p in (ROOT / "examples").glob("*.xlsx") if not p.name.startswith("~$"))
-        if main([*map(str, specs), "-o", str(cls.out), "--legacy-sdc", "--json-report"]):
+        if main([*map(str, specs), "-o", str(cls.out), "--json-report"]):
             raise AssertionError("Example generation failed")
 
     def test_artifacts_and_constraints(self):
@@ -227,9 +227,11 @@ class TestCadenceHandoff(unittest.TestCase):
             }
         """)
         tcl.eval("proc sizeof_collection {items} {return [llength $items]}")
-        dft_files = sorted(self.out.rglob("cadence/dft_modes/*_dft_*.sdc"))
+        dft_files = sorted(p for p in self.out.rglob("cadence/dft_modes/*_dft_*.sdc") if not p.name.endswith("_standalone.sdc"))
         self.assertEqual(len(dft_files), 25)
-        for path in dft_files:
+        dft_sa_files = sorted(self.out.rglob("cadence/dft_modes/*_dft_*_standalone.sdc"))
+        self.assertEqual(len(dft_sa_files), 20)
+        for path in (*dft_files, *dft_sa_files):
             tcl.eval("set applied {}")
             tcl.setvar("cases", 0)
             tcl.eval(path.read_text())
@@ -2613,6 +2615,8 @@ class TestCadenceHandoff(unittest.TestCase):
                 self.assertEqual(len(osc_entries), 1)
                 self.assertFalse(osc_entries[0].get("internal", False))
                 self.assertEqual(man["default_view"]["clock_sources"]["osc_24m_buf"]["scope"], "external_top_in")
+                self.assertEqual(man["default_view"]["clock_sources"]["osc_24m_buf"]["target_scope"], "block_pin")
+                self.assertEqual(osc_entries[0]["target_scope"], "block_pin")
             self.assertIn("# @crg_ext_root_begin osc_24m_buf", sdc_a)
             self.assertIn("# @crg_ext_root_begin osc_24m_buf", sdc_b)
             self.assertIn('[get_pins [list "${_crg_hp}u_cpu_crg/osc_24m_buf" "${_crg_hp}u_osc/OUT"]]', sdc_a)

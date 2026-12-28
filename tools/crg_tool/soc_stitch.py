@@ -1014,7 +1014,6 @@ def stitch_soc_crgs(crgs: list[AnalyzedCrg], *, entry_crg_id: str = "") -> Stitc
                 ext_duty_by_root[(ep.from_crg or "", ep.up_sig)].append((ep.dst_crg, ep.dst_signal, src_obj.duty_cycle))
         duty_errs: list[str] = []
         for (f_crg, u_sig), d_entries in sorted(ext_duty_by_root.items()):
-            duties = {round(d, 4) for _, _, d in d_entries}
             if max(d for _, _, d in d_entries) - min(d for _, _, d in d_entries) > 1e-4:
                 detail = ", ".join(f"{cid}.{sig}={dc:g}%" for cid, sig, dc in d_entries)
                 duty_errs.append(

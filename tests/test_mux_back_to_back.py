@@ -11,7 +11,9 @@ sys.path.insert(0, str(ROOT / "tools"))
 from crg_tool.yaml_io import dump_yaml, load_yaml
 
 
-@unittest.skipUnless(shutil.which("verilator") and shutil.which("peakrdl"), "requires RTL and CSR tools")
+from crg_tool.gen_rdl import _resolve_peakrdl_env
+
+@unittest.skipUnless(shutil.which("verilator") and _resolve_peakrdl_env() is not None, "requires RTL and CSR tools")
 class TestMuxBackToBack(unittest.TestCase):
     def simulate(self, stages, *, cold=False):
         spec = load_yaml((ROOT / "examples/hierarchical/subsys_cpu_crg.yaml").read_text())

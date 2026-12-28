@@ -111,7 +111,7 @@ Before modifying any generator or `crg_lib` primitive, verify these **4 strict c
 By default (no macros defined), `crg_lib` uses synthesizable behavioral SystemVerilog for simulation and linting. For ASIC tapeout synthesis/PnR:
 
 1. **Map `CRG_TECH_ASIC_STD` Leaf Cells**: Replace the neutral placeholder cells (`TECH_CLK_ICG`, `TECH_CLK_BUF`, `TECH_CLK_MUX2`, `TECH_CDC_SYNC2_ARST`, `TECH_CDC_SYNC2_ASET`, `TECH_RST_SYNC_FF`, etc.) in `crg_lib/*.sv` with your target foundry's balanced clock cells and low-MTBF non-scan synchronizers.
-2. **Never Rename Leaf Instances**: Preserve `u_icg_cell`, `u_sync_cell`, `u_rst_sync_ff`, etc., so `*_dont_touch.tcl` and `<mod>.sdc` match automatically.
+2. **Never Rename Leaf Instances**: Preserve `u_icg_cell`, `u_sync_cell`, `u_rst_sync_ff`, etc., so `*_dont_touch.tcl` and `sdc/<dialect>/modes/<mod>_*_{core,standalone}.sdc` match automatically.
 3. **Async-Set Synchronizer Integrity**: In `crg_cdc_sync.sv`, `RESET_VAL[i] == 1` MUST use a dedicated async-set synchronizer (`SDN`) with zero combinational inverters before the first flop (prevents `Ac_glitch03`).
 4. **DFT OCC Integration**:
    * **Recommended**: Keep `dft_occ_mode = PLACEHOLDER` (`crg_occ_stub`), letting the DFT flow replace it in-place.
@@ -124,7 +124,7 @@ By default (no macros defined), `crg_lib` uses synthesizable behavioral SystemVe
 ### 5.1 Adding a New `[CONFIG]` Parameter
 1. **`schema.py`**: Add the field with a default to `GlobalConfig`; parse/validate it in `_build_global_config()`; serialize it in `spec_to_yaml_dict()` and `export_spec_to_xlsx()`.
 2. **Workbook template** — For enum fields, add a `DataValidationRule` dropdown to the `[CONFIG]` section.
-3. **`gen_docs.py`**: Export it in `analyzed_crg_to_ir_dict()`.
+3. **`gen_docs.py` / `crg_diff.py` / `CRG_LLM_YAML_CONTRACT.md`**: Export it in `analyzed_crg_to_ir_dict()`, add drift checks in `tools/crg_diff.py`, and update the whitelist in `docs/CRG_LLM_YAML_CONTRACT.md`.
 
 ### 5.2 Adding a New DRC Check
 * **Block-Level DRC**: Add to `analyze_crg()` in `graph.py`. Append fatal hardware hazards to `errors` (raises `SpecValidationError`) and advisories to `warnings`.
@@ -153,7 +153,7 @@ Every change to the toolchain or `crg_lib` must pass:
    ```
 3. **EDA Signoff Checkpoints** (before major releases):
    * **Synthesis**: Verify post-synthesis `generate` hierarchy paths (`gen_gf_n/gen_ch[i]`, `gen_sync_50duty/gen_ch[i]`) match SDC pin paths.
-   * Verify standalone and nested loads with multiple masters and clock prefixes.
+   * Verify static 3-dialect (`synopsys`/`cadence`/`vivado`) `*_core.sdc`, `*_standalone.sdc`, preamble stripping, and `dft_modes/*.sdc` (including single-block `*_standalone.sdc`).
    * **CDC / RDC**: Confirm expected waivers for `crg_clk_mux_n` multi-bit reconvergence (`other_en_sync`, `sel_1hot_sync_ch0`) and `crg_rst_cause` dual POR synchronizers.
 
 

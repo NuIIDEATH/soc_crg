@@ -3113,9 +3113,9 @@ def _build_full_soc_clock_layout(soc: StitchedSoc, active_mode_name: str | None 
                         "meta": {
                             "Signal": s.name,
                             "SDC Clock Role": f"create_clock (Chip Root {s.src_type})",
-                            "Active SDC Clock(s)": lins[s.name][0].sdc_clk_name,
-                            "Async Domain (CRG_ASYNC_GRP)": s.async_group,
-                            "Sync / Async Relation": f"Root of synchronous domain {s.async_group}; Mutually -asynchronous to all other domains",
+                            "Active SDC Clock(s)": root_sdc_name,
+                            "Async Domain (CRG_ASYNC_GRP)": root_dom,
+                            "Sync / Async Relation": f"Root of synchronous domain {root_dom}; Mutually -asynchronous to all other domains",
                             "Type": f"Chip Root Source ({s.src_type})",
                             "Owner CRG": mod,
                             "Max Frequency": f"{s.freq_mhz_max:g} MHz",

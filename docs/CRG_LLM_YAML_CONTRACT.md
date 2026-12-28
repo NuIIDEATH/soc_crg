@@ -41,7 +41,7 @@ Allowed top-level mapping keys:
 | `cdc_constraint_mode` | `layered` or `strict-async` | `layered` | Inline bounds or pure asynchronous groups |
 | `cdc_default_max_delay` | finite number ≥ 0 | `20.0` | Fallback ceiling in ns. Zero enables audit |
 | `cdc_sync_margin` | number in (0, 1] | `0.8` | Multibit handshake fraction |
-| `cdc_target_flow` | `asic` or `fpga` | `asic` | Delay option and hold handling |
+| `cdc_target_flow` | `asic` or `fpga` | `asic` | Metadata flag and `*_vc_cdc.sdc` stop-propagation switch (all 3 static SDC dialects are always emitted) |
 | `cdc_sync_stages` | int `2..4` | `2` | Global `crg_cdc_sync` FF stages |
 | `occ_capture_pulses` | int `1..16` | `2` | At-Speed OCC capture pulses |
 | `cbc_pre_cycles` / `cbc_hold_cycles` / `cbc_post_cycles` | int | `2` / `4` / `2` | CBC pre>=1, hold>=1, post>=0 |
@@ -109,7 +109,7 @@ python3 tools/crg_gen.py --init-yaml my_crg.yaml
 # Machine-readable DRC check
 python3 tools/crg_gen.py my_crg.yaml --check-only --json-report
 python3 tools/crg_gen.py my_crg.yaml --cdc-constraint-mode layered --cdc-default-max-delay 20 --cdc-sync-margin 0.8 --cdc-target-flow asic --no-emit-manifest
-# Alternatives include --strict-async-groups, --cdc-strict-audit, --emit-manifest and --legacy-sdc
+# Alternatives include --strict-async-groups, --cdc-strict-audit, and --no-emit-manifest
 
 # ABI & CSR drift audit between old and new IR
 python3 tools/crg_diff.py old_ir.yaml new_ir.yaml --fail-on-breaking

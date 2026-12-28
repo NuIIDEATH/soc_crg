@@ -66,7 +66,7 @@ python3 tools/crg_gen.py <spec1.xlsx|yaml> [spec2.xlsx|yaml ...] [OPTIONS]
 | `--cdc-default-max-delay` | `20.0` ns | 异步组间 Layer 1 双向兜底最大延迟上限。 | 常规保持 `20.0` ns；严格审计漏约束路径时设为 `0` |
 | `--cdc-strict-audit` | 关闭 | `--cdc-default-max-delay 0` 简写，暴露未收紧跨域路径。 | 流片前定期运行确认零漏约束 CDC 路径 |
 | `--cdc-sync-margin` | `0.8` | 多比特握手总线预算比例系数，范围 `(0, 1]`。 | 常规保持 `0.8`，有更严苛裕量要求时按签核规范下调 |
-| `--cdc-target-flow` | `asic` | 选择 `asic`（`-ignore_clock_latency` + 保持豁免）或 `fpga`（`-datapath_only`）。 | ASIC 流片保持 `asic`；FPGA 原型验证切换 `fpga` |
+| `--cdc-target-flow` | `asic` | 已兼容保留（静态三方言模式下始终同步输出 `synopsys/`、`cadence/` ASIC 与 `vivado/` FPGA 三方言 SDC）。 | 无需切换，按目标工具选用对应方言目录即可 |
 | `--emit-manifest / --no-emit-manifest` | 开启 | 控制是否输出 `<scope>_sdc_manifest.yaml`（Schema v1.2）。 | 自动化顶层集成脚本默认保持开启 |
 | `--legacy-sdc` | 关闭 | 兼容保留参数（已废弃，打印提示后仍输出全静态三方言 SDC 与 Manifest v1.2）。 | 新流程无需传入 |
 | `--hier <PATH>` | — | 覆盖单块配套脚本默认实例路径（静态 `*_core.sdc` 与 `dft_modes/*.sdc` 使用 `CRG_HIER_PREFIX` / `CRG_BLK_HIER_PREFIX`）。 | 子系统顶层脚本传 `--hier`；静态核心约束加载时设置 `CRG_HIER_PREFIX` |
@@ -130,7 +130,7 @@ python3 tools/crg_gen.py <spec1.xlsx|yaml> [spec2.xlsx|yaml ...] [OPTIONS]
 | `Provider CRG` | `top_crg` 或 `top_crg:up_sig` | 仅 `TOP_IN` 有效。指定上游 CRG ID；若上下游端口名不同，用冒号做别名映射（如 `top_crg:clk_sub_ref`）。 |
 | `Ref Clock` | 时钟名 | 仅 `PLL` / `LOCAL_PLL` 有效。记录参考时钟（用于架构图虚线连接与文档清单）。 |
 | `Lock Gate` | `Y` \| `N` | 适用于 `PLL` / `LOCAL_PLL`（默认 `Y`）及 `PAD`（默认 `N`）。<br>• `Y`：例化 `crg_pll_gate`（导出 `<src>_lock` 端口 + 双级同步门控 + `PLL_STATUS` 寄存器 + At-Speed 静态透传）。<br>• `N`：不加锁门控；PLL 仍插 `u_dft_pll_bypass_*`。 |
-| `Source Pin` | 留空或指定锚点 | 单块独立加载便携 SDC 时使用同名输入端口。集成时 `u_pll/OUT` 相对 `CRG_BLK_HIER` 解析，默认基准为 `CRG_HIER` 的父目录。拼接视图按实际源位置解析。 |
+| `Source Pin` | 留空或指定锚点 | 独立验证（`*_standalone.sdc`）使用同名输入端口；核级静态集成（`*_core.sdc`）时 `u_pll/OUT` 相对 `CRG_BLK_HIER_PREFIX` 解析（默认基准为 `CRG_HIER_PREFIX` 的父目录）。拼接视图按实际源位置解析。 |
 
 #### `[RST_SOURCES]` 字段说明
 
@@ -213,7 +213,7 @@ python3 tools/crg_gen.py <spec1.xlsx|yaml> [spec2.xlsx|yaml ...] [OPTIONS]
 # 1. 以 CRG 自身为顶层，默认使用裸端口并联编 CSR
 python3 tools/crg_gen.py specs/cpu_crg.xlsx -o build/cpu --run-peakrdl
 
-# 2. 以子系统为顶层时，显式指定配套脚本的实例路径。便携 SDC 加载前设置 CRG_HIER
+# 2. 以子系统为顶层时，显式指定配套脚本的实例路径；加载静态 core/dft SDC 前设置 CRG_HIER_PREFIX
 python3 tools/crg_gen.py specs/cpu_crg.xlsx -o build/cpu_subsystem --hier u_cpu_crg --run-peakrdl
 
 # 3. 导出 YAML 提交 Git 做版本管理
@@ -229,7 +229,7 @@ python3 tools/crg_gen.py specs/cpu_crg.xlsx --check-only --export-yaml specs_yam
 python3 tools/crg_gen.py specs/top_crg.xlsx -o build/soc_full --run-peakrdl
 ```
 
-* **产出特点**：每个唯一 RTL 模块仅在 `build/soc_full/<mod>/` 生成一次；支持**信号级双向 DAG 拼接**（例如 PHY CRG 恢复时钟回送至 TOP CRG，或子 CRG `clk_obs_out` 向父级级联），自动校验无信号级环路及**跨 CRG DFT 端口命名一致性**；`build/soc_full/soc_overview/` 下自动产出全芯片去重 filelist、总 `soc_crg_top.rdl`、全芯片 `soc_full.sdc` 和集成清单、全芯片 CDC/DFT/UPF 交接清单与全芯片交互式原理图。
+* **产出特点**：每个唯一 RTL 模块仅在 `build/soc_full/<mod>/` 生成一次；支持**信号级双向 DAG 拼接**（例如 PHY CRG 恢复时钟回送至 TOP CRG，或子 CRG `clk_obs_out` 向父级级联），自动校验无信号级环路及**跨 CRG DFT 端口命名一致性**；`build/soc_full/soc_overview/` 下自动产出全芯片去重 filelist、总 `soc_crg_top.rdl`、全芯片三方言静态 `sdc/{synopsys,cadence,vivado}/` 与 `soc_full_sdc_manifest.yaml`（Schema v1.2）、全芯片 CDC/DFT/UPF 交接清单与全芯片交互式原理图。
 
 ### 场景 C：局部子系统拼接（Partial Stitch，无 TOP CRG）
 
@@ -267,7 +267,7 @@ read_sdc [file join $CRG_SDC_DIR cadence modes cpu_subsys_crg_default_core.sdc]
 | `--cdc-constraint-mode` | `cdc_constraint_mode` | `layered` 在 ASIC 异步组上使用 `-allow_paths`。`strict-async` 只声明异步组，由外部接管跨域时序。 |
 | `--cdc-default-max-delay` | `cdc_default_max_delay` | 双向兜底预算 20 ns。设为 0 或使用 `--cdc-strict-audit` 暴露未收紧路径。 |
 | `--cdc-sync-margin` | `cdc_sync_margin` | 握手总线系数，默认 0.8，范围 (0, 1]。 |
-| `--cdc-target-flow` | `cdc_target_flow` | `asic` 使用 `-ignore_clock_latency` 并豁免跨组保持检查。FPGA 分层模式使用 `-datapath_only`，跳过层次引脚上的停传命令。便携文件含 Tcl 控制流，必须用 `read_xdc -unmanaged <文件名>` 加载，否则托管模式会拒绝这些语句（Designutils 20-1307）。受约束的时钟对不再额外声明异步切断或保持例外，互斥组和虚拟复位组保留。 |
+| `--cdc-target-flow` | `cdc_target_flow` | 兼容保留字段（默认 `asic`）。静态三方言模式下始终同时输出 `synopsys/`、`cadence/`（ASIC `-ignore_clock_latency` + 保持豁免）与 `vivado/`（FPGA `-datapath_only`，跳过层次停传，因含非空集合保护 `if` 块须使用 `read_xdc -unmanaged <文件名>` 加载）。受约束的时钟对不再额外声明异步切断或保持例外，互斥组和虚拟复位组保留。 |
 
 单比特同步器预算取源和目标周期的较小值。动态分频、时钟使能和同步分频组的握手总线预算为 `cdc_sync_margin × (cdc_sync_stages − 1) × 目标周期`。模式切换会重新计算预算。同域和互斥时钟对保留原时序关系，独立块的外部输入不参与端点收紧。结构检查使用 `*_vc_cdc.sdc`，其中只保留普通异步分组。
 
@@ -297,7 +297,7 @@ MBIST 中拉低 `dft_rst_n` 会通过 `por_rst_dft_n` 清除锁定同步链，`c
 2. **三件套交接包**（位于 `constraints/` 目录）：
    * `*_dft_handoff.yaml`：机器可读清单，完整列出所有 OCC 插入点（`inst_path`、`fast_clk_pin`、`clk_out_pin`、`max_freq_mhz`）、9 个 DFT 控制端口在 6 态（含 `MBIST`）下的真值表、复位旁路映射与非扫链清单。
    * `*_dft_nonscan.tcl` 根据可用命令设置扫描排除项，覆盖时钟、复位、同步器、CBC、复位原因和顶层 APB 跨域逻辑。保留 `u_csr` 配置寄存器的可扫描性。
-   * `sdc/<dialect>/dft_modes/<scope>_dft_<mode>.sdc`：5 个纯静态 CRG 内部 `set_case_analysis` 与例外文件（`stuckat_shift`、`stuckat_capture`、`atspeed_shift`、`atspeed_capture`、`mbist`），**绝不定义任何时钟或时钟组**（将时钟定义权 100% 留给 DFT 流程），`dft_scan_en` 行尾标注 `;# @dft_scan_en` 方便按需过滤：
+   * `sdc/<dialect>/dft_modes/<scope>_dft_<mode>.sdc`（单块同时产出裸模块专用的 `*_standalone.sdc`）：5 个纯静态 CRG 内部 `set_case_analysis` 与例外文件（`stuckat_shift`、`stuckat_capture`、`atspeed_shift`、`atspeed_capture`、`mbist`），**绝不定义任何时钟或时钟组**（将时钟定义权 100% 留给 DFT 流程），`dft_scan_en` 行尾标注 `;# @dft_scan_en` 方便按需过滤：
      ```tcl
      set CRG_HIER_PREFIX ""
      # 按目标工具方言（synopsys / cadence / vivado）加载对应静态 DFT 模式文件：
@@ -311,7 +311,7 @@ MBIST 中拉低 `dft_rst_n` 会通过 `por_rst_dft_n` 清除锁定同步链，`c
 ### 场景 F：综合 / PnR / CTS 与工艺库移植
 
 1. **工艺库映射**：流片综合前，编辑 `crg_lib/crg_lib_defines.svh`（或在综合命令加 `+define+CRG_TECH_ASIC_STD`），将 12 个工艺原语（`TECH_CLK_ICG`、`TECH_CLK_BUF`、`TECH_CLK_MUX2`、`TECH_CDC_SYNC2_ARST`/`TECH_CDC_SYNC2_ASET`、`TECH_RST_SYNC_FF` 等）替换为目标 Foundry 标准单元。
-2. **加载保护约束（综合阶段）**：在综合展开后、映射后分别加载 `constraints/*_dont_touch.tcl`（支持 `CRG_HIER(<crg_id>)` 数组、标量 `CRG_HIER` 或 `CRG_SDC_HIER`，与便携 SDC 同会话任意先后顺序加载均无冲突）：
+2. **加载保护约束（综合阶段）**：在综合展开后、映射后分别加载 `constraints/*_dont_touch.tcl`（支持 `CRG_HIER(<crg_id>)` 数组、标量 `CRG_HIER` 或 `CRG_SDC_HIER`，与静态三方言 SDC 同会话任意先后顺序加载均无冲突）：
    * 逐级保护 CRG 容器及其祖先封装壳，避免综合展开丢失层次引脚；
    * 对时钟/复位叶单元设 `size_only`（允许 CTS/PnR 调驱动与修 DRV）；
    * 对 `u_sync_cell` / `u_rst_sync_ff` / `u_occ_macro` 设 `dont_touch`；

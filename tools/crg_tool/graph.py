@@ -1528,6 +1528,32 @@ def solve_single_mode(
                 else:
                     stk_arb.extend(cn.parents)
 
+    # Check active LOCAL_PLL whose ref_clk is gated OFF in this mode (#11 / 新-01)
+    active_pll_consumers: set[str] = set()
+    for n in spec.clk_nodes:
+        if n.name in gated_off or cur_freq.get(n.name, 0.0) <= 0.0:
+            continue
+        if n.cell_type in {"MUX", "GF_MUX"} and n.name in mux_locks:
+            active_parents = [mux_locks[n.name][1]]
+        else:
+            active_parents = list(n.parents)
+        for p in active_parents:
+            if p in clk_sources_map and clk_sources_map[p].src_type == "LOCAL_PLL":
+                active_pll_consumers.add(p)
+    for s in spec.clk_sources:
+        if (
+            s.src_type == "LOCAL_PLL"
+            and s.ref_clk
+            and s.ref_clk in cur_freq
+            and s.name in active_pll_consumers
+            and cur_freq.get(s.name, 0.0) > 0.0
+        ):
+            if cur_freq.get(s.ref_clk, 0.0) <= 0.0 or s.ref_clk in gated_off:
+                errors.append(
+                    f"{mod} Mode '{mode.name}': active LOCAL_PLL '{s.name}' depends on ref_clk "
+                    f"'{s.ref_clk}' which is gated OFF in this mode"
+                )
+
     return ResolvedMode(
         mode=mode,
         pll_overrides=pll_overrides,

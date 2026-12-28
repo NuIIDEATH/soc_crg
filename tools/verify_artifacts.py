@@ -442,12 +442,13 @@ class _TclSdcRunner:
         set_input_delay set_output_delay set_multicycle_path puts
     """.split())
 
-    def __init__(self, matcher, ports, allowed_macros, macro_suffixes, *, dialect=None):
+    def __init__(self, matcher, ports, allowed_macros, macro_suffixes, *, dialect=None, require_inst_prefix=""):
         self.matcher = matcher
         self.ports = ports
         self.allowed_macros = allowed_macros
         self.macro_suffixes = macro_suffixes
         self.dialect = dialect
+        self.require_inst_prefix = require_inst_prefix
         self.checked = 0
         self.run_roots = set()
         self.run_gens = set()
@@ -469,7 +470,12 @@ class _TclSdcRunner:
             name = name.removeprefix("__OUTER__/")
             if "/" not in name:
                 return "port:" + name if name in self.ports else None
-        name = name.removeprefix("__INST__/")
+        if self.require_inst_prefix:
+            if not name.startswith(self.require_inst_prefix):
+                return None
+            name = name.removeprefix(self.require_inst_prefix)
+        else:
+            name = name.removeprefix("__INST__/")
         if name in self.mounted_macros:
             return "macro:" + self.mounted_macros[name]
         if name in self.allowed_macros:
@@ -492,6 +498,8 @@ class _TclSdcRunner:
             elif arg not in ("-quiet", "-hier", "-hierarchical"):
                 names.extend(arg.split())
         if owners is not None:
+            if self.dialect == "vivado" and not owners:
+                raise ValueError("Vivado get_pins -of_objects forbids empty collection (Common 17-55)")
             if self.dialect == "synopsys":
                 check(filt == "pin_direction == in && is_clock_pin == false", f"unexpected synopsys sync filter: {filt!r}")
             elif self.dialect == "cadence":
@@ -572,6 +580,22 @@ class _TclSdcRunner:
                   f"empty or undefined clock group {groups}")
         elif cmd in ("set_case_analysis", "set_sense", "set_clock_sense"):
             self._targets(args[-1])
+        elif cmd == "set_false_path":
+            for i, tok in enumerate(args):
+                if tok in ("-from", "-to", "-through") and i + 1 < len(args):
+                    vals = args[i + 1].split()
+                    check(vals, f"empty {tok} collection in set_false_path")
+                    if tok == "-through":
+                        self._targets(args[i + 1])
+                    else:
+                        check(all(v in self.objects or v in self.run_defined_clocks for v in vals),
+                              f"invalid {tok} target {vals!r} in set_false_path")
+        elif cmd in ("set_input_delay", "set_output_delay"):
+            self._targets(args[-1])
+            if "-clock" in args:
+                clk_toks = args[args.index("-clock") + 1].split()
+                check(clk_toks and all(c in self.run_defined_clocks for c in clk_toks),
+                      f"undefined clock {clk_toks!r} in {cmd}")
         elif cmd == "set_max_delay":
             if self.dialect == "vivado":
                 check("-datapath_only" in args and "-ignore_clock_latency" not in args,
@@ -580,8 +604,19 @@ class _TclSdcRunner:
                 check("-ignore_clock_latency" in args and "-datapath_only" not in args,
                       f"{self.dialect} set_max_delay must use -ignore_clock_latency: {args}")
             if "-through" in args:
+                if "-from" in args:
+                    from_vals = args[args.index("-from") + 1].split()
+                    check(from_vals and all(v in self.objects or v in self.run_defined_clocks for v in from_vals),
+                          f"invalid -from target {from_vals!r} in set_max_delay")
+                self._targets(args[args.index("-through") + 1])
                 targets = self._targets(args[args.index("-to") + 1])
                 check(all(t.startswith("pin:") for t in targets), "expected synchronizer input pins")
+            else:
+                for opt in ("-from", "-to"):
+                    if opt in args:
+                        vals = args[args.index(opt) + 1].split()
+                        check(vals and all(v in self.objects or v in self.run_defined_clocks for v in vals),
+                              f"invalid {opt} target {vals!r} in set_max_delay")
         elif cmd == "sizeof_collection":
             return str(len(args[0].split()))
         elif cmd == "all_clocks":
@@ -682,17 +717,34 @@ def verify_sdc_dir(block, stem, ir, matcher, scopes, ports, external, *, overvie
                     check(rel and (directory / rel).is_file(), f"{manifest_p}: missing {d} {m_key} {kind} file '{rel}'")
             for dm_key, rel in dialects_cfg[d].get("dft_modes", {}).items():
                 check(rel and (directory / rel).is_file(), f"{manifest_p}: missing {d} dft_mode {dm_key} file '{rel}'")
+            if not overview:
+                for dm_key, rel in dialects_cfg[d].get("dft_modes_standalone", {}).items():
+                    check(rel and (directory / rel).is_file(), f"{manifest_p}: missing {d} dft_mode_standalone {dm_key} file '{rel}'")
         dv_doms = manifest.get("default_view", {}).get("domains", {})
         manifest_domains_by_mode["default"] = {c for clks in dv_doms.values() for c in clks}
         for m_entry in manifest.get("modes", []):
             m_doms = m_entry.get("domains", {})
             manifest_domains_by_mode[m_entry["name"].lower()] = {c for clks in m_doms.values() for c in clks}
+        if matcher is not None:
+            for hw in manifest.get("hw_req_inputs", []):
+                variants = hw.get("sync_inst_variants", [])
+                suffixes = hw.get("data_pin_suffixes", ["/d_async"])
+                check(
+                    any(matcher.match(v + s) for v in variants for s in suffixes),
+                    f"{manifest_p}: unresolved hw_req_inputs sync_inst_variants {variants}",
+                )
+            for ce in manifest.get("clken_outputs", []):
+                cpin = ce.get("clken_pin", "")
+                check(cpin and matcher.match(cpin), f"{manifest_p}: unresolved clken_pin '{cpin}'")
 
     count = 0
 
     def run_scenario(path, text, label, initial, expected, *, subset=False, observe=None,
-                     is_cdc=False, is_core=False, is_dft=False, expected_domain_clks=None, dialect=None):
-        runner = _TclSdcRunner(matcher, ports, external, bare, dialect=dialect)
+                     is_cdc=False, is_core=False, is_standalone=False, is_dft=False,
+                     expected_domain_clks=None, dialect=None, require_inst_prefix=""):
+        runner = _TclSdcRunner(
+            matcher, ports, external, bare, dialect=dialect, require_inst_prefix=require_inst_prefix
+        )
         if is_cdc and not overview and observe and next(iter(scopes.values())):
             parent = next(iter(scopes.values())).rpartition("/")[0]
             runner.mounted_macros = {f"{parent}/{pin}" if parent else pin: pin for pin in bare}
@@ -710,6 +762,26 @@ def verify_sdc_dir(block, stem, ir, matcher, scopes, ports, external, *, overvie
                         f"manifest domains mismatch core clocks: extra={sorted(runner.run_defined_clocks - expected_domain_clks)} "
                         f"missing={sorted(expected_domain_clks - runner.run_defined_clocks)}",
                     )
+                elif not subset:
+                    check(roots <= runner.run_roots, f"core missing root clock(s): {sorted(roots - runner.run_roots)}")
+                    check(gens <= runner.run_gens, f"core missing generated clock(s): {sorted(gens - runner.run_gens)}")
+                else:
+                    check(bool(runner.run_defined_clocks), "core SDC defines zero clocks")
+            if is_standalone:
+                non_vclk = runner.run_defined_clocks - {"vclk_async_rst"}
+                if expected_domain_clks is not None:
+                    check(
+                        non_vclk == expected_domain_clks,
+                        f"manifest domains mismatch standalone clocks: extra={sorted(non_vclk - expected_domain_clks)} "
+                        f"missing={sorted(expected_domain_clks - non_vclk)}",
+                    )
+                elif not subset:
+                    check(roots <= runner.run_roots, f"standalone missing root clock(s): {sorted(roots - runner.run_roots)}")
+                    check(gens <= runner.run_gens, f"standalone missing generated clock(s): {sorted(gens - runner.run_gens)}")
+                else:
+                    check(bool(non_vclk), "standalone SDC defines zero clocks")
+                if "vclk_async_rst" in runner.run_defined_clocks:
+                    check(runner.run_clock_groups_count > 0, "standalone SDC with vclk_async_rst must emit set_clock_groups")
             if is_dft:
                 check(not runner.run_roots and not runner.run_gens, "DFT mode SDC must not create clocks")
                 check(runner.run_clock_groups_count == 0, "DFT mode SDC must not emit set_clock_groups")
@@ -763,9 +835,11 @@ def verify_sdc_dir(block, stem, ir, matcher, scopes, ports, external, *, overvie
             core_init = {"CRG_HIER_PREFIX": "__INST__"} if not overview else {"CRG_HIER_PREFIX": ""}
             if not overview and bare:
                 core_init["CRG_BLK_HIER_PREFIX"] = "__BLK__"
+            req_pfx = "__INST__/" if not overview else ""
             count += run_scenario(
                 core_p, core_txt, f"{dialect}/{tag}/core", core_init, macros,
                 subset=is_mode, is_core=True, expected_domain_clks=exp_dom_clks, dialect=dialect,
+                require_inst_prefix=req_pfx,
             )
             # Stripped-preamble static substitution check (simulates soc_sdc)
             hp_sub = "__INST__/" if not overview else ""
@@ -775,11 +849,26 @@ def verify_sdc_dir(block, stem, ir, matcher, scopes, ports, external, *, overvie
             count += run_scenario(
                 core_p, stripped, f"{dialect}/{tag}/core-stripped", {}, macros,
                 subset=is_mode, is_core=True, expected_domain_clks=exp_dom_clks, dialect=dialect,
+                require_inst_prefix=req_pfx,
             )
+            if overview:
+                count += run_scenario(
+                    core_p, core_txt, f"{dialect}/{tag}/core-prefixed", {"CRG_HIER_PREFIX": "__INST__"}, macros,
+                    subset=is_mode, is_core=True, expected_domain_clks=exp_dom_clks, dialect=dialect,
+                    require_inst_prefix="__INST__/",
+                )
+                stripped_ov = _strip_preamble_and_subst(core_txt, "__INST__/", "")
+                check("${_crg_" not in stripped_ov, f"{core_p}: residual ${{_crg_*}} after overview prefix strip")
+                count += run_scenario(
+                    core_p, stripped_ov, f"{dialect}/{tag}/core-prefixed-stripped", {}, macros,
+                    subset=is_mode, is_core=True, expected_domain_clks=exp_dom_clks, dialect=dialect,
+                    require_inst_prefix="__INST__/",
+                )
 
             count += run_scenario(
                 standalone_p, standalone_txt, f"{dialect}/{tag}/standalone", {},
-                macros if overview else {}, subset=is_mode, dialect=dialect,
+                macros if overview else {}, subset=is_mode, is_standalone=True,
+                expected_domain_clks=exp_dom_clks, dialect=dialect,
             )
 
         for dm in dft_mode_names:
@@ -791,11 +880,32 @@ def verify_sdc_dir(block, stem, ir, matcher, scopes, ports, external, *, overvie
             if dialect == "vivado":
                 check("read_xdc -unmanaged" in dft_txt, f"{dft_p}: missing read_xdc -unmanaged header note")
             dft_init = {"CRG_HIER_PREFIX": "__INST__"} if not overview else {"CRG_HIER_PREFIX": ""}
-            count += run_scenario(dft_p, dft_txt, f"{dialect}/dft/{dm}", dft_init, {}, is_dft=True, dialect=dialect)
+            dft_req_pfx = "__INST__/" if not overview else ""
+            count += run_scenario(
+                dft_p, dft_txt, f"{dialect}/dft/{dm}", dft_init, {}, is_dft=True, dialect=dialect,
+                require_inst_prefix=dft_req_pfx,
+            )
             hp_sub = "__INST__/" if not overview else ""
             dft_stripped = _strip_preamble_and_subst(dft_txt, hp_sub, "")
             dft_no_se = "\n".join(ln for ln in dft_stripped.splitlines() if "@dft_scan_en" not in ln) + "\n"
-            count += run_scenario(dft_p, dft_no_se, f"{dialect}/dft/{dm}-stripped", {}, {}, is_dft=True, dialect=dialect)
+            count += run_scenario(
+                dft_p, dft_no_se, f"{dialect}/dft/{dm}-stripped", {}, {}, is_dft=True, dialect=dialect,
+                require_inst_prefix=dft_req_pfx,
+            )
+            if overview:
+                count += run_scenario(
+                    dft_p, dft_txt, f"{dialect}/dft/{dm}-prefixed", {"CRG_HIER_PREFIX": "__INST__"}, {},
+                    is_dft=True, dialect=dialect, require_inst_prefix="__INST__/",
+                )
+            else:
+                dft_sa_p = d_dft / f"{stem}_dft_{dm}_standalone.sdc"
+                check(dft_sa_p.is_file(), f"{block}: missing {dft_sa_p}")
+                dft_sa_txt = dft_sa_p.read_text(encoding="utf-8")
+                check(not _STATIC_FORBIDDEN_RE.search(dft_sa_txt), f"{dft_sa_p}: contains forbidden dynamic Tcl construct")
+                check("# @dft_scan_en" in dft_sa_txt, f"{dft_sa_p}: missing # @dft_scan_en tag")
+                if dialect == "vivado":
+                    check("read_xdc -unmanaged" in dft_sa_txt, f"{dft_sa_p}: missing read_xdc -unmanaged header note")
+                count += run_scenario(dft_sa_p, dft_sa_txt, f"{dialect}/dft/{dm}-standalone", {}, {}, is_dft=True, dialect=dialect)
 
     return count
 
@@ -807,11 +917,24 @@ def verify_constraints_dir(block, stem, matcher, scopes, expected_cts_groups, *,
     checked = 0
     for path in sorted(directory.glob("*.tcl")):
         is_cts = path.name.endswith("_cts_innovus.tcl")
+        is_dt = path.name.endswith("_dont_touch.tcl")
+        is_ns = path.name.endswith("_dft_nonscan.tcl")
         is_entry = path.name.endswith(("_vc_spyglass.tcl", "_vc_cdc.tcl", "_jaspergold_cdc.tcl"))
         text = path.read_text()
         if is_cts:
             check("proc _crg_create_sync_skew_group" in text and "_crg_cts_ignore_clk_pins" in text,
                   f"{path}: empty or incomplete CTS script")
+        if is_dt:
+            check(
+                any(ln.lstrip().startswith("_crg_keep_hierarchy ") for ln in text.splitlines()),
+                f"{path}: empty or incomplete dont_touch script (missing _crg_keep_hierarchy)",
+            )
+        if is_ns:
+            check(
+                "proc _crg_mark_nonscan_hinst" in text
+                and any(ln.lstrip().startswith("_crg_mark_nonscan_") for ln in text.splitlines()),
+                f"{path}: empty or incomplete dft_nonscan script (missing _crg_mark_nonscan_* invocations)",
+            )
         actual_cts = {}
         defaults = {}
         prefix = jg = ""

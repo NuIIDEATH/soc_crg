@@ -12,8 +12,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
 from crg_gen import main
+from crg_tool.gen_rdl import _resolve_peakrdl_env
 from crg_tool.yaml_io import dump_yaml, load_yaml
 from verify_artifacts import PathMatcher, _TclSdcRunner, verify
+
+HAS_PEAKRDL = _resolve_peakrdl_env() is not None
 
 
 class TestSandbox(unittest.TestCase):
@@ -27,7 +30,7 @@ class TestSandbox(unittest.TestCase):
                         "-DCRG_TECH_FPGA", "-DCRG_FPGA_MUX_USE_BUFGMUX",
                         "-GALLOW_DIV1=1'b1", "crg_lib/crg_clk_obs.sv"], cwd=ROOT, check=True)
 
-    @unittest.skipUnless(shutil.which("peakrdl") and shutil.which("verilator"), "requires CSR and RTL tools")
+    @unittest.skipUnless(HAS_PEAKRDL and shutil.which("verilator"), "requires CSR and RTL tools")
     def test_fpga_portable(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
@@ -87,6 +90,11 @@ class TestSandbox(unittest.TestCase):
                 for bad in ("get_pins -of_objects sync", "set_max_delay 1 -through [get_pins sync/d_async] -to $cells"):
                     with self.assertRaises(ValueError):
                         _TclSdcRunner(matcher, {"a"}, set(), set()).run(script + bad, {}, ())
+        # #01 + #16: Vivado dialect must reject empty -of_objects even with -quiet
+        with self.assertRaisesRegex(ValueError, "Common 17-55"):
+            _TclSdcRunner(None, {"a"}, set(), set(), dialect="vivado").run(
+                'set c {}\nget_pins -quiet -of_objects $c -filter "DIRECTION == IN && !IS_CLOCK"\n', {}, ()
+            )
 
     def test_no_backend(self):
         with patch.dict(sys.modules, tkinter=None), patch("shutil.which", return_value=None):
@@ -102,7 +110,7 @@ class TestSandbox(unittest.TestCase):
                 _TclSdcRunner(None, set(), set(), set()).run("exec echo pwned", {}, ())
 
 
-@unittest.skipUnless(shutil.which("peakrdl"), "requires the CSR generator")
+@unittest.skipUnless(HAS_PEAKRDL, "requires the CSR generator")
 class TestGeneratedSandbox(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

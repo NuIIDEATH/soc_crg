@@ -512,8 +512,8 @@ def _build_flagship_stress_yamls(yaml_dir: Path) -> list[Path]:
 
 
 def cli_main(args):
-    """Exercise the split-file compatibility contract in this regression suite."""
-    return generate(["--legacy-sdc", *args])
+    """Run crg_gen CLI with default static 3-dialect SDC + Manifest v1.2."""
+    return generate(list(args))
 
 
 class TestLargeSocStressAndYamlWorkflow(unittest.TestCase):
@@ -574,7 +574,8 @@ class TestLargeSocStressAndYamlWorkflow(unittest.TestCase):
                 self.assertEqual(len(list(exports.glob(f"*.{ext}"))), 7)
             self.assertFalse((out_dir / "specs").exists())
             portable = tmp_dir / "portable"
-            csr = ["--run-peakrdl"] if shutil.which("peakrdl") else []
+            from crg_tool.gen_rdl import _resolve_peakrdl_env
+            csr = ["--run-peakrdl"] if _resolve_peakrdl_env() is not None else []
             self.assertEqual(generate([*map(str, yaml_files), "-o", str(portable), *csr]), 0)
             if csr:
                 backend = "verilator" if shutil.which("verilator") else "none"
@@ -604,7 +605,10 @@ class TestLargeSocStressAndYamlWorkflow(unittest.TestCase):
                             proc $cmd {args} {return [lindex $args end]}
                         }
                         proc get_pins {args} {
-                            if {[lsearch -exact $args -of_objects] >= 0} {return [lindex $args 2]}
+                            if {[lsearch -exact $args -of_objects] >= 0} {
+                                set _oi [expr {[lsearch -exact $args -of_objects] + 1}]
+                                return [lindex $args $_oi]
+                            }
                             return [lindex $args end]
                         }
                         foreach cmd {set_case_analysis set_clock_sense set_sense set_false_path
@@ -852,7 +856,7 @@ class TestLargeSocStressAndYamlWorkflow(unittest.TestCase):
             print(
                 f"[STRESS PASS] 12 CRGs (7 RTL mods) | {ir['summary']['total_clk_nodes']} clks | "
                 f"{ir['summary']['total_rst_nodes']} rsts | {total_block_clks} block SDC clks | "
-                f"8 golden OPP SDCs | SVG width={svg_w:.0f}px | elapsed={elapsed:.2f}s"
+                f"static 3-dialect SDCs | SVG width={svg_w:.0f}px | elapsed={elapsed:.2f}s"
             )
 
 

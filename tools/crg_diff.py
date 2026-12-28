@@ -90,6 +90,11 @@ def _normalized(key, value):
             return int(str(value).replace("_", ""), 0)
         except ValueError:
             pass
+    if key in {"cdc_default_max_delay", "cdc_sync_margin"}:
+        try:
+            return round(float(value), 6)
+        except (TypeError, ValueError):
+            pass
     if key == "csr_cpuif":
         s = str(value or "apb3-flat").strip().lower()
         return _CPUIF_ALIASES.get(s, s)
@@ -115,6 +120,9 @@ def _diff_sdc_clock_inputs(
             breaking.append(
                 f"sdc_clock_inputs: '{port}' internal flag changed ({bool(o.get('internal', False))} -> {bool(n.get('internal', False))})"
             )
+        for sk in ("source_pin_scope", "target_scope"):
+            if sk in o and sk in n and str(o[sk]) != str(n[sk]):
+                breaking.append(f"sdc_clock_inputs: '{port}' {sk} changed ({o[sk]} -> {n[sk]})")
         od = float(o.get("duty_cycle", 50.0))
         nd = float(n.get("duty_cycle", 50.0))
         if abs(od - nd) > 1e-4:
@@ -186,6 +194,10 @@ def _diff_block_ir(old_ir: dict[str, Any], new_ir: dict[str, Any]) -> tuple[list
             breaking.append(f"clk_sources: '{name}' has_lock changed")
 
         if name in new_sources:
+            if str(src.get("src_type", "")) != str(new_sources[name].get("src_type", "")):
+                breaking.append(
+                    f"clk_sources: '{name}' src_type changed ({src.get('src_type')} -> {new_sources[name].get('src_type')})"
+                )
             old_pin = str(src.get("source_pin", ""))
             new_pin = str(new_sources[name].get("source_pin", ""))
             if old_pin != new_pin:
@@ -304,12 +316,17 @@ def _diff_block_ir(old_ir: dict[str, Any], new_ir: dict[str, Any]) -> tuple[list
             if isinstance(r, dict) and "channel" in r
         }
         channels = {n["name"]: n.get("channel_name") or n["name"] for n in old_ir.get("clk_nodes", [])}
-        for name in sorted(set(om.get("clk_freqs", {})) & set(nm.get("clk_freqs", {}))):
+        old_freqs = om.get("clk_freqs", {})
+        new_freqs = nm.get("clk_freqs", {})
+        for name in sorted(old_freqs):
             ch = channels.get(name, name)
             if ch in old_off | new_off:
                 continue
-            before = om.get("clk_freqs", {}).get(name)
-            after = nm.get("clk_freqs", {}).get(name)
+            if name not in new_freqs:
+                breaking.append(f"modes: '{mname}' clock '{name}' removed from clk_freqs")
+                continue
+            before = old_freqs.get(name)
+            after = new_freqs.get(name)
             if before is None or after is None:
                 continue
             before, after = float(before), float(after)

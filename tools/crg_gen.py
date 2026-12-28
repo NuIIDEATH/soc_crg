@@ -191,7 +191,7 @@ def main(argv: list[str] | None = None) -> int:
         "--hier",
         type=str,
         default=None,
-        help="Override companion-script and legacy hierarchy. The default SDC uses CRG_HIER at load time.",
+        help="Override hierarchy prefix in single-block companion scripts and *_vc_cdc.sdc (static *_core.sdc and dft_modes/*.sdc use CRG_HIER_PREFIX at load time).",
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--cdc-constraint-mode", choices=("layered", "strict-async"))
@@ -336,8 +336,7 @@ def main(argv: list[str] | None = None) -> int:
             for w in crg.warnings:
                 _log(f"[WARN] {w}")
             if not args.check_only:
-                hier_ovr = args.hier if args.hier is not None else (
-                    crg.spec.config.hier_instance if args.legacy_sdc else "")
+                hier_ovr = args.hier if args.hier is not None else ""
                 written = _generate_single_crg(crg, args.out_dir, hier_ovr, args.crg_lib_rel, args.run_peakrdl, sdc_options)
                 _log(f"[OK] Generated {len(written) + len(spec_written)} files under '{args.out_dir}'.")
         else:
@@ -376,7 +375,7 @@ def main(argv: list[str] | None = None) -> int:
                         canonical = copy.deepcopy(raw_specs_by_mod[rtl_mod])
                         block_crg = analyze_crg(canonical)
                     total_written.extend(
-                        _generate_single_crg(block_crg, mod_dir, block_crg.spec.config.hier_instance if args.legacy_sdc else "", sub_lib_rel, args.run_peakrdl, sdc_options)
+                        _generate_single_crg(block_crg, mod_dir, "", sub_lib_rel, args.run_peakrdl, sdc_options)
                     )
 
                 soc_sha, _ = compute_soc_provenance(soc.crgs)

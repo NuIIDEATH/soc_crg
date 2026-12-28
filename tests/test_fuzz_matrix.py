@@ -44,6 +44,8 @@ def case(i):
     rng = random.Random(SEED+i)
     cfg = dict(module_name="matrix_crg", crg_role="TOP", subsys_name="SYS",
                apb_clk_name="refclk", apb_rst_name="por_rst_n", por_rst_name="por_rst_n",
+               csr_cpuif=rng.choice(["apb3-flat","apb4-flat","axi4-lite-flat"]),
+               rst_mask_mode=rng.choice(["ALWAYS","DEBUG_GATED","DISABLED"]),
                cdc_sync_stages=rng.choice([2,3,4]), default_rst_sync_stages=rng.choice([2,3]),
                cdc_constraint_mode=["layered","strict-async"][(i>>1)%2],
                cdc_target_flow=["asic","fpga"][i%2], clk_obs_div_bits=rng.choice([1,3,6]),
@@ -119,8 +121,9 @@ def evaluate(directory, fpga):
                 set_rdc_define_assertion_sequence set_rdc_synchronizer config_rtlds check_cdc
                 set_dont_touch set_ungroup set_boundary_optimization} {proc $cmd {args} {}}
         """)
-        is_vivado_sdc = "vivado" in path.parts
-        is_asic_sdc = "synopsys" in path.parts or "cadence" in path.parts
+        rel_parts = path.relative_to(directory).parts
+        is_vivado_sdc = "vivado" in rel_parts
+        is_asic_sdc = "synopsys" in rel_parts or "cadence" in rel_parts
         if (is_vivado_sdc or (fpga and not is_asic_sdc)) and not path.name.endswith(("_vc_cdc.sdc","_vc_spyglass.tcl","_jaspergold_cdc.tcl")):
             t.eval("proc set_property {args} {}")
         else:
@@ -332,6 +335,9 @@ class TestMatrix(unittest.TestCase):
             verify(out)
             for rel, old, new in (
                 ("sdc/cadence/modes/matrix_crg_default_core.sdc","","\nset_false_path -to [get_pins {u_clk_tree/no_such_pin}]\n"),
+                ("sdc/cadence/modes/matrix_crg_default_standalone.sdc","create_clock ","# create_clock "),
+                ("sdc/vivado/modes/matrix_crg_default_core.sdc","read_xdc -unmanaged","read_xdc"),
+                ("sdc/matrix_crg_sdc_manifest.yaml","  domains:","  domains:\n    bogus_dom: [bogus_clk]"),
                 ("constraints/matrix_crg_dft_nonscan.tcl","","\n_crg_mark_nonscan_leaf \"bad_missing_*\"\n"),
                 ("csr/matrix_crg_csr.rdl","CRG_INFO @ 0x0;","CRG_INFO @ 0xFC;"),
                 ("docs/matrix_crg_spec.md","`CRG_INFO`","`BAD_INFO`"),
@@ -343,7 +349,7 @@ class TestMatrix(unittest.TestCase):
                 with self.subTest(path=rel):
                     path=out/rel
                     original=path.read_text()
-                    changed=original.replace(old,new,1) if old else original+new
+                    changed=original.replace(old,new) if old else original+new
                     self.assertNotEqual(original,changed)
                     path.write_text(changed)
                     try:

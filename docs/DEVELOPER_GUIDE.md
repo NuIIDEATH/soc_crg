@@ -113,7 +113,7 @@ StitchedSoc（多 CRG 拓扑序、CrossLink、Partial Stitch 外部边界引脚�
 在仿真与架构验证阶段，无需定义任何宏（默认走可综合行为级 SV）。进入综合与 PnR 流片阶段时，按以下步骤移植到目标工艺库：
 
 1. **替换 `CRG_TECH_ASIC_STD` 叶单元**：在 `crg_lib/` 下对应文件中，将通用占位单元名（如 `TECH_CLK_ICG`、`TECH_CLK_BUF`、`TECH_CLK_MUX2`、`TECH_CDC_SYNC2_ARST`、`TECH_CDC_SYNC2_ASET`、`TECH_RST_SYNC_FF`）替换为目标工艺库的平衡时钟单元与低 MTBF 非扫描同步器单元。
-2. **严禁修改叶单元实例名**：例如 `crg_icg.sv` 中必须保持 `u_icg_cell`，`crg_cdc_sync.sv` 中必须保持 `u_sync_cell`，以确保 `*_dont_touch.tcl` 和 `<mod>.sdc` 自动生效。
+2. **严禁修改叶单元实例名**：例如 `crg_icg.sv` 中必须保持 `u_icg_cell`，`crg_cdc_sync.sv` 中必须保持 `u_sync_cell`，以确保 `*_dont_touch.tcl` 和 `sdc/<dialect>/modes/<mod>_*_{core,standalone}.sdc` 自动生效。
 3. **验证异步置位同步器**：`crg_cdc_sync.sv` 在 `RESET_VAL[i] == 1` 时必须例化带异步置位端（`SDN`）的专用同步器，严禁在同步器首级 D 端前加反相器（否则会触发 CDC `Ac_glitch03` 毛刺违例）。
 4. **DFT OCC 接入**：
    * 推荐使用默认的 `dft_occ_mode = PLACEHOLDER`（RTL 例化 `crg_occ_stub` 占位，由 DFT 流程 原位替换，无需修改 `crg_occ.sv`）。
@@ -126,7 +126,7 @@ StitchedSoc（多 CRG 拓扑序、CrossLink、Partial Stitch 外部边界引脚�
 ### 5.1 新增一个 `[CONFIG]` 全局配置项
 1. **`schema.py`**：在 `GlobalConfig` dataclass 中增加带默认值的字段；在 `_build_global_config()` 中解析并校验；在 `spec_to_yaml_dict()` 与 `export_spec_to_xlsx()` 中补齐序列化/导出逻辑。
 2. **工作簿模板**：如为枚举项，在 `[CONFIG]` 循环中补充 `DataValidationRule` 下拉菜单。
-3. **`gen_docs.py`**：在 `analyzed_crg_to_ir_dict()` 中导出该配置项。
+3. **`gen_docs.py` / `crg_diff.py` / `CRG_LLM_YAML_CONTRACT.md`**：在 `analyzed_crg_to_ir_dict()` 中导出该配置项，在 `tools/crg_diff.py` 中补充漂移比对，并同步更新 `docs/CRG_LLM_YAML_CONTRACT.md` 白名单。
 
 ### 5.2 新增一条 DRC 规则
 * **单块级 DRC**（如时钟拓扑、复位模式、CSR 冲突）：添加到 `graph.py` 的 `analyze_crg()` 中。致命硬件错误（如死锁、环路、越界）追加到 `errors`（抛出 `SpecValidationError`）；设计建议追加到 `warnings`。
@@ -156,7 +156,7 @@ StitchedSoc（多 CRG 拓扑序、CrossLink、Partial Stitch 外部边界引脚�
    确认 **0 Error / 0 Warning**（包括 `UNUSEDSIGNAL` 与 `SYNCASYNCNET`）。
 3. **EDA 实机闭环检查点**（每次大版本发版前必跑）：
    * **综合**：核对 `gen_gf_n/gen_ch[i]` 与 `gen_sync_50duty/gen_ch[i]` 综合后的实际网表路径名是否与 SDC 一致。
-   * 分别验证独立加载和层次集成，覆盖多主时钟和实例前缀。
+   * 分别验证三方言（`synopsys`/`cadence`/`vivado`）静态 `*_core.sdc`、`*_standalone.sdc`、preamble 剥离替换与 `dft_modes/*.sdc`（含单块 `*_standalone.sdc`）。
    * **CDC / RDC**：核对 `crg_clk_mux_n` 多 bit 同步重汇聚（`other_en_sync`、`sel_1hot_sync_ch0`）及 `crg_rst_cause` 双 POR 同步器的预期 waiver 清单。
 
 
