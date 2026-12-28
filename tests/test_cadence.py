@@ -65,14 +65,18 @@ class TestCadenceHandoff(unittest.TestCase):
             if path.suffix not in (".sdc", ".tcl"):
                 continue
             for line in path.read_text().splitlines():
-                line = line.strip().removeprefix("_crg_dft_apply ")
+                line = line.strip()
                 if line.startswith("set_max_delay "):
-                    self.assertRegex(line, r"^set_max_delay (?:[0-9.e+-]+|\$budget|\$_cdc_default_max) -ignore_clock_latency ")
+                    if "vivado/" in path.as_posix():
+                        self.assertRegex(line, r"^set_max_delay [0-9.e+-]+ -datapath_only ")
+                    else:
+                        self.assertRegex(line, r"^set_max_delay (?:[0-9.e+-]+|\$budget|\$_cdc_default_max) -ignore_clock_latency ")
                 if line.startswith("create_generated_clock "):
                     self.assertIn("-master_clock ", line)
                     self.assertIn(" -add ", line)
                     self.assertEqual(sum(opt in line for opt in ("-combinational", "-divide_by", "-edges")), 1)
-        top = (self.out / "top_crg/sdc/top_crg_func.sdc").read_text()
+        from crg_tool.yaml_io import load_yaml
+        top_man = load_yaml((self.out / "top_crg/sdc/top_crg_sdc_manifest.yaml").read_text())
         sva = (self.out / "top_crg/dv/top_crg_sva.sv").read_text()
         self.assertIn("u_rst_cause.eff_por_rst_n", sva)
         sticky = re.findall(r"property p_rst_cause_sticky_\w+;(.*?)endproperty", sva, re.S)
@@ -80,8 +84,8 @@ class TestCadenceHandoff(unittest.TestCase):
         for prop in sticky:
             self.assertIn("disable iff (!cause_por_sync_n", prop)
             self.assertIn("$past(cause_por_sync_n)", prop)
-        groups = re.findall(r"^set CRG_DOM_\S+ \[list (.*)\]$", top, re.M)
-        domain = [g.split() for g in groups if "pll_sys" in g.split()]
+        domains = list(top_man["default_view"]["domains"].values())
+        domain = [d for d in domains if "pll_sys" in d]
         self.assertEqual(len(domain), 1)
         self.assertTrue({"clk_sys_div2", "clk_sys_div4", "clk_apb_sys"} <= set(domain[0]))
 
@@ -203,17 +207,7 @@ class TestCadenceHandoff(unittest.TestCase):
                 incr ::warnings
             }
             proc get_ports {args} {return [lindex $args end]}
-            proc get_pins {args} {
-                set paths [lindex $args end]
-                if {[string match *u_clk_obs/* $paths]} {return {}}
-                if {[string match *gen_gf_n*u_ch_icg/en* $paths]} {
-                    foreach p $paths {
-                        if {[string match *gen_gf_n.gen_ch*.u_ch_icg/en $p]} {return $p}
-                    }
-                    error "Missing Genus pin"
-                }
-                return $paths
-            }
+            proc get_pins {args} {return [lindex $args end]}
             proc get_cells {args} {return {}}
             proc all_clocks {} {return clk}
             proc set_clock_sense {option pin} {if {$pin eq ""} {error "empty stop pin"}}
@@ -232,23 +226,17 @@ class TestCadenceHandoff(unittest.TestCase):
                 }
             }
         """)
-        for size_api in (False, True):
-            with self.subTest(sizeof_collection=size_api):
-                if size_api:
-                    tcl.eval("proc sizeof_collection {items} {return [llength $items]}")
-                tcl.setvar("warnings", 0)
-                for path in self.out.rglob("*_dft_crg_case.tcl"):
-                    tcl.eval(path.read_text())
-                    cmd = "apply_" + path.stem
-                    for mode in ("stuckat_shift", "stuckat_capture", "atspeed_shift", "atspeed_capture", "mbist"):
-                        tcl.eval("set applied {}")
-                        tcl.setvar("cases", 0)
-                        tcl.call(cmd, "-hier", "", "-mode", mode)
-                        self.assertGreater(int(tcl.getvar("cases")), 0)
-                        if mode == "atspeed_shift" and path.name == "soc_full_dft_crg_case.tcl":
-                            for pll in ("pll_sys", "pll_ddr"):
-                                self.assertRegex(tcl.eval("set applied"), rf"1 [^ ]*{pll}_lock")
-                self.assertGreater(int(tcl.getvar("warnings")), 0)
+        tcl.eval("proc sizeof_collection {items} {return [llength $items]}")
+        dft_files = sorted(self.out.rglob("cadence/dft_modes/*_dft_*.sdc"))
+        self.assertEqual(len(dft_files), 25)
+        for path in dft_files:
+            tcl.eval("set applied {}")
+            tcl.setvar("cases", 0)
+            tcl.eval(path.read_text())
+            self.assertGreater(int(tcl.getvar("cases")), 0, path.name)
+            if path.name == "soc_full_dft_atspeed_shift.sdc":
+                for pll in ("pll_sys", "pll_ddr"):
+                    self.assertRegex(tcl.eval("set applied"), rf"1 [^ ]*{pll}_lock")
 
     def test_vc_spyglass_reference(self):
         scripts = list(self.out.rglob("*_vc_spyglass.tcl"))
@@ -262,7 +250,7 @@ class TestCadenceHandoff(unittest.TestCase):
                              "-type async", "-type all", "cdc_enable_cdc_setup_check", "cdc_check_glitch_on_sync"):
                 self.assertNotIn(obsolete, body)
             sdc = script.parents[1] / "sdc"
-            sta = (sdc / f"{prefix}_func.sdc").read_text()
+            sta = (sdc / "cadence" / "modes" / f"{prefix}_default_standalone.sdc").read_text()
             cdc = (sdc / f"{prefix}_vc_cdc.sdc").read_text()
             if prefix == "soc_full":
                 self.assertIn("-physically_exclusive", sta)
@@ -272,12 +260,12 @@ class TestCadenceHandoff(unittest.TestCase):
                 import tkinter
             except ImportError:
                 continue
-            def _eval_sdc_cmds(text: str) -> list[tuple]:
+            def _eval_sdc_cmds(text: str, *, clear_hier: bool = False) -> list[tuple]:
                 t_i = tkinter.Tcl()
                 ev: list[tuple] = []
-                for cmd in ("create_clock", "create_generated_clock", "set_case_analysis"):
-                    t_i.createcommand(cmd, lambda *a, c=cmd: ev.append((c, *a)) or "")
-                for cmd in ("set_sense", "set_clock_sense", "set_false_path", "set_input_delay",
+                for cmd in ("create_clock", "create_generated_clock"):
+                    t_i.createcommand(cmd, lambda *a, c=cmd: ev.append((c, a[a.index("-name") + 1] if "-name" in a else "")) or "")
+                for cmd in ("set_case_analysis", "set_sense", "set_clock_sense", "set_false_path", "set_input_delay",
                             "set_output_delay", "set_clock_groups", "set_max_delay"):
                     t_i.createcommand(cmd, lambda *a: "")
                 t_i.eval("""
@@ -289,9 +277,11 @@ class TestCadenceHandoff(unittest.TestCase):
                     proc remove_from_collection {a b} {return $a}
                     proc sizeof_collection {x} {return [llength $x]}
                 """)
+                if clear_hier:
+                    t_i.eval('set CRG_HIER ""')
                 t_i.eval(text)
-                return [c for c in ev if not (c[0] == "create_clock" and "vclk_async_rst" in c)]
-            self.assertEqual(_eval_sdc_cmds(sta), _eval_sdc_cmds(cdc), prefix)
+                return sorted(c for c in ev if c[1] != "vclk_async_rst")
+            self.assertEqual(_eval_sdc_cmds(sta), _eval_sdc_cmds(cdc, clear_hier=(prefix != "soc_full")), prefix)
 
     def test_vc_tcl_arguments(self):
         try:
@@ -350,32 +340,26 @@ class TestCadenceHandoff(unittest.TestCase):
             self.assertRegex(data, r"/div_tx_buf_\w+_q\*$")
 
     def test_inline_cdc_and_boundary_contract(self):
-        soc = (self.out / "soc_overview/sdc/soc_full_func.sdc").read_text()
+        soc = (self.out / "soc_overview/sdc/cadence/modes/soc_full_default_standalone.sdc").read_text()
         self.assertFalse(list(self.out.rglob("*_cdc_skew.sdc")))
-        files = list(self.out.rglob("*_func.sdc"))
+        files = sorted(self.out.rglob("cadence/modes/*_default_standalone.sdc"))
         self.assertEqual(len(files), 5)
         for path in files:
-            prefix = path.name.removesuffix("_func.sdc")
+            prefix = path.name.removesuffix("_default_standalone.sdc")
             func = path.read_text()
-            cdc = path.with_name(prefix + "_vc_cdc.sdc").read_text()
+            cdc = (path.parents[2] / (prefix + "_vc_cdc.sdc")).read_text()
             self.assertNotIn("set_max_delay", cdc)
             self.assertNotIn("-allow_paths", cdc)
-            for view in [func, *(p.read_text() for p in path.parent.glob("*_mode_*.sdc"))]:
+            for view in [func, *(p.read_text() for p in path.parent.glob("*_mode_*_standalone.sdc"))]:
                 self.assertNotRegex(view, r"set_input_delay .*\[get_pins")
-                self.assertEqual(view.count("create_clock -name vclk_async_rst "), int(prefix == "soc_full"))
-                if prefix == "soc_full":
-                    self.assertIn("set_input_delay 0 -clock vclk_async_rst", view)
+                self.assertEqual(view.count("create_clock -name vclk_async_rst "), 1)
+                self.assertIn("set_input_delay 0 -clock vclk_async_rst", view)
                 self.assertIn("-allow_paths", view)
-                self.assertNotIn("set_output_delay", view)
+                if prefix == "soc_full":
+                    self.assertNotIn("set_output_delay", view)
             if prefix == "soc_full":
                 continue
-            for line in func.splitlines():
-                if line.startswith("set_input_delay ") and not line.endswith('/rst_sys_warm_n"]'):
-                    self.assertIn(line, soc)
-                if line.startswith("create_generated_clock "):
-                    source = line.split(" -source ")[1].split(" -master_clock ")[0]
-                    self.assertIn(f" -source {source} -master_clock ", soc)
-            rtl = (path.parents[1] / "rtl" / (prefix + ".sv")).read_text()
+            rtl = (path.parents[3] / "rtl" / (prefix + ".sv")).read_text()
             shadows = set(re.findall(r"\b(div_tx_buf_\w+_q)\s*<=", rtl))
             for name in re.findall(r"div_tx_buf_\w+_q(?=\*)", func):
                 self.assertIn(name, shadows)
@@ -459,9 +443,9 @@ class TestCadenceHandoff(unittest.TestCase):
             self.assertEqual(main([*map(str, specs), "-o", str(p_out), "--json-report"]), 0)
             for label, dt_path, sdc_path in (
                 ("block", p_out / "npu_subsys_crg/constraints/npu_subsys_crg_dont_touch.tcl",
-                 p_out / "npu_subsys_crg/sdc/npu_subsys_crg.sdc"),
+                 p_out / "npu_subsys_crg/sdc/cadence/modes/npu_subsys_crg_default_standalone.sdc"),
                 ("soc", p_out / "soc_overview/constraints/soc_full_dont_touch.tcl",
-                 p_out / "soc_overview/sdc/soc_full.sdc"),
+                 p_out / "soc_overview/sdc/cadence/modes/soc_full_default_standalone.sdc"),
             ):
                 with self.subTest(scope=label):
                     tcl = tkinter.Tcl()
@@ -597,40 +581,38 @@ class TestCadenceHandoff(unittest.TestCase):
                     self.assertEqual(main([str(spec_dir / "top_crg.yaml"), "-o", str(out_p), "--json-report"]), 0)
                     self.assertEqual(main([str(spec_dir / "top_crg.yaml"), "-o", str(out_l), "--legacy-sdc", "--json-report"]), 0)
                     views = [
-                        out_p / "soc_overview/sdc/soc_full.sdc",
-                        out_l / "soc_overview/sdc/soc_full_func.sdc",
-                        out_l / "soc_overview/sdc/soc_full_vc_cdc.sdc",
-                        out_p / "soc_overview/constraints/soc_full_dft_crg_case.tcl",
+                        (out_p / "soc_overview/sdc/cadence/modes/soc_full_default_standalone.sdc", "set_sense -type clock -stop_propagation", r"(?m)^\s*set_clock_sense\b"),
+                        (out_p / "soc_overview/sdc/synopsys/modes/soc_full_default_standalone.sdc", "set_clock_sense -stop_propagation", r"(?m)^\s*set_sense\b"),
+                        (out_p / "soc_overview/sdc/vivado/modes/soc_full_default_standalone.sdc", None, r"(?m)^\s*(?:set_sense|set_clock_sense)\b"),
+                        (out_p / "soc_overview/sdc/cadence/dft_modes/soc_full_dft_atspeed_shift.sdc", "set_sense -type clock -stop_propagation", r"(?m)^\s*set_clock_sense\b"),
+                        (out_l / "soc_overview/sdc/soc_full_vc_cdc.sdc", want_cmd, forbid_rx),
                     ]
-                    for vp in views:
+                    for vp, w_cmd, f_rx in views:
                         txt = vp.read_text(encoding="utf-8")
-                        if want_cmd:
-                            self.assertIn(want_cmd, txt, str(vp))
-                        else:
-                            self.assertNotIn("set_clock_sense -stop_propagation", txt)
-                        self.assertNotRegex(txt, forbid_rx, str(vp))
-                    # Evaluate portable SDC with a strict single-dialect Tcl stub (only target command registered)
+                        if w_cmd:
+                            self.assertIn(w_cmd, txt, str(vp))
+                        self.assertNotRegex(txt, f_rx, str(vp))
+                    # Evaluate static Cadence & Vivado SDCs with strict single-dialect Tcl stubs
                     try:
                         import tkinter
                     except ImportError:
                         pass
                     else:
                         tcl_m = tkinter.Tcl()
-                        target_proc = "set_clock_sense" if top_flow == "fpga" else "set_sense"
-                        tcl_m.eval(f"""
-                            foreach cmd {{get_ports get_clocks get_pins get_cells get_object_name}} {{
-                                proc $cmd {{args}} {{return [lindex $args end]}}
-                            }}
-                            foreach cmd {{create_clock create_generated_clock set_case_analysis {target_proc}
+                        tcl_m.eval("""
+                            foreach cmd {get_ports get_clocks get_pins get_cells get_object_name} {
+                                proc $cmd {args} {return [lindex $args end]}
+                            }
+                            foreach cmd {create_clock create_generated_clock set_case_analysis set_sense
                                          set_false_path set_input_delay set_output_delay set_clock_groups
-                                         set_max_delay}} {{proc $cmd {{args}} {{}}}}
-                            proc all_clocks {{}} {{return {{clk vclk_async_rst}}}}
-                            proc remove_from_collection {{a b}} {{return [lsearch -all -inline -not -exact $a $b]}}
-                            proc sizeof_collection {{x}} {{return [llength $x]}}
+                                         set_max_delay} {proc $cmd {args} {}}
+                            proc all_clocks {} {return {clk vclk_async_rst}}
+                            proc remove_from_collection {a b} {return [lsearch -all -inline -not -exact $a $b]}
+                            proc sizeof_collection {x} {return [llength $x]}
                         """)
-                        tcl_m.eval((out_p / "soc_overview/sdc/soc_full.sdc").read_text(encoding="utf-8"))
+                        tcl_m.eval((out_p / "soc_overview/sdc/cadence/modes/soc_full_default_standalone.sdc").read_text(encoding="utf-8"))
 
-            # R5-04 & R5-05: scalar/sdc/array CRG_HIER in BOTH load orders + double-underscore prefixes & multi-input
+            # R5-04 & R5-05: scalar/sdc/array CRG_HIER in BOTH load orders + CTS skew groups
             try:
                 import tkinter
             except ImportError:
@@ -638,68 +620,58 @@ class TestCadenceHandoff(unittest.TestCase):
             else:
                 out_cpu = t / "cpu_block"
                 self.assertEqual(main([str(ROOT / "examples/subsys_cpu_crg.xlsx"), "-o", str(out_cpu), "--json-report"]), 0)
-                sdc_cpu = out_cpu / "sdc/cpu_subsys_crg.sdc"
+                sdc_cpu = out_cpu / "sdc/cadence/modes/cpu_subsys_crg_default_core.sdc"
                 dt_cpu = out_cpu / "constraints/cpu_subsys_crg_dont_touch.tcl"
                 cts_cpu = out_cpu / "constraints/cpu_subsys_crg_cts_innovus.tcl"
                 for mode in ("scalar", "sdc", "array"):
-                    for pfx, root_clks, exp_n in (("cpu0_", "{pll_sys}", 2), ("cpu0__", "{pll_sys}", 2),
-                                                  ("cpu0__", "{pll__a pll__b}", 3)):
-                        for order in ("sdc_first", "dt_first"):
-                            with self.subTest(hier_mode=mode, prefix=pfx, roots=root_clks, order=order):
-                                tcl_p = tkinter.Tcl()
-                                tcl_p.eval(f"""
-                                    set CRG_CLK_PREFIX "{pfx}"
-                                    set CRG_IN_CLKS(osc_24m_buf) {{osc_24m}}
-                                    set CRG_IN_PERIOD(osc_24m_buf) 41.6667
-                                    set CRG_IN_CLKS(clk_sys_root) {root_clks}
-                                    set CRG_IN_PERIOD(clk_sys_root) 0.833333
-                                    set CRG_IN_CLKS(clk_sys_div4) {{clk_sys_div4}}
-                                    set CRG_IN_PERIOD(clk_sys_div4) 3.333333
-                                    set CRG_SYNC_PAIRS {{{{clk_sys_root clk_sys_div4}}}}
-                                    set CRG_DFT_MODE 0
-                                    set h u_cpu_sub/u_cpu_crg
-                                    if {{"{mode}" eq "scalar"}} {{ set CRG_HIER $h }}
-                                    if {{"{mode}" eq "array"}}  {{ set CRG_HIER(cpu_subsys_crg) $h }}
-                                    if {{"{mode}" eq "sdc"}}    {{ set CRG_SDC_HIER $h }}
-                                    foreach cmd {{get_ports get_pins get_cells get_object_name}} {{
-                                        proc $cmd {{args}} {{return [lindex $args end]}}
-                                    }}
-                                    foreach cmd {{create_clock set_case_analysis set_sense set_clock_sense
-                                                 set_false_path set_input_delay set_output_delay set_clock_groups
-                                                 set_max_delay set_ungroup set_boundary_optimization set_dont_touch
-                                                 set_size_only set_db}} {{proc $cmd {{args}} {{}}}}
-                                    proc sizeof_collection {{v}} {{return [llength $v]}}
-                                    proc foreach_in_collection {{v items body}} {{uplevel 1 [list foreach $v $items $body]}}
-                                    proc create_generated_clock {{args}} {{
-                                        set n [lindex $args [expr {{[lsearch $args -name]+1}}]]
-                                        set p [lindex $args end]
-                                        lappend ::all_clks $n
-                                        set ::src($n) $p
-                                    }}
-                                    set ::all_clks {{}}
-                                    proc get_clocks {{args}} {{return [lindex $args end]}}
-                                    proc get_db {{obj args}} {{
-                                        if {{$obj eq "clocks" && [llength $args] == 0}} {{return $::all_clks}}
-                                        if {{$obj eq "pins" && [lindex $args 0] eq "-if"}} {{upvar 1 _p tp; return [list $tp]}}
-                                        if {{$obj eq "clocks"}} {{return [lindex $args 0]}}
-                                        if {{[lindex $args 0] eq ".base_name"}} {{return $obj}}
-                                        if {{[lindex $args 0] eq ".sources.name"}} {{return [list $::src($obj)]}}
-                                        if {{$obj eq "program_name"}} {{return place}}
-                                        return {{}}
-                                    }}
-                                    proc create_skew_group {{args}} {{lappend ::skew [lindex $args 1]}}
-                                    set skew {{}}
-                                """)
-                                if order == "sdc_first":
-                                    tcl_p.call("source", str(sdc_cpu))
-                                    tcl_p.call("source", str(dt_cpu))
-                                else:
-                                    tcl_p.call("source", str(dt_cpu))
-                                    tcl_p.call("source", str(sdc_cpu))
-                                tcl_p.call("source", str(cts_cpu))
-                                groups = tcl_p.splitlist(tcl_p.eval("set skew"))
-                                self.assertEqual(len(groups), exp_n, f"{mode}/{pfx}/{root_clks}/{order}: {groups}")
-                                self.assertEqual(tcl_p.eval("_crg_hp cpu_subsys_crg"), "u_cpu_sub/u_cpu_crg/")
+                    for order in ("sdc_first", "dt_first"):
+                        with self.subTest(hier_mode=mode, order=order):
+                            tcl_p = tkinter.Tcl()
+                            tcl_p.eval(f"""
+                                set h u_cpu_sub/u_cpu_crg
+                                set CRG_HIER_PREFIX $h
+                                if {{"{mode}" eq "scalar"}} {{ set CRG_HIER $h }}
+                                if {{"{mode}" eq "array"}}  {{ set CRG_HIER(cpu_subsys_crg) $h }}
+                                if {{"{mode}" eq "sdc"}}    {{ set CRG_SDC_HIER $h }}
+                                foreach cmd {{get_ports get_pins get_cells get_object_name}} {{
+                                    proc $cmd {{args}} {{return [lindex $args end]}}
+                                }}
+                                foreach cmd {{create_clock set_case_analysis set_sense set_clock_sense
+                                             set_false_path set_input_delay set_output_delay set_clock_groups
+                                             set_max_delay set_ungroup set_boundary_optimization set_dont_touch
+                                             set_size_only set_db}} {{proc $cmd {{args}} {{}}}}
+                                proc sizeof_collection {{v}} {{return [llength $v]}}
+                                proc foreach_in_collection {{v items body}} {{uplevel 1 [list foreach $v $items $body]}}
+                                proc create_generated_clock {{args}} {{
+                                    set n [lindex $args [expr {{[lsearch $args -name]+1}}]]
+                                    set p [lindex $args end]
+                                    lappend ::all_clks $n
+                                    set ::src($n) $p
+                                }}
+                                set ::all_clks {{}}
+                                proc get_clocks {{args}} {{return [lindex $args end]}}
+                                proc get_db {{obj args}} {{
+                                    if {{$obj eq "clocks" && [llength $args] == 0}} {{return $::all_clks}}
+                                    if {{$obj eq "pins" && [lindex $args 0] eq "-if"}} {{upvar 1 _p tp; return [list $tp]}}
+                                    if {{$obj eq "clocks"}} {{return [lindex $args 0]}}
+                                    if {{[lindex $args 0] eq ".base_name"}} {{return $obj}}
+                                    if {{[lindex $args 0] eq ".sources.name"}} {{return [list $::src($obj)]}}
+                                    if {{$obj eq "program_name"}} {{return place}}
+                                    return {{}}
+                                }}
+                                proc create_skew_group {{args}} {{lappend ::skew [lindex $args 1]}}
+                                set skew {{}}
+                            """)
+                            if order == "sdc_first":
+                                tcl_p.call("source", str(sdc_cpu))
+                                tcl_p.call("source", str(dt_cpu))
+                            else:
+                                tcl_p.call("source", str(dt_cpu))
+                                tcl_p.call("source", str(sdc_cpu))
+                            tcl_p.call("source", str(cts_cpu))
+                            groups = tcl_p.splitlist(tcl_p.eval("set skew"))
+                            self.assertEqual(len(groups), 2, f"{mode}/{order}: {groups}")
+                            self.assertEqual(tcl_p.eval("_crg_hp cpu_subsys_crg"), "u_cpu_sub/u_cpu_crg/")
 
             # R5-V1: formal/properties.sv JASPER branch binds global clocking to primary input gclk (no self-loop)
             prop_txt = (ROOT / "formal/properties.sv").read_text(encoding="utf-8")
@@ -883,7 +855,8 @@ class TestCadenceHandoff(unittest.TestCase):
                 out_hier = t / "cpu_hier"
                 self.assertEqual(main([str(ROOT / "examples/subsys_cpu_crg.xlsx"),
                                        "--hier", "u_cpu_sub/u_cpu_crg", "-o", str(out_hier)]), 0)
-                sdc_h = out_hier / "sdc/cpu_subsys_crg.sdc"
+                sdc_h = out_hier / "sdc/cadence/modes/cpu_subsys_crg_default_core.sdc"
+                sdc_h_sa = out_hier / "sdc/cadence/modes/cpu_subsys_crg_default_standalone.sdc"
                 dt_h = out_hier / "constraints/cpu_subsys_crg_dont_touch.tcl"
                 cts_h = out_hier / "constraints/cpu_subsys_crg_cts_innovus.tcl"
                 for mode in ("scalar", "sdc", "array"):
@@ -891,16 +864,8 @@ class TestCadenceHandoff(unittest.TestCase):
                         with self.subTest(r604_mode=mode, order=order):
                             tcl4 = tkinter.Tcl()
                             tcl4.eval(f"""
-                                set CRG_CLK_PREFIX "cpu0_"
-                                set CRG_IN_CLKS(osc_24m_buf) {{osc_24m}}
-                                set CRG_IN_PERIOD(osc_24m_buf) 41.6667
-                                set CRG_IN_CLKS(clk_sys_root) {{pll_sys}}
-                                set CRG_IN_PERIOD(clk_sys_root) 0.833333
-                                set CRG_IN_CLKS(clk_sys_div4) {{clk_sys_div4}}
-                                set CRG_IN_PERIOD(clk_sys_div4) 3.333333
-                                set CRG_SYNC_PAIRS {{{{clk_sys_root clk_sys_div4}}}}
-                                set CRG_DFT_MODE 0
                                 set h u_cpu_sub/u_cpu_crg
+                                set CRG_HIER_PREFIX $h
                                 if {{"{mode}" eq "scalar"}} {{ set CRG_HIER $h }}
                                 if {{"{mode}" eq "array"}}  {{ set CRG_HIER(cpu_subsys_crg) $h }}
                                 if {{"{mode}" eq "sdc"}}    {{ set CRG_SDC_HIER $h }}
@@ -959,7 +924,7 @@ class TestCadenceHandoff(unittest.TestCase):
                 """)
                 tcl4e.call("source", str(dt_h))
                 self.assertEqual(tcl4e.eval("info exists CRG_HIER"), "0")
-                tcl4e.call("source", str(sdc_h))
+                tcl4e.call("source", str(sdc_h_sa))
                 # Scalar assignment after dont_touch must succeed cleanly
                 tcl4e.eval("set CRG_HIER u_cpu_sub/u_cpu_crg")
                 self.assertEqual(tcl4e.eval("_crg_hp cpu_subsys_crg"), "u_cpu_sub/u_cpu_crg/")
@@ -1006,7 +971,6 @@ class TestCadenceHandoff(unittest.TestCase):
                             self.assertTrue(ic[-1].startswith("PIN:u_cpu_sub/u_cpu_crg/"), ic)
 
                 # R6-06: Reusing single-block CTS script across 2 instances produces 4 unique skew groups with disjoint sources
-                sdc_b = out_bare / "sdc/cpu_subsys_crg.sdc"
                 cts_b = out_bare / "constraints/cpu_subsys_crg_cts_innovus.tcl"
                 tcl6 = tkinter.Tcl()
                 tcl6.eval("""
@@ -1018,12 +982,6 @@ class TestCadenceHandoff(unittest.TestCase):
                                  set_max_delay set_db} {proc $cmd {args} {}}
                     proc sizeof_collection {v} {return [llength $v]}
                     proc foreach_in_collection {v items body} {uplevel 1 [list foreach $v $items $body]}
-                    proc create_generated_clock {args} {
-                        set n [lindex $args [expr {[lsearch $args -name]+1}]]
-                        set p [lindex $args end]
-                        lappend ::all_clks $n
-                        set ::src($n) $p
-                    }
                     set ::all_clks {}
                     proc get_clocks {args} {return [lindex $args end]}
                     proc get_db {obj args} {
@@ -1045,17 +1003,14 @@ class TestCadenceHandoff(unittest.TestCase):
                 for pfx, inst in (("cpu0_", "u_cpu_sub/u_cpu0_crg"), ("cpu1_", "u_cpu_sub/u_cpu1_crg")):
                     tcl6.eval(f"""
                         set CRG_HIER {inst}
-                        set CRG_CLK_PREFIX {pfx}
-                        set CRG_IN_CLKS(osc_24m_buf) {{osc_24m}}
-                        set CRG_IN_PERIOD(osc_24m_buf) 41.6667
-                        set CRG_IN_CLKS(clk_sys_root) {{pll_sys}}
-                        set CRG_IN_PERIOD(clk_sys_root) 0.833333
-                        set CRG_IN_CLKS(clk_sys_div4) {{clk_sys_div4}}
-                        set CRG_IN_PERIOD(clk_sys_div4) 3.333333
-                        set CRG_SYNC_PAIRS {{{{clk_sys_root clk_sys_div4}}}}
-                        set CRG_DFT_MODE 0
+                        foreach m {{clk_cpu_l2 clk_cpu_ace}} {{
+                            foreach dom {{pll_cpu pll_sys}} {{
+                                set n "{pfx}${{m}}__${{dom}}"
+                                lappend ::all_clks $n
+                                set ::src($n) "{inst}/u_clk_tree/u_anchor_${{m}}/clk_out"
+                            }}
+                        }}
                     """)
-                    tcl6.call("source", str(sdc_b))
                     tcl6.call("source", str(cts_b))
                 sgs = [tcl6.splitlist(x) for x in tcl6.splitlist(tcl6.eval("set sgs"))]
                 names = [g[0] for g in sgs]
@@ -1347,7 +1302,6 @@ class TestCadenceHandoff(unittest.TestCase):
                 # R7-05: Distinct legal prefixes differing only in trailing underscores (cpu0_ vs cpu0__) get 4 unique CTS groups
                 out_c5 = t / "cpu_r705"
                 self.assertEqual(main([str(ROOT / "examples/subsys_cpu_crg.xlsx"), "-o", str(out_c5)]), 0)
-                sdc5 = out_c5 / "sdc/cpu_subsys_crg.sdc"
                 cts5 = out_c5 / "constraints/cpu_subsys_crg_cts_innovus.tcl"
                 tcl5 = tkinter.Tcl()
                 tcl5.eval("""
@@ -1359,12 +1313,6 @@ class TestCadenceHandoff(unittest.TestCase):
                                  set_max_delay set_db} {proc $cmd {args} {}}
                     proc sizeof_collection {v} {return [llength $v]}
                     proc foreach_in_collection {v items body} {uplevel 1 [list foreach $v $items $body]}
-                    proc create_generated_clock {args} {
-                        set n [lindex $args [expr {[lsearch $args -name]+1}]]
-                        set p [lindex $args end]
-                        lappend ::all_clks $n
-                        set ::src($n) $p
-                    }
                     set ::all_clks {}
                     proc get_clocks {args} {return [lindex $args end]}
                     proc get_db {obj args} {
@@ -1386,17 +1334,14 @@ class TestCadenceHandoff(unittest.TestCase):
                 for pfx, inst in (("cpu0_", "u_cpu_sub/u_cpu0_crg"), ("cpu0__", "u_cpu_sub/u_cpu1_crg")):
                     tcl5.eval(f"""
                         set CRG_HIER {inst}
-                        set CRG_CLK_PREFIX {pfx}
-                        set CRG_IN_CLKS(osc_24m_buf) {{osc_24m}}
-                        set CRG_IN_PERIOD(osc_24m_buf) 41.6667
-                        set CRG_IN_CLKS(clk_sys_root) {{pll_sys}}
-                        set CRG_IN_PERIOD(clk_sys_root) 0.833333
-                        set CRG_IN_CLKS(clk_sys_div4) {{clk_sys_div4}}
-                        set CRG_IN_PERIOD(clk_sys_div4) 3.333333
-                        set CRG_SYNC_PAIRS {{{{clk_sys_root clk_sys_div4}}}}
-                        set CRG_DFT_MODE 0
+                        foreach m {{clk_cpu_l2 clk_cpu_ace}} {{
+                            foreach dom {{pll_cpu pll_sys}} {{
+                                set n "{pfx}${{m}}__${{dom}}"
+                                lappend ::all_clks $n
+                                set ::src($n) "{inst}/u_clk_tree/u_anchor_${{m}}/clk_out"
+                            }}
+                        }}
                     """)
-                    tcl5.call("source", str(sdc5))
                     tcl5.call("source", str(cts5))
                 sgs5 = [tcl5.splitlist(x) for x in tcl5.splitlist(tcl5.eval("set sgs"))]
                 names5 = [g[0] for g in sgs5]
@@ -1514,9 +1459,10 @@ class TestCadenceHandoff(unittest.TestCase):
             self.assertIn("input  logic", top_sv)
             self.assertIn("lcs_debug_en", top_sv)
             self.assertIn("assign eff_rst_mask_wdt_rst_n = reg_rst_mask_wdt_rst_n & lcs_debug_en;", top_sv)
-            sdc_dbg = (out_dbg / "sdc/safe_crg.sdc").read_text(encoding="utf-8")
-            self.assertIn("set_false_path -from [get_ports lcs_debug_en]", sdc_dbg)
-            self.assertIn('set_false_path -through [get_pins "${_hier}lcs_debug_en"]', sdc_dbg)
+            sdc_dbg_sa = (out_dbg / "sdc/cadence/modes/safe_crg_default_standalone.sdc").read_text(encoding="utf-8")
+            sdc_dbg_core = (out_dbg / "sdc/cadence/modes/safe_crg_default_core.sdc").read_text(encoding="utf-8")
+            self.assertIn("set_false_path -from [get_ports lcs_debug_en]", sdc_dbg_sa)
+            self.assertIn('set_false_path -through [get_pins "${_crg_hp}lcs_debug_en"]', sdc_dbg_core)
             vc_dbg = (out_dbg / "constraints/safe_crg_vc_spyglass.tcl").read_text(encoding="utf-8")
             self.assertIn('create_static -name "${_hp}lcs_debug_en"', vc_dbg)
             jg_dbg = (out_dbg / "constraints/safe_crg_jaspergold_cdc.tcl").read_text(encoding="utf-8")
@@ -1592,7 +1538,8 @@ class TestCadenceHandoff(unittest.TestCase):
             self.assertIn(f"// Spec-SHA256 : {sha_dbg}", top_sv)
             self.assertIn(f"// Spec-SHA256 : {sha_dbg}", sva_dbg)
             self.assertIn(f"// Spec-SHA256 : {sha_dbg}", (out_dbg / "csr/safe_crg_csr.rdl").read_text(encoding="utf-8"))
-            self.assertIn(f"# Spec-SHA256: {sha_dbg}", sdc_dbg)
+            self.assertIn(f"# Spec-SHA256: {sha_dbg}", sdc_dbg_sa)
+            self.assertIn(f"# Spec-SHA256: {sha_dbg}", sdc_dbg_core)
             self.assertIn(f"# Spec-SHA256: {sha_dbg}", (out_dbg / "constraints/safe_crg_dont_touch.tcl").read_text(encoding="utf-8"))
             self.assertIn(f"// Spec-SHA256: {sha_dbg}", (out_dbg / "rtl/crg_filelist.f").read_text(encoding="utf-8"))
 
@@ -1819,22 +1766,22 @@ class TestCadenceHandoff(unittest.TestCase):
             out_p = Path(tmp_p) / "portable"
             specs = sorted(p for p in (ROOT / "examples").glob("*.xlsx") if not p.name.startswith("~$"))
             self.assertEqual(main([*map(str, specs), "--run-peakrdl", "-o", str(out_p)]), 0)
-            sdc_top = (out_p / "top_crg/sdc/top_crg.sdc").read_text(encoding="utf-8")
-            sdc_soc = (out_p / "soc_overview/sdc/soc_full.sdc").read_text(encoding="utf-8")
+            sdc_top = (out_p / "top_crg/sdc/cadence/modes/top_crg_default_core.sdc").read_text(encoding="utf-8")
+            sdc_soc = (out_p / "soc_overview/sdc/cadence/modes/soc_full_default_core.sdc").read_text(encoding="utf-8")
             for label, s in (("block", sdc_top), ("soc_full", sdc_soc)):
                 self.assertIn("set _sw_csr ", s, label)
                 self.assertIn("set _sw_rst ", s, label)
                 self.assertIn("u_csr_*", s, label)
                 self.assertIn("set_false_path -from $_sw_csr -through $_sw_rst", s, label)
                 self.assertIn("_sw_csr _sw_rst", s, label)
-            self.assertIn('"${_hier}u_csr_*"', sdc_top)
+            self.assertIn('"${_crg_hp}u_csr_*"', sdc_top)
             # WP5 P2-4: verify_artifacts --tool none works purely in Python without Verilator
             mods, lookups = verify_artifacts.verify(out_p, tool="none")
             self.assertEqual(mods, 4)
             self.assertEqual(lookups, 0)
-        dft_case = (self.out / "top_crg/constraints/top_crg_dft_crg_case.tcl").read_text(encoding="utf-8")
-        self.assertIn("_crg_dft_apply set_false_path -from [get_cells", dft_case)
-        self.assertNotIn("set _sw_csr", dft_case)
+        dft_sdc = (self.out / "top_crg/sdc/cadence/dft_modes/top_crg_dft_atspeed_capture.sdc").read_text(encoding="utf-8")
+        self.assertIn("set _sw_csr ", dft_sdc)
+        self.assertIn("set_false_path -from $_sw_csr -through $_sw_rst", dft_sdc)
 
         # WP3 P1-3-R2: standalone *_vc_cdc.sdc has zero set_false_path -from [get_ports ...]
         vc_top = (self.out / "top_crg/sdc/top_crg_vc_cdc.sdc").read_text(encoding="utf-8")
@@ -2170,7 +2117,7 @@ class TestCadenceHandoff(unittest.TestCase):
                 # Matching external-pins manifest passes
                 verify_artifacts.verify(out_07, external_pins={"u_top_pll/OUT"})
                 # Undeclared typo macro pin must fail
-                sdc_07 = out_07 / "t07_a_crg_overview/sdc/t07_a_crg.sdc"
+                sdc_07 = out_07 / "t07_a_crg_overview/sdc/cadence/modes/t07_a_crg_default_standalone.sdc"
                 sdc_07.write_text(sdc_07.read_text(encoding="utf-8").replace("u_top_pll/OUT", "u_top_pll/TYPO"), encoding="utf-8")
                 with self.assertRaisesRegex(ValueError, "u_top_pll/TYPO"):
                     verify_artifacts.verify(out_07)
@@ -2620,7 +2567,7 @@ class TestCadenceHandoff(unittest.TestCase):
                 verify_artifacts.verify(out_306, external_pins={"u_top_pll/OUT"})
                 with self.assertRaisesRegex(ValueError, "u_top_pll/OUT"):
                     verify_artifacts.verify(out_306, external_pins=set())
-                func_306 = out_306 / "cpu_subsys_crg/sdc/cpu_subsys_crg_func.sdc"
+                func_306 = out_306 / "cpu_subsys_crg/sdc/cadence/modes/cpu_subsys_crg_default_core.sdc"
                 func_orig = func_306.read_text(encoding="utf-8")
                 self.assertIn("u_top_pll/OUT", func_orig)
                 func_306.write_text(func_orig.replace("u_top_pll/OUT", "u_top_pll/TYPO"), encoding="utf-8")
@@ -2655,7 +2602,7 @@ class TestCadenceHandoff(unittest.TestCase):
                 p_npu.write_text(dump_yaml(npu_y), encoding="utf-8")
                 out = t / f"out_r501_{npu_mod}"
                 self.assertEqual(main([str(p_cpu), str(p_npu), "--run-peakrdl", "-o", str(out)]), 0)
-                ov_sdc = (out / "cpu_subsys_crg_overview/sdc/cpu_subsys_crg.sdc").read_text(encoding="utf-8")
+                ov_sdc = (out / "cpu_subsys_crg_overview/sdc/cadence/modes/cpu_subsys_crg_default_core.sdc").read_text(encoding="utf-8")
                 ov_man = load_yaml((out / "cpu_subsys_crg_overview/sdc/cpu_subsys_crg_sdc_manifest.yaml").read_text(encoding="utf-8"))
                 return ov_man, ov_sdc
 
@@ -2665,36 +2612,11 @@ class TestCadenceHandoff(unittest.TestCase):
                 osc_entries = [c for c in man["clock_inputs"] if c["port"] == "osc_24m_buf"]
                 self.assertEqual(len(osc_entries), 1)
                 self.assertFalse(osc_entries[0].get("internal", False))
-            self.assertIn('[get_pins [list "u_cpu_crg/osc_24m_buf" "u_osc/OUT"]]', sdc_a)
-            self.assertIn('[get_pins [list "u_cpu_crg/osc_24m_buf" "u_osc/OUT"]]', sdc_b)
-            if shutil.which("tclsh"):
-                for lbl, sdc_txt in (("npu_subsys_crg", sdc_a), ("a_npu_subsys_crg", sdc_b)):
-                    sdc_p = t / f"r501_{lbl}.sdc"
-                    sdc_p.write_text(sdc_txt, encoding="utf-8")
-                    drv_p = t / f"r501_{lbl}_drv.tcl"
-                    drv_p.write_text(
-                        "set CRG_HIER u_top\n"
-                        "array set CRG_IN_CLKS {clk_sys_div2 c2 clk_sys_div4 c4 clk_sys_root cr}\n"
-                        "array set CRG_IN_PERIOD {clk_sys_div2 1.6 clk_sys_div4 3.3 clk_sys_root 0.8}\n"
-                        "proc get_ports {args} { return $args }\n"
-                        "proc get_pins {args} { return $args }\n"
-                        "proc get_cells {args} { return {} }\n"
-                        "proc sizeof_collection {x} { return 0 }\n"
-                        "proc create_clock {args} {}\n"
-                        "proc create_generated_clock {args} {}\n"
-                        "proc set_clock_groups {args} {}\n"
-                        "proc set_false_path {args} {}\n"
-                        "proc set_max_delay {args} {}\n"
-                        "proc set_multicycle_path {args} {}\n"
-                        "proc set_case_analysis {args} {}\n"
-                        "proc set_clock_sense {args} {}\n"
-                        "proc set_sense {args} {}\n"
-                        f"source {{{sdc_p}}}\n",
-                        encoding="utf-8",
-                    )
-                    run = subprocess.run(["tclsh", str(drv_p)], text=True, capture_output=True, check=False)
-                    self.assertNotEqual(run.returncode, 0, f"{lbl}: expected missing CRG_IN_CLKS(osc_24m_buf) error")
-                    self.assertIn("osc_24m_buf", run.stderr + run.stdout)
+                self.assertEqual(man["default_view"]["clock_sources"]["osc_24m_buf"]["scope"], "external_top_in")
+            self.assertIn("# @crg_ext_root_begin osc_24m_buf", sdc_a)
+            self.assertIn("# @crg_ext_root_begin osc_24m_buf", sdc_b)
+            self.assertIn('[get_pins [list "${_crg_hp}u_cpu_crg/osc_24m_buf" "${_crg_hp}u_osc/OUT"]]', sdc_a)
+            self.assertIn('[get_pins [list "${_crg_hp}u_cpu_crg/osc_24m_buf" "${_crg_hp}u_osc/OUT"]]', sdc_b)
 
             # R5-02: per-clock external macro pin binding check in full hierarchical SoC
             if verilator:
@@ -2709,7 +2631,7 @@ class TestCadenceHandoff(unittest.TestCase):
                 self.assertEqual(main([str(hier_dir / "top_crg.yaml"), "--run-peakrdl", "-o", str(out_502)]), 0)
                 ext_502 = {"u_pll/OUT", "u_cpu_sub/u_cluster0/u_pll/OUT", "u_cpu_sub/u_cluster1/u_pll/OUT"}
                 verify_artifacts.verify(out_502, external_pins=ext_502)
-                sdc_502 = out_502 / "soc_overview/sdc/soc_full.sdc"
+                sdc_502 = out_502 / "soc_overview/sdc/cadence/modes/soc_full_default_standalone.sdc"
                 orig_502 = sdc_502.read_text(encoding="utf-8")
                 self.assertIn("u_cpu_sub/u_cluster1/u_pll/OUT", orig_502)
                 sdc_502.write_text(
@@ -2831,10 +2753,10 @@ class TestCadenceHandoff(unittest.TestCase):
             out_40 = t / "out_40"
             self.assertEqual(main([str(hier_40 / "top_crg.yaml"), "--run-peakrdl", "-o", str(out_40)]), 0)
             for rel_sdc in (
-                "top_crg/sdc/top_crg.sdc",
+                "top_crg/sdc/cadence/modes/top_crg_default_standalone.sdc",
                 "top_crg/sdc/top_crg_vc_cdc.sdc",
                 "soc_overview/sdc/soc_full_vc_cdc.sdc",
-                "soc_overview/sdc/soc_full.sdc",
+                "soc_overview/sdc/cadence/modes/soc_full_default_standalone.sdc",
             ):
                 txt = (out_40 / rel_sdc).read_text(encoding="utf-8")
                 self.assertRegex(
@@ -2992,7 +2914,7 @@ class TestCadenceHandoff(unittest.TestCase):
                 "-o", str(out_fpga),
             ])
             self.assertEqual(rc, 0)
-            fpga_sdc = (out_fpga / "soc_overview/sdc/soc_full.sdc").read_text(encoding="utf-8")
+            fpga_sdc = (out_fpga / "soc_overview/sdc/vivado/modes/soc_full_default_standalone.sdc").read_text(encoding="utf-8")
             self.assertIn("set _sw_csr", fpga_sdc)
             self.assertIn("set_false_path -from $_sw_csr -through $_sw_rst", fpga_sdc)
 

@@ -26,7 +26,7 @@
 │       ├── gen_rdl.py             # CSR IR 适配器，委托 soc_csr_gen 产出 SystemRDL 2.0 与进程内 PeakRDL 交付物
 │       ├── gen_rtl.py             # SystemVerilog-2012 RTL 生成器（clk_tree / rst_tree / top / filelist + collect_top_ports SSOT）
 │       ├── script_io.py           # 统一脚本头写出（SOURCE_DATE_EPOCH、Spec-SHA256 溯源摘要、write_script）
-│       ├── gen_sdc.py             # SDC 2.2 便携约束、v1.1 YAML 清单、DFT case Tcl 与旧版分文件 SDC
+│       ├── gen_sdc.py             # 全静态三方言 SDC/XDC、v1.2 YAML 清单、静态 DFT Mode SDC 与结构 CDC SDC
 │       ├── gen_constraints.py     # 综合/PnR（dont_touch）、CTS（cts_innovus）、CDC/RDC、DFT 扫描排除项、DFT/UPF Handoff YAML
 │       ├── gen_sva.py             # 零侵入外挂 SVA 断言与功能覆盖率生成器（dv/<mod>_sva.sv & <mod>_sva.f，+define+CRG_SVA_AUTO_BIND）
 │       ├── gen_diagram.py         # 零 CDN 交互式 HTML+SVG、纯 SVG 与可编辑 XML (.drawio) 原理图生成器
@@ -133,9 +133,8 @@ StitchedSoc（多 CRG 拓扑序、CrossLink、Partial Stitch 外部边界引脚�
 * **跨块级 DRC**（如跨 CRG 频率/极性/APB 地址冲突）：添加到 `soc_stitch.py` 的 `stitch_soc_crgs()` 中。
 
 ### 5.3 新增或修改 STA / CDC / DFT 约束
-* `_portable_view()` 同步解析时钟和清单。`_cell_delays()` 通过 `d_async` 和首级寄存器单元定位数据路径。
-* 使用 `--legacy-sdc` 验证旧版分文件接口。
-* **DFT 6-Mode（含 MBIST）交接**：同步维护 `gen_sdc.py`（`generate_dft_crg_case_tcl`）、`gen_constraints.py`（`generate_dft_handoff_yaml`）与 `gen_docs.py`（`DFT 6-Mode Pin Truth Table`）。
+* `_solve_view()` 单次求解时钟拓扑、域关系与快照，`_render_core_sdc()` / `_render_standalone_sdc()` 按 `_DIALECT_SPEC` 渲染三方言静态 SDC，`_cell_delays()` 通过 `d_async` 和首级寄存器单元定位数据路径。
+* **DFT 6-Mode（含 MBIST）交接**：同步维护 `gen_sdc.py`（`generate_dft_mode_sdc` 产出 5 个静态 `dft_modes/*.sdc`）、`gen_constraints.py`（`generate_dft_handoff_yaml`）与 `gen_docs.py`（`DFT 6-Mode Pin Truth Table`）。
 * **综合/PnR/CDC/DFT 脚本**：修改 `gen_constraints.py`，注意所有路径必须通过 `$_hp`（`[_crg_hp <crg_id>]`）拼接，保持单块与多块模式一致。
 
 ---

@@ -14,8 +14,8 @@
 | `specs/` | `<mod>.yaml`、`<mod>.xlsx` | 单块位于输出根目录下，全芯片位于 `soc_overview/specs/`，局部拼接位于 `<scope>_overview/specs/`。每份源规格导出一对文件。 |
 | `csr/` | `<mod>_csr.rdl`、`<mod>_csr.xlsx`、`gen_csr.sh`、`soc_crg_top.rdl`、`soc_crg_top.xlsx`、`gen_soc_csr.sh` | **RTL / DV / FW**：由 `soc_csr_gen` 生成 SystemRDL 2.0 与可视化 CSR Block/Map Excel，支持 `apb3-flat`/`apb4-flat`/`axi4-lite-flat`、可选外移基地址、原子 `_SET`/`_CLR` 与冷/暖复位分离，经进程内 PeakRDL 生成 RTL、`*_hwif.rpt`、UVM RAL、C Header、单文件离线 HTML 与 IP-XACT |
 | `rtl/` | `<mod>.sv`、`<mod>_clk_tree.sv`、`<mod>_rst_tree.sv`、`crg_filelist.f`、`crg_filelist_abs.f` | **RTL / DV / 综合**：SystemVerilog-2012 可综合 RTL（含 1-bit Toggle CDC 握手、4 态 CBC、相对齐分频组、DFT 旁路） |
-| `sdc/` | `<mod>.sdc`、`<mod>_sdc_manifest.yaml`（v1.1）、`<mod>_vc_cdc.sdc` | 便携时序约束、v1.1 集成清单和独立结构检查视图 |
-| `constraints/` | `<mod>_dont_touch.tcl`、`constraints/*_cts_*.tcl`、`<mod>_dft_nonscan.tcl`、`<mod>_dft_crg_case.tcl`、`<mod>_dft_handoff.yaml`、`<mod>_{vc_spyglass,vc_cdc,jaspergold_cdc}.tcl`、豁免模板（`*_vc_cdc_waiver.tcl`、`*_jg_{cdc,superlint}_waiver.tcl`）；拼接总览另含 `<scope>_upf_handoff.yaml` | 保护层次与时钟锚点，配置 CTS 偏斜组与忽略引脚，配置 CDC/RDC 检查，提供 DFT 模式与电源域交接清单 |
+| `sdc/` | `{synopsys,cadence,vivado}/modes/<scope>_{default\|mode_<m>}_{core\|standalone}.sdc`、`{synopsys,cadence,vivado}/dft_modes/<scope>_dft_<mode>.sdc`、`<scope>_sdc_manifest.yaml`（v1.2）、`<scope>_vc_cdc.sdc` | 编译期全静态三方言时序/DFT 约束、v1.2 按 Mode 快照清单与独立结构检查视图 |
+| `constraints/` | `<mod>_dont_touch.tcl`、`constraints/*_cts_*.tcl`、`<mod>_dft_nonscan.tcl`、`<mod>_dft_handoff.yaml`、`<mod>_{vc_spyglass,vc_cdc,jaspergold_cdc}.tcl`、豁免模板（`*_vc_cdc_waiver.tcl`、`*_jg_{cdc,superlint}_waiver.tcl`）；拼接总览另含 `<scope>_upf_handoff.yaml` | 保护层次与时钟锚点，配置 CTS 偏斜组与忽略引脚，配置 CDC/RDC 检查，提供 DFT 扫描排除与电源域交接清单 |
 | `dv/` | `<mod>_sva.sv`、`<mod>_sva.f` | **DV / Formal**：零侵入 `bind` 10 类并发断言与功能覆盖率（默认不自动绑定，需加 `+define+CRG_SVA_AUTO_BIND` 启用；独立于综合 `crg_filelist.f`） |
 | `diagram/` | `<mod>_{clock,reset}_tree.{html,svg,drawio}`、`<mod>_clock_tree_mode_<m>.svg` | **架构 / 评审**：零 CDN 离线交互式原理图（支持搜索、溯源、时钟域高亮、DVFS 切换）、按模式静态 SVG 与可编辑图形文件 |
 | `docs/` | `<mod>_spec.md`、`<mod>_ir.yaml`、`soc_full_overview.md` | **全团队 / FW**：Markdown 架构规格书、固件 Bring-Up 编程序列、机器可读后分析 IR |
@@ -67,9 +67,9 @@ python3 tools/crg_gen.py <spec1.xlsx|yaml> [spec2.xlsx|yaml ...] [OPTIONS]
 | `--cdc-strict-audit` | 关闭 | `--cdc-default-max-delay 0` 简写，暴露未收紧跨域路径。 | 流片前定期运行确认零漏约束 CDC 路径 |
 | `--cdc-sync-margin` | `0.8` | 多比特握手总线预算比例系数，范围 `(0, 1]`。 | 常规保持 `0.8`，有更严苛裕量要求时按签核规范下调 |
 | `--cdc-target-flow` | `asic` | 选择 `asic`（`-ignore_clock_latency` + 保持豁免）或 `fpga`（`-datapath_only`）。 | ASIC 流片保持 `asic`；FPGA 原型验证切换 `fpga` |
-| `--emit-manifest / --no-emit-manifest` | 开启 | 控制是否随便携 `.sdc` 输出 `<scope>_sdc_manifest.yaml`（v1.1）。 | 自动化顶层集成脚本默认保持开启 |
-| `--legacy-sdc` | 关闭 | 输出旧版静态分文件 `*_func.sdc` / `*_mode_*.sdc`，替代单文件便携 `.sdc`。 | 仅用于无法加载便携 `.sdc` 的遗留流程 |
-| `--hier <PATH>` | — | 覆盖单块配套脚本默认实例路径（默认裸块；旧版脚本保留表内实例路径）。 | 子系统顶层脚本传 `--hier`；便携 `.sdc` 加载时设置 `CRG_SDC_HIER`/`CRG_HIER` |
+| `--emit-manifest / --no-emit-manifest` | 开启 | 控制是否输出 `<scope>_sdc_manifest.yaml`（Schema v1.2）。 | 自动化顶层集成脚本默认保持开启 |
+| `--legacy-sdc` | 关闭 | 兼容保留参数（已废弃，打印提示后仍输出全静态三方言 SDC 与 Manifest v1.2）。 | 新流程无需传入 |
+| `--hier <PATH>` | — | 覆盖单块配套脚本默认实例路径（静态 `*_core.sdc` 与 `dft_modes/*.sdc` 使用 `CRG_HIER_PREFIX` / `CRG_BLK_HIER_PREFIX`）。 | 子系统顶层脚本传 `--hier`；静态核心约束加载时设置 `CRG_HIER_PREFIX` |
 
 导出规格时会同步导出递归加载的子表，更新文件引用，并保留规格中的原始时序配置。临时命令行覆盖只影响本次生成。指定库路径时可使用绝对路径。
 
@@ -142,7 +142,7 @@ python3 tools/crg_gen.py <spec1.xlsx|yaml> [spec2.xlsx|yaml ...] [OPTIONS]
 ### 3.3 `1_Overview` — `[MODES]` 与 `[CLOCK_GROUPS]`
 
 * **`[MODES]`（自动联动 `2_Clock_Tree` 表头与下拉菜单，默认模板预留 8 档并随实际 Mode 数动态扩展）**：
-  * `Mode Name` 指定档位名。加载前设置 `CRG_MODE` 选择档位，未设置时采用默认功能视图。
+  * `Mode Name` 指定档位名，每个档位生成独立的静态 `<scope>_mode_<m>_{core,standalone}.sdc` 文件与 Manifest v1.2 快照。
   * `Voltage (mV)`：对应电压角（如 `750`、`800`、`900`），写入文档与 IR。
   * `Sub Modes`（跨层档位映射）：在父级 CRG 中指定各子 CRG 在该顶层档位下对应的子档位，格式为 `cpu=TURBO, npu=NOM`（键支持 `mount_id`、`crg_id` 或 `module_name`）。留空时默认同名匹配；若子 CRG 无同名档位（或无 `[MODES]`）但上游 `TOP_IN` 频率/门控发生变化，自动派生 `inherited` 透传模式沿用默认配置并重解下游分频/MUX（绝不误回退到低功耗档位）。
 * **`[CLOCK_GROUPS]`（自定义 SDC 覆盖）**：
@@ -241,33 +241,22 @@ python3 tools/crg_gen.py specs/pcie_sub_crg.xlsx -o build/pcie_partial
 
 * 工具自动识别为 Partial Stitch：自动计算各子 CRG 的最近公共祖先（LCA）相对层次路径，自动合并共享外部 `TOP_IN` 边界时钟/复位为单条 `create_clock` / `create_reset`，并在控制台打印外部边界引脚清单。
 
-### 场景 D　单文件 SDC 集成
+### 场景 D　全静态三方言 SDC 与顶层集成
 
-独立验证时保持 `CRG_HIER` 未设置或为空，加载 `<mod>.sdc`。拼接设计可直接加载 `soc_full.sdc`。每个场景加载一次，根时钟、异步分组、保持豁免和兜底延迟由最高层建立。独立块的复位、硬件请求和状态接口使用 0 ns 边界预算，实际板级或系统预算由集成方校核。
+工具在编译期完成全静态展开，按 `sdc/{synopsys,cadence,vivado}/modes/` 一次性输出三种方言的默认与各 Mode 约束：
 
-层次集成时，先建好上游时钟，再为每个输入提供时钟名列表和最短周期（ns）。每个实例使用唯一前缀。以下示例使用 CPU 子系统。
+* **独立验证（`*_standalone.sdc`）**：直接加载 `<scope>_{default|mode_<m>}_standalone.sdc`，自包含根时钟、异步/互斥分组、Layer 1/2 CDC 约束与 `vclk_async_rst`（独立块使用 0 ns 边界预算，实际板级或系统预算由集成方校核）。
+* **顶层集成（`*_core.sdc` + Manifest v1.2）**：不含 `set_clock_groups` 与 `vclk_async_rst`，仅保留根/派生时钟、Mode `set_case_analysis` / 停传、内部复位例外与 Layer 2 同步器/阴影总线约束。集成时直接设置 `CRG_HIER_PREFIX`（单块含外部宏引脚时可选设置 `CRG_BLK_HIER_PREFIX`），或由上层工具剥离 `# @crg_preamble_begin`~`# @crg_preamble_end` 后做字面路径替换；单 CRG / 局部拼接中的外部 `TOP_IN` 根用 `# @crg_ext_root_begin <port>` / `# @crg_ext_root_end` 标定并在清单中标记 `scope: external_top_in`。
 
 ```tcl
-set CRG_HIER u_cpu_sub/u_cpu_crg
-set CRG_CLK_PREFIX cpu0_
-set CRG_IN_CLKS(osc_24m_buf) {osc_24m}
-set CRG_IN_PERIOD(osc_24m_buf) 41.6667
-set CRG_IN_CLKS(clk_sys_root) {pll_sys}
-set CRG_IN_PERIOD(clk_sys_root) 0.833333
-set CRG_IN_CLKS(clk_sys_div4) {clk_sys_div4}
-set CRG_IN_PERIOD(clk_sys_div4) 3.333333
-# 未映射的内部 PLL 由本层建钟。
-set CRG_SYNC_PAIRS {{clk_sys_root clk_sys_div4}}
-set CRG_DFT_MODE 0
-read_sdc [file join $CRG_SDC_DIR cpu_subsys_crg.sdc]
-set child_clocks $::CRG_OUT_CLKS(cpu0_clk_cpu_core0)
+# 示例：子系统核级静态集成（Cadence / Synopsys 方言用 read_sdc，Vivado 方言用 read_xdc -unmanaged）
+set CRG_HIER_PREFIX u_cpu_sub/u_cpu_crg
+read_sdc [file join $CRG_SDC_DIR cadence modes cpu_subsys_crg_default_core.sdc]
 ```
 
-本层新建的内部根时钟可从 `::CRG_INTERNAL_ROOT_CLKS(<前缀><端口>)` 读取。内部互斥约束在功能集成时仍生效。清单中 `exclusive_pairs[].branches` 保存各分支的实际时钟名及派生时钟。多时钟输入展开后的互斥组保存在 `::CRG_EXCL_GROUPS`，每项依次列出互斥类型和各分支的时钟列表。上层构造异步组时应剔除这些互斥对。仅当读取器限制诊断命令时才设置 `CRG_WARN_EMPTY=0`，并另行核查同步器和握手端点。
+仅当读取器限制诊断命令时才设置 `CRG_WARN_EMPTY=0`，并另行核查同步器和握手端点。
 
-下一级将 `child_clocks` 和相应最短周期传给自己的输入。每次加载前更新输入数组和同源对，加载后导出的 `::CRG_OUT_CLKS` 保留。`CRG_SYNC_PAIRS` 使用输入端口名，支持任意顺序。`CRG_DFT_MODE=1` 跳过功能选择、传播截断和内部延迟收紧。硬件请求仅在集成方显式提供该端口的时钟和周期时收紧。
-
-`--emit-manifest` 默认启用。清单版本 **1.1** 完整记录 `hier_scope`、`clock_inputs`（含 `default_period_ns`、`duty_cycle`、`src_type`、`async_group`、`source_pin_scope`）、`clock_outputs`（含 `default_period_ns`、`async_groups`、`out_period_key`）、`clken_outputs`、`domains`、`hw_req_inputs`、`reset_inputs`、`modes`、`exclusive_pairs`、`explicit_async_pairs` 与 `internal_cdc_pairs`。便携 `.sdc` 加载时除 `::CRG_OUT_CLKS` / `::CRG_INTERNAL_ROOT_CLKS` / `::CRG_EXCL_GROUPS` 外，还同步导出 `::CRG_OUT_PERIOD`、`::CRG_CLK_PERIOD`、`::CRG_CLK_DOMAIN`、`::CRG_DOMAIN_CLKS`、`::CRG_EXPLICIT_ASYNC_PAIRS`、`::CRG_INTERNAL_ROOT_PERIOD`、`::CRG_CLKEN_RATIO`、`::CRG_CLKEN_PARENT_CLKS`，并支持输入变量 `CRG_SDC_HIER` 与 `CRG_DEFER_EXCL_GROUPS`。`--no-emit-manifest` 关闭清单，`--legacy-sdc` 切回旧版静态分文件（`*_func.sdc` / `*_mode_*.sdc`）。一个寄存器同时存在同步和异步捕获分支时，单元级例外无法区分捕获时钟。生成器会保留同步检查并输出注释。请用确定 MUX 选择的模式复核异步预算。
+`--emit-manifest` 默认启用。清单版本 **1.2** 按 Mode 导出完整快照（`default_view` 与 `modes[]` 均包含 `clock_periods_ns`、`clock_sources`、`output_clocks`、`domains`、`exclusive_pairs`、`explicit_async_pairs`、`gated_off_outputs`、`output_periods_ns`、`clken_ratios`、`clken_parent_clocks`），并记录 `artifacts.sdc.dialects`（`synopsys`/`cadence`/`vivado` 三方言 `modes` 与 `dft_modes` 路径）、`domain_metadata`、`hw_req_inputs`（含 `is_vector`、`data_pin_suffixes`、`sync_inst_variants`）、`reset_inputs` 与 `internal_cdc_pairs`。所有静态 `*_core.sdc`、`*_standalone.sdc` 与 `dft_modes/*.sdc` 零 `proc`/`foreach`/`switch`/`::CRG_*`/`$_view`，Vivado 产物统一使用 `read_xdc -unmanaged <file>` 加载。`--no-emit-manifest` 关闭清单。一个寄存器同时存在同步和异步捕获分支时，单元级例外无法区分捕获时钟。生成器会保留同步检查并输出注释。请用确定 MUX 选择的模式复核异步预算。
 
 #### CDC 延迟配置
 
@@ -296,7 +285,7 @@ set child_clocks $::CRG_OUT_CLKS(cpu0_clk_cpu_core0)
 
 所有生成的 RTL、SVA、RDL、SDC、约束脚本与 `*_ir.yaml` 文件头均携带输入规格的字节级 `Spec-SHA256` 溯源摘要（`crg_diff.py` 自动忽略 `provenance` 差异）。
 
-逐级加载时，每次切换模式先清空旧的时钟映射，再检查父级 `::CRG_OUT_CLKS`。若允许的父时钟全部关断，导出项可能为空或缺失。子块全部停钟时跳过该块，仍有其他时钟运行时改用拼接后的模式视图。传入空的 `CRG_IN_CLKS` 会触发输入校验。FPGA 分层约束含 Tcl 控制流，应通过支持 Tcl 的入口加载。
+多 CRG 拼接统一在 `soc_crg` 内完成（通过 `[SUB_CRGS]` 生成 `soc_full`）。FPGA 静态 XDC（`vivado/` 目录）含非空集合保护 `if` 块，统一使用 `read_xdc -unmanaged` 加载。
 
 ### 场景 E：DFT 交接
 
@@ -308,17 +297,15 @@ MBIST 中拉低 `dft_rst_n` 会通过 `por_rst_dft_n` 清除锁定同步链，`c
 2. **三件套交接包**（位于 `constraints/` 目录）：
    * `*_dft_handoff.yaml`：机器可读清单，完整列出所有 OCC 插入点（`inst_path`、`fast_clk_pin`、`clk_out_pin`、`max_freq_mhz`）、9 个 DFT 控制端口在 6 态（含 `MBIST`）下的真值表、复位旁路映射与非扫链清单。
    * `*_dft_nonscan.tcl` 根据可用命令设置扫描排除项，覆盖时钟、复位、同步器、CBC、复位原因和顶层 APB 跨域逻辑。保留 `u_csr` 配置寄存器的可扫描性。
-   * `*_dft_crg_case.tcl`：纯 CRG 内部 `set_case_analysis` 与 CDC/MCP 例外脚本，**绝不定义任何时钟或时钟组**（将时钟定义权 100% 留给 DFT 流程）。支持 6 态（含 `-mode mbist`）与 `-no_scan_en` 选项：
+   * `sdc/<dialect>/dft_modes/<scope>_dft_<mode>.sdc`：5 个纯静态 CRG 内部 `set_case_analysis` 与例外文件（`stuckat_shift`、`stuckat_capture`、`atspeed_shift`、`atspeed_capture`、`mbist`），**绝不定义任何时钟或时钟组**（将时钟定义权 100% 留给 DFT 流程），`dft_scan_en` 行尾标注 `;# @dft_scan_en` 方便按需过滤：
      ```tcl
-     source [file join $CRG_CONSTRAINT_DIR soc_full_dft_crg_case.tcl]
-     # Stuck-At 移位 / 捕获
-     apply_soc_full_dft_crg_case -hier "" -mode stuckat_shift
-     apply_soc_full_dft_crg_case -hier "" -mode stuckat_capture
-     # At-Speed 移位（若 DFT 工具自行驱动 scan_en，加 -no_scan_en）
-     apply_soc_full_dft_crg_case -hier "" -mode atspeed_shift -no_scan_en
-     # At-Speed 捕获和 MBIST 使用 div_default，允许动态 /1 旁路的独立 DIV 除外。MBIST 保留功能 APB 时钟。
-     apply_soc_full_dft_crg_case -hier "" -mode atspeed_capture
-     apply_soc_full_dft_crg_case -hier "" -mode mbist
+     set CRG_HIER_PREFIX ""
+     # 按目标工具方言（synopsys / cadence / vivado）加载对应静态 DFT 模式文件：
+     read_sdc [file join $CRG_SDC_DIR cadence dft_modes soc_full_dft_stuckat_shift.sdc]
+     read_sdc [file join $CRG_SDC_DIR cadence dft_modes soc_full_dft_stuckat_capture.sdc]
+     read_sdc [file join $CRG_SDC_DIR cadence dft_modes soc_full_dft_atspeed_shift.sdc]
+     read_sdc [file join $CRG_SDC_DIR cadence dft_modes soc_full_dft_atspeed_capture.sdc]
+     read_sdc [file join $CRG_SDC_DIR cadence dft_modes soc_full_dft_mbist.sdc]
      ```
 
 ### 场景 F：综合 / PnR / CTS 与工艺库移植

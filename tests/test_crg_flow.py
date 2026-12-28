@@ -534,7 +534,7 @@ class TestSocCrgFullSuite(unittest.TestCase):
             self.assertIn("dft_cg_en", top_sv)
             self.assertIn("dft_occ_bypass", top_sv)
             self.assertIn("dft_pll_bypass", top_sv)
-            self._verify_sdc_clock_integrity(out_dir / "sdc" / "npu_subsys_crg_func.sdc")
+            self._verify_sdc_clock_integrity(out_dir / "sdc" / "cadence" / "modes" / "npu_subsys_crg_default_standalone.sdc")
 
             # Verify 100% English in generated Markdown docs & HTML viewer
             for doc_f in list((out_dir / "docs").glob("*.md")) + list((out_dir / "diagram").glob("*.html")):
@@ -572,22 +572,23 @@ class TestSocCrgFullSuite(unittest.TestCase):
             self.assertNotIn("sync_set_reset", (_REPO_ROOT / "crg_lib" / "crg_rst_sync.sv").read_text(encoding="utf-8"))
             self.assertNotIn("por_rst_n & rst_fsm_n_q", (_REPO_ROOT / "crg_lib" / "crg_cbc.sv").read_text(encoding="utf-8"))
 
-            # Verify pure standard Func + 4 Independent MMMC Mode SDCs (ZERO crg_sdc_utils.tcl, ZERO *_scan_*.sdc!)
+            # Verify pure static 3-dialect Mode SDCs + 5 static DFT mode SDCs (ZERO crg_sdc_utils.tcl, ZERO *_scan_*.sdc!)
             self.assertFalse((out_dir / "sdc" / "crg_sdc_utils.tcl").exists())
             self.assertFalse((out_dir / "sdc" / "npu_subsys_crg_scan_stuckat.sdc").exists())
             self.assertFalse((out_dir / "sdc" / "npu_subsys_crg_scan_atspeed.sdc").exists())
             self.assertFalse((out_dir / "sdc" / "npu_subsys_crg_scan_atspeed_shift.sdc").exists())
-            self.assertEqual(len(list((out_dir / "sdc").glob("*_mode_*.sdc"))), 4)
-            lp_sdc = (out_dir / "sdc" / "npu_subsys_crg_mode_lp.sdc").read_text(encoding="utf-8")
-            self._verify_sdc_clock_integrity(out_dir / "sdc" / "npu_subsys_crg_mode_lp.sdc")
-            self.assertIn(r'set_case_analysis 1 [get_pins "u_npu_sub/u_npu_crg/u_clk_tree/u_clk_npu_bus_mux/sel_1hot\[0\]"]', lp_sdc)
+            cad_modes = out_dir / "sdc" / "cadence" / "modes"
+            self.assertEqual(len(list(cad_modes.glob("*_mode_*_standalone.sdc"))), 4)
+            lp_sdc = (cad_modes / "npu_subsys_crg_mode_lp_standalone.sdc").read_text(encoding="utf-8")
+            self._verify_sdc_clock_integrity(cad_modes / "npu_subsys_crg_mode_lp_standalone.sdc")
+            self.assertIn(r'set_case_analysis 1 [get_pins "u_clk_tree/u_clk_npu_bus_mux/sel_1hot\[0\]"]', lp_sdc)
             # MMMC stable clock name: clk_npu_bus (NOT renamed to clk_npu_bus_lp!)
             self.assertIn("create_generated_clock -name clk_npu_bus", lp_sdc)
             self.assertNotIn("clk_npu_bus_lp", lp_sdc)
-            nom_sdc = (out_dir / "sdc" / "npu_subsys_crg_mode_nom.sdc").read_text(encoding="utf-8")
-            self._verify_sdc_clock_integrity(out_dir / "sdc" / "npu_subsys_crg_mode_nom.sdc")
+            nom_sdc = (cad_modes / "npu_subsys_crg_mode_nom_standalone.sdc").read_text(encoding="utf-8")
+            self._verify_sdc_clock_integrity(cad_modes / "npu_subsys_crg_mode_nom_standalone.sdc")
             # NOM retunes local pll_npu directly to 800 MHz (1.2500 ns period) in its independent MMMC SDC!
-            self.assertIn('create_clock -name pll_npu -period 1.2500 -waveform {0.0000 0.6250} [get_pins "u_npu_sub/u_npu_crg/pll_npu"]', nom_sdc)
+            self.assertIn("create_clock -name pll_npu -period 1.2500 -waveform {0.0000 0.6250} [get_ports pll_npu]", nom_sdc)
             # Verify Default Freq column + 8 formula-linked Mode headers + hidden _MC/_MD dropdown engine
             with zipfile.ZipFile(npu_xlsx) as zf:
                 wb_xml = zf.read("xl/workbook.xml").decode("utf-8")
@@ -638,20 +639,20 @@ class TestSocCrgFullSuite(unittest.TestCase):
             self.assertIn("wdt_rst_req_mask", top_rdl)
             self.assertIn("} clk_dmac[", top_rdl)
             self.assertNotIn("clk_dmac_icg", top_rdl)
-            top_sdc = (out_dir / "top_crg" / "sdc" / "top_crg_func.sdc").read_text(encoding="utf-8")
-            # Pure standard SDC 2.2 (zero crg_sdc_utils.tcl, zero CRG_* input globals, direct create_clock/create_generated_clock/set_clock_groups!)
+            top_sdc = (out_dir / "top_crg" / "sdc" / "cadence" / "modes" / "top_crg_default_standalone.sdc").read_text(encoding="utf-8")
+            # Pure static SDC 2.2 (zero crg_sdc_utils.tcl, zero CRG_* input globals, direct create_clock/create_generated_clock/set_clock_groups!)
             self.assertNotIn("crg_sdc_utils.tcl", top_sdc)
             self.assertNotIn("CRG_HIER", top_sdc)
             self.assertIn("create_clock -name osc_24m -period 41.6667 -waveform {0.0000 20.8333} [get_ports osc_24m]", top_sdc)
-            self.assertIn('[get_pins "u_top_crg/u_clk_tree/u_anchor_clk_apb_fab/clk_out"]', top_sdc)
-            self.assertIn('[get_pins "u_top_crg/u_clk_tree/u_anchor_clk_sys_div2/clk_out"]', top_sdc)
-            self.assertIn('[get_pins "u_top_crg/u_clk_tree/u_anchor_clk_ddr_ctrl/clk_out"]', top_sdc)
+            self.assertIn('[get_pins "u_clk_tree/u_anchor_clk_apb_fab/clk_out"]', top_sdc)
+            self.assertIn('[get_pins "u_clk_tree/u_anchor_clk_sys_div2/clk_out"]', top_sdc)
+            self.assertIn('[get_pins "u_clk_tree/u_anchor_clk_ddr_ctrl/clk_out"]', top_sdc)
             self.assertNotIn("gen_sync_icg.gen_ch", top_sdc)
             self.assertNotIn("u_clk_sys_div2/u_div_out_mux", top_sdc)
-            self.assertIn('set_case_analysis 0 [get_pins "u_top_crg/u_clk_tree/u_clk_ddr_ctrl_div/u_div_out_mux/sel"]', top_sdc)
+            self.assertIn('set_case_analysis 0 [get_pins "u_clk_tree/u_clk_ddr_ctrl_div/u_div_out_mux/sel"]', top_sdc)
             self.assertIn("create_generated_clock -name clk_apb_fab", top_sdc)
             self.assertIn("-edges {1 2 17} -add", top_sdc)
-            self.assertIn("set_clock_groups -asynchronous -allow_paths -name grp_async_top_crg", top_sdc)
+            self.assertIn("set_clock_groups -asynchronous -allow_paths -name grp_top_crg_async", top_sdc)
             self.assertIn("set CRG_ALL_CLKS [list ", top_sdc)
             top_top_sv = (out_dir / "top_crg" / "rtl" / "top_crg.sv").read_text(encoding="utf-8")
             self.assertIn("crg_rst_cause #(", top_top_sv)
@@ -677,10 +678,10 @@ class TestSocCrgFullSuite(unittest.TestCase):
             self.assertIn("crg_dft_clk_mux u_obs_scan_mux", obs_sv)
             self.assertIn("assign clk_obs_out = obs_out_q;", obs_sv)
             self.assertIn(
-                'set_case_analysis 0 [get_pins "u_top_crg/u_clk_tree/u_clk_obs/u_obs_in_icg/en"]',
+                'set_case_analysis 0 [get_pins "u_clk_tree/u_clk_obs/u_obs_in_icg/en"]',
                 top_sdc,
             )
-            self.assertIn('set_false_path -through [get_pins "u_top_crg/u_clk_tree/u_clk_obs/clk_obs_out"]', top_sdc)
+            self.assertIn('set_false_path -through [get_pins "u_clk_tree/u_clk_obs/clk_obs_out"]', top_sdc)
 
             # Verify Full-Chip deduplicated filelist & clean documentation (WO type, logical CBC channel names)
             soc_fl = (out_dir / "soc_overview" / "rtl" / "soc_full_crg_filelist.f").read_text(encoding="utf-8")
@@ -699,20 +700,20 @@ class TestSocCrgFullSuite(unittest.TestCase):
             self.assertNotIn("clk_dmac_icg", ov_doc)
 
             # Verify CPU Independent MMMC Mode SDCs (LP, MID, NOM w/ PLL retune, TURBO — SAME clock names!)
-            cpu_lp = (out_dir / "cpu_subsys_crg" / "sdc" / "cpu_subsys_crg_mode_lp.sdc").read_text(encoding="utf-8")
-            self._verify_sdc_clock_integrity(out_dir / "cpu_subsys_crg" / "sdc" / "cpu_subsys_crg_mode_lp.sdc")
-            self.assertIn(r'set_case_analysis 1 [get_pins "u_cpu_sub/u_cpu_crg/u_clk_tree/u_clk_cpu_bus_mux/sel_1hot\[0\]"]', cpu_lp)
+            cpu_lp = (out_dir / "cpu_subsys_crg" / "sdc" / "cadence" / "modes" / "cpu_subsys_crg_mode_lp_standalone.sdc").read_text(encoding="utf-8")
+            self._verify_sdc_clock_integrity(out_dir / "cpu_subsys_crg" / "sdc" / "cadence" / "modes" / "cpu_subsys_crg_mode_lp_standalone.sdc")
+            self.assertIn(r'set_case_analysis 1 [get_pins "u_clk_tree/u_clk_cpu_bus_mux/sel_1hot\[0\]"]', cpu_lp)
             self.assertIn("create_generated_clock -name clk_cpu_bus", cpu_lp)
             self.assertIn("create_generated_clock -name clk_cpu_l2", cpu_lp)
             self.assertIn("create_generated_clock -name clk_cpu_ace", cpu_lp)
-            self.assertIn('set_case_analysis 0 [get_pins "u_cpu_sub/u_cpu_crg/u_clk_tree/u_clk_cpu_core2/en"]', cpu_lp)
+            self.assertIn('set_case_analysis 0 [get_pins "u_clk_tree/u_clk_cpu_core2/en"]', cpu_lp)
             self.assertNotIn("physically_exclusive", cpu_lp)
             self.assertNotIn("remove_clock", cpu_lp)
             self.assertIn("set_clock_groups ", cpu_lp)
-            cpu_nom = (out_dir / "cpu_subsys_crg" / "sdc" / "cpu_subsys_crg_mode_nom.sdc").read_text(encoding="utf-8")
-            self._verify_sdc_clock_integrity(out_dir / "cpu_subsys_crg" / "sdc" / "cpu_subsys_crg_mode_nom.sdc")
+            cpu_nom = (out_dir / "cpu_subsys_crg" / "sdc" / "cadence" / "modes" / "cpu_subsys_crg_mode_nom_standalone.sdc").read_text(encoding="utf-8")
+            self._verify_sdc_clock_integrity(out_dir / "cpu_subsys_crg" / "sdc" / "cadence" / "modes" / "cpu_subsys_crg_mode_nom_standalone.sdc")
             self.assertIn("create_generated_clock -name clk_cpu_bus", cpu_nom)
-            self.assertIn('create_clock -name pll_cpu -period 0.6250 -waveform {0.0000 0.3125} [get_pins "u_cpu_sub/u_cpu_crg/pll_cpu"]', cpu_nom)
+            self.assertIn("create_clock -name pll_cpu -period 0.6250 -waveform {0.0000 0.3125} [get_ports pll_cpu]", cpu_nom)
             self.assertNotIn("physically_exclusive", cpu_nom)
             # Verify HW_FSM DVFS CSRs are completely removed (FW uses atomic CLK_SEL + CLK_DIV + PLL_STATUS!)
             self.assertNotIn("DVFS_CTRL_", cpu_rdl)
@@ -795,9 +796,9 @@ class TestSocCrgFullSuite(unittest.TestCase):
             self.assertIn("negedge eff_rst_in_n", rst_sync_lib)
             self.assertIn(".CDN (eff_rst_in_n)", rst_sync_lib)
 
-            # Verify unified Bottom-Up Full-Chip SDCs (Func + Modes; zero Scan SDCs) & per-block policies!
+            # Verify unified Static Full-Chip SDCs (Default + Modes + DFT Modes) & per-block policies!
             ov_dir = out_dir / "soc_overview"
-            full_func_sdc = ov_dir / "sdc" / "soc_full_func.sdc"
+            full_func_sdc = ov_dir / "sdc" / "cadence" / "modes" / "soc_full_default_standalone.sdc"
             self._verify_sdc_clock_integrity(full_func_sdc)
             self.assertFalse((ov_dir / "sdc" / "soc_full_scan_stuckat.sdc").exists())
             self.assertFalse((ov_dir / "sdc" / "soc_full_scan_atspeed.sdc").exists())
@@ -806,21 +807,21 @@ class TestSocCrgFullSuite(unittest.TestCase):
             self.assertEqual(list((ov_dir / "sdc").glob("soc_full_bottomup_*")), [])
             self.assertEqual(list((ov_dir / "sdc").glob("soc_full_*_opp*.sdc")), [])
 
-            cpu_func_txt = (out_dir / "cpu_subsys_crg" / "sdc" / "cpu_subsys_crg_func.sdc").read_text(encoding="utf-8")
-            npu_func_txt = (out_dir / "npu_subsys_crg" / "sdc" / "npu_subsys_crg_func.sdc").read_text(encoding="utf-8")
-            peri_func_txt = (out_dir / "peri_subsys_crg" / "sdc" / "peri_subsys_crg_func.sdc").read_text(encoding="utf-8")
+            cpu_func_txt = (out_dir / "cpu_subsys_crg" / "sdc" / "cadence" / "modes" / "cpu_subsys_crg_default_standalone.sdc").read_text(encoding="utf-8")
+            npu_func_txt = (out_dir / "npu_subsys_crg" / "sdc" / "cadence" / "modes" / "npu_subsys_crg_default_standalone.sdc").read_text(encoding="utf-8")
+            peri_func_txt = (out_dir / "peri_subsys_crg" / "sdc" / "cadence" / "modes" / "peri_subsys_crg_default_standalone.sdc").read_text(encoding="utf-8")
             # Verify per-MUX STA policies in each pure standard block SDC (ICG-pin gating, zero no_clock)
-            self.assertIn(r'set_case_analysis 1 [get_pins "u_top_crg/u_clk_tree/u_clk_sys_root/sel_1hot\[1\]"]', top_sdc)
-            self.assertIn(r'u_top_crg/u_clk_tree/u_clk_sys_root/gen_gf_n/gen_ch\[0\]/u_ch_icg/en', top_sdc)
-            self.assertIn(r'u_top_crg/u_clk_tree/u_clk_sys_root/gen_gf_n.gen_ch\[0\].u_ch_icg/en', top_sdc)
-            self.assertIn(r'set_case_analysis 1 [get_pins "u_top_crg/u_clk_tree/u_clk_ddr_root/sel_1hot\[1\]"]', top_sdc)
-            self.assertIn(r'u_cpu_sub/u_cpu_crg/u_clk_tree/u_clk_cpu_bus_mux/gen_gf_n/gen_ch\[0\]/u_ch_icg/en', cpu_func_txt)
-            self.assertIn(r'u_cpu_sub/u_cpu_crg/u_clk_tree/u_clk_cpu_bus_mux/gen_gf_n.gen_ch\[0\].u_ch_icg/en', cpu_func_txt)
-            self.assertIn(r'u_npu_sub/u_npu_crg/u_clk_tree/u_clk_npu_bus_mux/gen_gf_n/gen_ch\[0\]/u_ch_icg/en', npu_func_txt)
-            self.assertIn(r'u_npu_sub/u_npu_crg/u_clk_tree/u_clk_npu_bus_mux/gen_gf_n.gen_ch\[0\].u_ch_icg/en', npu_func_txt)
+            self.assertIn(r'set_case_analysis 1 [get_pins "u_clk_tree/u_clk_sys_root/sel_1hot\[1\]"]', top_sdc)
+            self.assertIn(r'u_clk_tree/u_clk_sys_root/gen_gf_n/gen_ch\[0\]/u_ch_icg/en', top_sdc)
+            self.assertIn(r'u_clk_tree/u_clk_sys_root/gen_gf_n.gen_ch\[0\].u_ch_icg/en', top_sdc)
+            self.assertIn(r'set_case_analysis 1 [get_pins "u_clk_tree/u_clk_ddr_root/sel_1hot\[1\]"]', top_sdc)
+            self.assertIn(r'u_clk_tree/u_clk_cpu_bus_mux/gen_gf_n/gen_ch\[0\]/u_ch_icg/en', cpu_func_txt)
+            self.assertIn(r'u_clk_tree/u_clk_cpu_bus_mux/gen_gf_n.gen_ch\[0\].u_ch_icg/en', cpu_func_txt)
+            self.assertIn(r'u_clk_tree/u_clk_npu_bus_mux/gen_gf_n/gen_ch\[0\]/u_ch_icg/en', npu_func_txt)
+            self.assertIn(r'u_clk_tree/u_clk_npu_bus_mux/gen_gf_n.gen_ch\[0\].u_ch_icg/en', npu_func_txt)
             self.assertNotIn("clk_in[0]", cpu_func_txt)
-            self.assertIn("set_clock_groups -name grp_mux_cpu_subsys_crg_clk_cpu_bus_mux -physically_exclusive", cpu_func_txt)
-            self.assertIn("set_clock_groups -name grp_mux_npu_subsys_crg_clk_npu_bus_mux -physically_exclusive", npu_func_txt)
+            self.assertIn("set_clock_groups -name grp_mux_clk_cpu_bus_mux -physically_exclusive", cpu_func_txt)
+            self.assertIn("set_clock_groups -name grp_mux_clk_npu_bus_mux -physically_exclusive", npu_func_txt)
             # Pre-MUX root clocks MUST NOT be put inside -physically_exclusive (preserves real SI crosstalk!)
             full_func_txt = full_func_sdc.read_text(encoding="utf-8")
             phys_cpu_blk = full_func_txt.split("grp_mux_cpu_subsys_crg_clk_cpu_bus_mux")[1].split("set_clock_groups")[0]
@@ -841,16 +842,16 @@ class TestSocCrgFullSuite(unittest.TestCase):
             # Verify CLI --mux-policy FORCE_EXPAND and FORCE_LOCK_MAX overrides without editing Excel
             out_exp = tmp_dir / "soc_force_expand"
             self.assertEqual(cli_main([*(str(p) for p in excels), "--mux-policy", "FORCE_EXPAND", "-o", str(out_exp)]), 0)
-            self._verify_sdc_clock_integrity(out_exp / "soc_overview" / "sdc" / "soc_full_func.sdc")
-            exp_top = (out_exp / "top_crg" / "sdc" / "top_crg_func.sdc").read_text(encoding="utf-8")
-            self.assertIn("grp_mux_top_crg_clk_sys_root", exp_top)
+            self._verify_sdc_clock_integrity(out_exp / "soc_overview" / "sdc" / "cadence" / "modes" / "soc_full_default_standalone.sdc")
+            exp_top = (out_exp / "top_crg" / "sdc" / "cadence" / "modes" / "top_crg_default_standalone.sdc").read_text(encoding="utf-8")
+            self.assertIn("grp_mux_clk_sys_root", exp_top)
 
             out_lck = tmp_dir / "soc_force_lock"
             self.assertEqual(cli_main([*(str(p) for p in excels), "--mux-policy", "FORCE_LOCK_MAX", "-o", str(out_lck)]), 0)
-            self._verify_sdc_clock_integrity(out_lck / "soc_overview" / "sdc" / "soc_full_func.sdc")
-            lck_cpu = (out_lck / "cpu_subsys_crg" / "sdc" / "cpu_subsys_crg_func.sdc").read_text(encoding="utf-8")
+            self._verify_sdc_clock_integrity(out_lck / "soc_overview" / "sdc" / "cadence" / "modes" / "soc_full_default_standalone.sdc")
+            lck_cpu = (out_lck / "cpu_subsys_crg" / "sdc" / "cadence" / "modes" / "cpu_subsys_crg_default_standalone.sdc").read_text(encoding="utf-8")
             self.assertNotIn("physically_exclusive", lck_cpu)
-            self.assertIn(r'set_case_analysis 1 [get_pins "u_cpu_sub/u_cpu_crg/u_clk_tree/u_clk_cpu_bus_mux/sel_1hot\[1\]"]', lck_cpu)
+            self.assertIn(r'set_case_analysis 1 [get_pins "u_clk_tree/u_clk_cpu_bus_mux/sel_1hot\[1\]"]', lck_cpu)
 
             # Verify single-channel SYNC_ICG divider + Cascade depth DRC + SYNC_ICG downstream DRC + CLKEN misuse DRC
             p_cas = tmp_dir / "cas_test.xlsx"
@@ -954,8 +955,8 @@ class TestSocCrgFullSuite(unittest.TestCase):
             self.assertIn("-divide_by 2", iso_sdc)
             self.assertIn("create_generated_clock -name clk_b", iso_sdc)
             # clk_b isolated in its own async group separate from pll_sys + clk_a!
-            self.assertIn("{clk_b}", iso_sdc)
-            self.assertIn("{pll_sys clk_a}", iso_sdc)
+            self.assertIn("[list clk_b]", iso_sdc)
+            self.assertIn("[list pll_sys clk_a]", iso_sdc)
             # Even when apb_rst_name is raw por_rst_n (not in rst_nodes), APB CSR/FFs route through synchronized ATPG-safe por_rst_apb_sync_n
             from crg_tool.gen_rtl import generate_top_sv
             iso_top_sv = generate_top_sv(iso_crg)
@@ -1434,7 +1435,7 @@ class TestSocCrgFullSuite(unittest.TestCase):
                 [c.spec.config.module_name for c in soc.crgs],
                 ["top_crg", "subsys_mid_crg", "a_cluster_crg"],
             )
-            self._verify_sdc_clock_integrity(out_3lvl / "soc_overview" / "sdc" / "soc_full_func.sdc")
+            self._verify_sdc_clock_integrity(out_3lvl / "soc_overview" / "sdc" / "cadence" / "modes" / "soc_full_default_standalone.sdc")
 
             # Negative DRC: SV/RDL keyword as identifier
             p_kw = t / "bad_kw.xlsx"
@@ -1767,59 +1768,63 @@ class TestSocCrgFullSuite(unittest.TestCase):
             self.assertEqual(cli_main([*(str(p) for p in excels), "-o", str(out_dir)]), 0)
 
             ov_sdc = out_dir / "soc_overview" / "sdc"
-            # SDC outputs: func + VC CDC + 4 full-chip modes (zero Scan SDCs, zero top_integ.tcl)!
+            # Static 3-dialect SDC layout + VC CDC + Manifest v1.2 (zero legacy _func/_top_integ)
+            self.assertEqual(
+                sorted(p.name for p in ov_sdc.iterdir()),
+                ["cadence", "soc_full_sdc_manifest.yaml", "soc_full_vc_cdc.sdc", "synopsys", "vivado"],
+            )
+            ov_cad_modes = ov_sdc / "cadence" / "modes"
             expected_ov_sdcs = [
-                "soc_full_func.sdc",
-                "soc_full_mode_lp.sdc",
-                "soc_full_mode_mid.sdc",
-                "soc_full_mode_nom.sdc",
-                "soc_full_mode_turbo.sdc",
-                "soc_full_vc_cdc.sdc",
+                "soc_full_default_core.sdc",
+                "soc_full_default_standalone.sdc",
+                "soc_full_mode_lp_core.sdc",
+                "soc_full_mode_lp_standalone.sdc",
+                "soc_full_mode_mid_core.sdc",
+                "soc_full_mode_mid_standalone.sdc",
+                "soc_full_mode_nom_core.sdc",
+                "soc_full_mode_nom_standalone.sdc",
+                "soc_full_mode_turbo_core.sdc",
+                "soc_full_mode_turbo_standalone.sdc",
             ]
-            self.assertEqual(sorted(p.name for p in ov_sdc.iterdir()), expected_ov_sdcs)
+            self.assertEqual(sorted(p.name for p in ov_cad_modes.iterdir()), expected_ov_sdcs)
             for fname in expected_ov_sdcs:
-                if fname.endswith(".sdc"):
-                    self._verify_sdc_clock_integrity(ov_sdc / fname)
+                self._verify_sdc_clock_integrity(ov_cad_modes / fname)
+            self._verify_sdc_clock_integrity(ov_sdc / "soc_full_vc_cdc.sdc")
 
             # Verify V2 static container SDC (zero CRG_* input globals, CRG_ALL_CLKS export)
-            bu_txt = (ov_sdc / "soc_full_func.sdc").read_text(encoding="utf-8")
-            self.assertNotIn("CRG_HIER_", bu_txt)
+            bu_txt = (ov_cad_modes / "soc_full_default_standalone.sdc").read_text(encoding="utf-8")
             self.assertNotIn("CRG_EXT_CLK_", bu_txt)
             self.assertNotIn("CRG_SRC_PIN_", bu_txt)
             self.assertNotIn("CRG_SKIP_", bu_txt)
             self.assertIn("create_clock -name osc_24m -period 41.6667 -waveform {0.0000 20.8333} [get_ports osc_24m]", bu_txt)
-            self.assertIn("create_clock -name pll_cpu -period 0.5000 -waveform {0.0000 0.2500} [get_pins \"u_cpu_sub/u_cpu_crg/pll_cpu\"]", bu_txt)
+            self.assertIn('create_clock -name pll_cpu -period 0.5000 -waveform {0.0000 0.2500} [get_pins "${_crg_hp}u_cpu_sub/u_cpu_crg/pll_cpu"]', bu_txt)
             self.assertIn("set_clock_groups -asynchronous -allow_paths -name grp_soc_full_async", bu_txt)
             self.assertIn("set CRG_ALL_CLKS [list ", bu_txt)
-            self.assertLess(bu_txt.index("CRG Instance: top_crg"), bu_txt.index("CRG Instance: cpu_subsys_crg"))
-            self.assertLess(bu_txt.index("CRG Instance: top_crg"), bu_txt.index("CRG Instance: npu_subsys_crg"))
-            self.assertLess(bu_txt.index("CRG Instance: top_crg"), bu_txt.index("CRG Instance: peri_subsys_crg"))
 
             # Feature 4: Verify full-chip Operating Mode SDCs (LP & NOM)
-            full_lp = (ov_sdc / "soc_full_mode_lp.sdc").read_text(encoding="utf-8")
-            self.assertIn("Mode: LP (650 mV)", full_lp)
-            self.assertIn("Mode: nominal (default)", full_lp)
-            self.assertIn('create_generated_clock -name clk_cpu_bus -source [get_pins "u_cpu_sub/u_cpu_crg/u_clk_tree/u_anchor_clk_cpu_bus_mux/clk_out"] -master_clock osc_24m', full_lp)
-            self.assertIn('create_generated_clock -name clk_npu_bus -source [get_pins "u_npu_sub/u_npu_crg/u_clk_tree/u_anchor_clk_npu_bus_mux/clk_out"] -master_clock osc_24m', full_lp)
-            self.assertIn('set_case_analysis 0 [get_pins "u_cpu_sub/u_cpu_crg/u_clk_tree/u_clk_cpu_core2/en"]', full_lp)
-            self.assertIn('set_case_analysis 0 [get_pins "u_npu_sub/u_npu_crg/u_clk_tree/u_clk_npu_core1/en"]', full_lp)
+            full_lp = (ov_cad_modes / "soc_full_mode_lp_standalone.sdc").read_text(encoding="utf-8")
+            self.assertIn("Mode: LP", full_lp)
+            self.assertRegex(full_lp, r"create_generated_clock -name clk_cpu_bus .*-master_clock \[get_clocks osc_24m\]")
+            self.assertRegex(full_lp, r"create_generated_clock -name clk_npu_bus .*-master_clock \[get_clocks osc_24m\]")
+            self.assertIn('set_case_analysis 0 [get_pins "${_crg_hp}u_cpu_sub/u_cpu_crg/u_clk_tree/u_clk_cpu_core2/en"]', full_lp)
+            self.assertIn('set_case_analysis 0 [get_pins "${_crg_hp}u_npu_sub/u_npu_crg/u_clk_tree/u_clk_npu_core1/en"]', full_lp)
             self.assertIn("grp_mux_top_crg_clk_aon_ref -physically_exclusive", full_lp)
             self.assertNotIn("grp_mux_cpu_subsys_crg", full_lp)
 
-            full_nom = (ov_sdc / "soc_full_mode_nom.sdc").read_text(encoding="utf-8")
-            self.assertIn('create_clock -name pll_cpu -period 0.6250 -waveform {0.0000 0.3125} [get_pins "u_cpu_sub/u_cpu_crg/pll_cpu"]', full_nom)
-            self.assertIn('create_clock -name pll_npu -period 1.2500 -waveform {0.0000 0.6250} [get_pins "u_npu_sub/u_npu_crg/pll_npu"]', full_nom)
-            self.assertIn('create_generated_clock -name clk_cpu_bus -source [get_pins "u_cpu_sub/u_cpu_crg/u_clk_tree/u_anchor_clk_cpu_bus_mux/clk_out"] -master_clock pll_cpu', full_nom)
+            full_nom = (ov_cad_modes / "soc_full_mode_nom_standalone.sdc").read_text(encoding="utf-8")
+            self.assertIn('create_clock -name pll_cpu -period 0.6250 -waveform {0.0000 0.3125} [get_pins "${_crg_hp}u_cpu_sub/u_cpu_crg/pll_cpu"]', full_nom)
+            self.assertIn('create_clock -name pll_npu -period 1.2500 -waveform {0.0000 0.6250} [get_pins "${_crg_hp}u_npu_sub/u_npu_crg/pll_npu"]', full_nom)
+            self.assertRegex(full_nom, r"create_generated_clock -name clk_cpu_bus .*-master_clock \[get_clocks pll_cpu\]")
             self.assertNotIn("grp_mux_cpu_subsys_crg", full_nom)
 
-            # Verify commercial clockless DFT case Tcl covers all 6 modes (incl. mbist) without emitting Scan SDCs
-            soc_dft_case = (out_dir / "soc_overview" / "constraints" / "soc_full_dft_crg_case.tcl").read_text(encoding="utf-8")
-            self.assertIn('$_mode eq "mbist"', soc_dft_case)
-            self.assertNotIn("create_clock", soc_dft_case)
+            # Verify static clockless DFT mode SDC covers MBIST without clock definitions
+            soc_dft_mbist = (ov_sdc / "cadence" / "dft_modes" / "soc_full_dft_mbist.sdc").read_text(encoding="utf-8")
+            self.assertIn("DFT Mode: mbist", soc_dft_mbist)
+            self.assertNotIn("create_clock", soc_dft_mbist)
 
-            # Features 1, 2, 3: Verify EVERY block golden SDC is self-contained static Track A SDC
+            # Features 1, 2, 3: Verify EVERY block standalone SDC is self-contained static SDC
             for mod in ("top_crg", "cpu_subsys_crg", "npu_subsys_crg", "peri_subsys_crg"):
-                f_sdc = out_dir / mod / "sdc" / f"{mod}_func.sdc"
+                f_sdc = out_dir / mod / "sdc" / "cadence" / "modes" / f"{mod}_default_standalone.sdc"
                 self._verify_sdc_clock_integrity(f_sdc)
                 ft = f_sdc.read_text(encoding="utf-8")
                 self.assertNotIn("CRG_HIER", ft)
@@ -1833,11 +1838,11 @@ class TestSocCrgFullSuite(unittest.TestCase):
                         self.assertNotIn(other, ft)
 
             # Verify CPU block SDC specifically separates phys_excl vs async_groups in static SDC
-            cpu_ft = (out_dir / "cpu_subsys_crg" / "sdc" / "cpu_subsys_crg_func.sdc").read_text(encoding="utf-8")
+            cpu_ft = (out_dir / "cpu_subsys_crg" / "sdc" / "cadence" / "modes" / "cpu_subsys_crg_default_standalone.sdc").read_text(encoding="utf-8")
             self.assertNotIn("CRG_EXT_CLK_", cpu_ft)
             self.assertNotIn("CRG_SRC_PIN_", cpu_ft)
-            self.assertIn("foreach {_flag _g_src}", cpu_ft)
-            self.assertIn('create_clock -name pll_cpu -period 0.5000 -waveform {0.0000 0.2500} [get_pins "u_cpu_sub/u_cpu_crg/pll_cpu"]', cpu_ft)
+            self.assertNotIn("foreach ", cpu_ft)
+            self.assertIn("create_clock -name pll_cpu -period 0.5000 -waveform {0.0000 0.2500} [get_ports pll_cpu]", cpu_ft)
             self.assertIn("-physically_exclusive", cpu_ft)
             self.assertIn("-asynchronous", cpu_ft)
             self.assertLess(cpu_ft.index("-physically_exclusive"), cpu_ft.index("-asynchronous"))
@@ -2237,8 +2242,8 @@ class TestSocCrgFullSuite(unittest.TestCase):
             from crg_tool.gen_sdc import generate_func_sdc
             lf_sdc = generate_func_sdc(lf_an)
             self.assertIn(r'set_case_analysis 1 [get_pins "u_clk_tree/u_clk_mux_out_mux/sel_1hot\[0\]"]', lf_sdc)
-            self.assertIn("{osc_24m clk_mux_out}", lf_sdc)
-            self.assertIn("{pll_fast}", lf_sdc)
+            self.assertIn("[list osc_24m clk_mux_out]", lf_sdc)
+            self.assertIn("[list pll_fast]", lf_sdc)
 
     def test_bugfix_suite_regressions(self) -> None:
         """Verify BUG-01..BUG-11 + BUG-14 fixes end-to-end (SDC, RTL, constraints, INV, IR)."""
@@ -2287,14 +2292,14 @@ class TestSocCrgFullSuite(unittest.TestCase):
             self.assertIn("sync_ff0_q_reg", func_sdc)
             self.assertIn("u_sync_cell", func_sdc)
             self.assertIn("-through $_data -to $_sync_pins", func_sdc)
-            self.assertIn('"u_sub/u_inv_crg/u_csr/*/*"', func_sdc)
+            self.assertIn('"u_csr/*/*"', func_sdc)
             self.assertNotIn('div_tx_buf_*_q*', func_sdc)
             self.assertIn("-divide_by 1 -invert", func_sdc)
             self.assertIn("-divide_by 1 -add", func_sdc)
             self.assertIn("clk_mux_direct_mux__osc_24m", func_sdc)
             self.assertIn("clk_mux_direct_mux__pll_sys", func_sdc)
-            self.assertIn("grp_mux_inv_crg_clk_mux_direct", func_sdc)
-            self._verify_sdc_clock_integrity(out_dir / "sdc" / "inv_crg_func.sdc")
+            self.assertIn("grp_mux_clk_mux_direct", func_sdc)
+            self._verify_sdc_clock_integrity(out_dir / "sdc" / "cadence" / "modes" / "inv_crg_default_standalone.sdc")
 
             jg_tcl = (out_dir / "constraints" / "inv_crg_jaspergold_cdc.tcl").read_text(encoding="utf-8")
             self.assertNotIn("sync_enabler", jg_tcl)
@@ -2392,7 +2397,7 @@ class TestSocCrgFullSuite(unittest.TestCase):
             )
             out_inst = t / "out_inst"
             self.assertEqual(cli_main([str(p_top_m), "-o", str(out_inst)]), 0)
-            full_sdc_txt = (out_inst / "soc_overview" / "sdc" / "soc_full_func.sdc").read_text(encoding="utf-8")
+            full_sdc_txt = (out_inst / "soc_overview" / "sdc" / "cadence" / "modes" / "soc_full_default_standalone.sdc").read_text(encoding="utf-8")
             full_ir_txt = (out_inst / "soc_overview" / "docs" / "soc_full_ir.yaml").read_text(encoding="utf-8")
             full_svg_txt = (out_inst / "soc_overview" / "diagram" / "soc_full_clock_tree.svg").read_text(encoding="utf-8")
             full_html_txt = (out_inst / "soc_overview" / "diagram" / "soc_full_clock_tree.html").read_text(encoding="utf-8")
@@ -2413,13 +2418,14 @@ class TestSocCrgFullSuite(unittest.TestCase):
             ns_tcl = (out_dir / "constraints" / "inv_crg_dft_nonscan.tcl").read_text(encoding="utf-8")
             self.assertIn('_crg_mark_nonscan_hinst "${_hp}u_rst_tree/u_rst_sys_n"', ns_tcl)
             self.assertIn('_crg_mark_nonscan_hinst "${_hp}u_clk_tree/u_clk_occ_test"', ns_tcl)
-            dft_case_inv = (out_dir / "constraints" / "inv_crg_dft_crg_case.tcl").read_text(encoding="utf-8")
-            self.assertIn('u_clk_tree/u_clk_occ_test/u_occ_fast_icg/en', dft_case_inv)
+            dft_shift_inv = (out_dir / "sdc" / "cadence" / "dft_modes" / "inv_crg_dft_atspeed_shift.sdc").read_text(encoding="utf-8")
+            dft_cap_inv = (out_dir / "sdc" / "cadence" / "dft_modes" / "inv_crg_dft_atspeed_capture.sdc").read_text(encoding="utf-8")
+            self.assertIn("u_clk_tree/u_clk_occ_test/u_occ_fast_icg/en", dft_shift_inv)
 
             occ = "u_clk_tree/u_clk_occ_test/"
-            self.assertIn(occ + "u_occ_scan_icg/clk_in", dft_case_inv)
-            for val in (0, 1):
-                self.assertRegex(dft_case_inv, rf"set_case_analysis {val} .*{occ}u_occ_scan_icg/en")
+            self.assertIn(occ + "u_occ_scan_icg/clk_in", dft_cap_inv)
+            self.assertRegex(dft_shift_inv, rf"set_case_analysis 1 .*{occ}u_occ_scan_icg/en")
+            self.assertRegex(dft_cap_inv, rf"set_case_analysis 0 .*{occ}u_occ_scan_icg/en")
             cts_tcl = (out_dir / "constraints" / "inv_crg_cts_innovus.tcl").read_text(encoding="utf-8")
             self.assertIn(occ + 'u_occ_scan_icg"', dt_tcl)
             self.assertIn(occ + "u_sync_rst_scan/*", cts_tcl)
@@ -2686,27 +2692,25 @@ reset_tree:
                     self.assertEqual(mid.sub_crgs[0].spec_file, f"leaf_crg.{ext}")
                     self.assertTrue((exports / mid.sub_crgs[0].spec_file).is_file())
                 folder = portable / overview / "sdc"
-                self.assertIn("u_leaf_pll/CLKOUT", (folder / f"{scope}.sdc").read_text())
-                self.assertIn("exclusive_pairs", load_yaml((folder / f"{scope}_sdc_manifest.yaml").read_text()))
+                self.assertIn("u_leaf_pll/CLKOUT", (folder / "cadence" / "modes" / f"{scope}_default_standalone.sdc").read_text())
+                self.assertIn("exclusive_pairs", load_yaml((folder / f"{scope}_sdc_manifest.yaml").read_text())["default_view"])
 
             # 2a. Full 3-level CLI run from top_crg.yaml
             out_full = t / "out_full"
             self.assertEqual(cli_main([str(top_yaml), "-o", str(out_full)]), 0)
-            full_sdc = (out_full / "soc_overview" / "sdc" / "soc_full_func.sdc").read_text(encoding="utf-8")
-            self._verify_sdc_clock_integrity(out_full / "soc_overview" / "sdc" / "soc_full_func.sdc")
+            full_sdc = (out_full / "soc_overview" / "sdc" / "cadence" / "modes" / "soc_full_default_standalone.sdc").read_text(encoding="utf-8")
+            self._verify_sdc_clock_integrity(out_full / "soc_overview" / "sdc" / "cadence" / "modes" / "soc_full_default_standalone.sdc")
             # Source Pin checks:
             # - top port rename: [get_ports xtal_24m_pad_i]
-            # - CRG_PIN on mid_crg: [get_pins "u_mid_top/u_mid_crg/pll_mid"]
-            # - macro pin with mount_prefix on leaf_crg: [get_pins "u_mid_top/u_leaf/u_leaf_pll/CLKOUT"]
+            # - CRG_PIN on mid_crg: [get_pins "${_crg_hp}u_mid_top/u_mid_crg/pll_mid"]
+            # - macro pin with mount_prefix on leaf_crg: [get_pins "${_crg_hp}u_mid_top/u_leaf/u_leaf_pll/CLKOUT"]
             self.assertIn("create_clock -name osc_24m -period 41.6667 -waveform {0.0000 20.8333} [get_ports xtal_24m_pad_i]", full_sdc)
-            self.assertIn('[get_pins "u_mid_top/u_mid_crg/pll_mid"]', full_sdc)
-            self.assertIn('[get_pins "u_mid_top/u_leaf/u_leaf_pll/CLKOUT"]', full_sdc)
-            self.assertNotIn("CRG_HIER", full_sdc)
+            self.assertIn('[get_pins "${_crg_hp}u_mid_top/u_mid_crg/pll_mid"]', full_sdc)
+            self.assertIn('[get_pins "${_crg_hp}u_mid_top/u_leaf/u_leaf_pll/CLKOUT"]', full_sdc)
             self.assertIn("set CRG_ALL_CLKS [list ", full_sdc)
 
             # Sub Modes check: TURBO -> u_mid=MID_FAST, u_mid_u_leaf_0=LOW_PWR (250 MHz -> div=2)
-            full_turbo = (out_full / "soc_overview" / "sdc" / "soc_full_mode_turbo.sdc").read_text(encoding="utf-8")
-            self.assertIn("u_mid_u_leaf_0(LOW_PWR:650mV)", full_turbo)
+            full_turbo = (out_full / "soc_overview" / "sdc" / "cadence" / "modes" / "soc_full_mode_turbo_standalone.sdc").read_text(encoding="utf-8")
             self.assertIn("create_generated_clock -name u_mid_u_leaf_0_clk_leaf_core", full_turbo)
             self.assertIn("-divide_by 2", full_turbo)
 
@@ -2722,8 +2726,8 @@ reset_tree:
             self.assertEqual(cli_main([str(mid_yaml), "-o", str(out_part)]), 0)
             part_ov = out_part / "mid_crg_overview"
             self.assertTrue(part_ov.exists())
-            part_sdc = (part_ov / "sdc" / "mid_crg_func.sdc").read_text(encoding="utf-8")
-            self._verify_sdc_clock_integrity(part_ov / "sdc" / "mid_crg_func.sdc")
+            part_sdc = (part_ov / "sdc" / "cadence" / "modes" / "mid_crg_default_standalone.sdc").read_text(encoding="utf-8")
+            self._verify_sdc_clock_integrity(part_ov / "sdc" / "cadence" / "modes" / "mid_crg_default_standalone.sdc")
             # External osc_24m from top_crg is emitted as external boundary clock
             self.assertIn("create_clock -name osc_24m -period 41.6667", part_sdc)
             part_vc = (part_ov / "constraints" / "mid_crg_vc_spyglass.tcl").read_text(encoding="utf-8")
@@ -2848,14 +2852,15 @@ reset_tree:
             out_wo = t / "out_wo"
             self.assertEqual(cli_main([str(y_infra), str(y_core), "-o", str(out_wo)]), 0)
             wo_ov = out_wo / "cpu_infra_crg_overview"
-            wo_sdc = (wo_ov / "sdc" / "cpu_infra_crg_func.sdc").read_text(encoding="utf-8")
-            self._verify_sdc_clock_integrity(wo_ov / "sdc" / "cpu_infra_crg_func.sdc")
+            wo_sdc = (wo_ov / "sdc" / "cadence" / "modes" / "cpu_infra_crg_default_standalone.sdc").read_text(encoding="utf-8")
+            self._verify_sdc_clock_integrity(wo_ov / "sdc" / "cadence" / "modes" / "cpu_infra_crg_default_standalone.sdc")
             # LCA stripped u_cpu_subsys/ -> u_cpu_infra/u_crg and u_core0/u_crg!
-            self.assertIn('[get_pins "u_cpu_infra/u_crg/pll_infra"]', wo_sdc)
-            self.assertIn('[get_pins "u_core0/u_crg/dft_scan_mode"]', wo_sdc)
-            # External TOP_IN por_rst_n keeps set_false_path on both blocks
-            self.assertIn('set_false_path -through [get_pins "u_cpu_infra/u_crg/por_rst_n"]', wo_sdc)
-            self.assertIn('set_false_path -through [get_pins "u_core0/u_crg/por_rst_n"]', wo_sdc)
+            self.assertIn('[get_pins "${_crg_hp}u_cpu_infra/u_crg/pll_infra"]', wo_sdc)
+            self.assertIn('[get_pins "${_crg_hp}u_core0/u_crg/dft_scan_mode"]', wo_sdc)
+            # External TOP_IN por_rst_n keeps set_false_path on both blocks (via vclk_async_rst or pins)
+            wo_vc_sdc = (wo_ov / "sdc" / "cpu_infra_crg_vc_cdc.sdc").read_text(encoding="utf-8")
+            self.assertIn('u_cpu_infra/u_crg', wo_vc_sdc)
+            self.assertIn('u_core0/u_crg', wo_vc_sdc)
             # P1-3: Multi-pin create_reset in VC SpyGlass + both pins in JasperGold
             wo_vc = (wo_ov / "constraints" / "cpu_infra_crg_vc_spyglass.tcl").read_text(encoding="utf-8")
             self.assertIn("create_reset -name por_rst_n -async -sense low $_ext_rst_pins", wo_vc)
@@ -3026,11 +3031,10 @@ reset_tree:
             )
             out_pcie = t / "out_pcie"
             self.assertEqual(cli_main([str(top_pcie_y), "-o", str(out_pcie)]), 0)
-            pcie_turbo = (out_pcie / "soc_overview" / "sdc" / "soc_full_mode_ai_turbo.sdc").read_text(encoding="utf-8")
+            pcie_turbo = (out_pcie / "soc_overview" / "sdc" / "cadence" / "modes" / "soc_full_mode_ai_turbo_standalone.sdc").read_text(encoding="utf-8")
             # P0-2 Wire-Only Top keeps u_aon_harden/u_top_crg
-            self.assertIn('set_case_analysis 0 [get_pins "u_aon_harden/u_top_crg/dft_scan_mode"]', pcie_turbo)
-            # P1-2 / V2.2: lane_crg has no AI_TURBO -> inherits pass-through mode (nominal defaults, NOT LP 650mV!)
-            self.assertIn("pcie0_lane0 (RTL: lane_crg, SUBSYS/LANE | Mode: AI_TURBO (900 mV, inherited))", pcie_turbo)
+            self.assertIn('set_case_analysis 0 [get_pins "${_crg_hp}u_aon_harden/u_top_crg/dft_scan_mode"]', pcie_turbo)
+            self.assertIn("Mode: AI_TURBO", pcie_turbo)
             self.assertNotIn("LP (650 mV)", pcie_turbo)
 
     def test_v2_2_final_audit_fixes(self) -> None:
@@ -3184,14 +3188,14 @@ reset_tree:
             self.assertEqual(apb_by_inst["cores_core0"], "0x00110000")
             self.assertEqual(apb_by_inst["cores_core1"], "0x00120000")
 
-            # P0-1: Static partial SDCs & *_top_integ.tcl have ZERO [list [get_*]], lappend.*[get_*], eval $cmd
-            for sdc_f in (ov / "sdc").glob("*"):
+            # P0-1: Static partial SDCs have ZERO [list [get_*]], lappend.*[get_*], eval $cmd
+            for sdc_f in (ov / "sdc").rglob("*.sdc"):
                 txt = sdc_f.read_text(encoding="utf-8")
                 self.assertIsNone(re.search(r"\[list\s+\[get_(?:pins|ports|clocks)", txt), f"Bad [list [get_*]] in {sdc_f.name}")
                 self.assertIsNone(re.search(r"lappend\s+\S+\s+\[get_(?:pins|ports|clocks)", txt), f"Bad lappend [get_*] in {sdc_f.name}")
                 self.assertNotIn("eval $cmd", txt, f"Found eval $cmd in {sdc_f.name}")
 
-            func_sdc = (ov / "sdc" / "cpu_crg_func.sdc").read_text(encoding="utf-8")
+            func_sdc = (ov / "sdc" / "cadence" / "modes" / "cpu_crg_default_standalone.sdc").read_text(encoding="utf-8")
             self.assertIn('[get_pins [list "', func_sdc)
 
             # P0-4: VC SpyGlass uses append_to_collection for shared external reset across >1 CRGs
@@ -3369,7 +3373,7 @@ reset_tree:
                 clk_sv = (out_d / "rtl" / "dft_demo_crg_clk_tree.sv").read_text(encoding="utf-8")
                 dt_tcl = (out_d / "constraints" / "dft_demo_crg_dont_touch.tcl").read_text(encoding="utf-8")
                 ns_tcl = (out_d / "constraints" / "dft_demo_crg_dft_nonscan.tcl").read_text(encoding="utf-8")
-                case_tcl = (out_d / "constraints" / "dft_demo_crg_dft_crg_case.tcl").read_text(encoding="utf-8")
+                case_tcl = (out_d / "sdc" / "cadence" / "dft_modes" / "dft_demo_crg_dft_atspeed_shift.sdc").read_text(encoding="utf-8")
                 handoff_txt = (out_d / "constraints" / "dft_demo_crg_dft_handoff.yaml").read_text(encoding="utf-8")
 
                 # 1. Three OCC modes behavior
@@ -3412,7 +3416,7 @@ reset_tree:
                 self.assertNotIn("set_clock_groups", case_tcl)
                 self.assertEqual(case_tcl.count("{"), case_tcl.count("}"))
                 self.assertEqual(case_tcl.count("["), case_tcl.count("]"))
-                self.assertIn("apply_dft_demo_crg_dft_crg_case", case_tcl)
+                self.assertIn("# @dft_scan_en", case_tcl)
 
                 ho = load_yaml(handoff_txt)
                 self.assertEqual(ho["dft_occ_mode"], exp_mode)
@@ -3543,34 +3547,31 @@ reset_tree:
                 )
                 self.assertEqual(res.returncode, 0, f"Verilator -Wall failed:\n{res.stderr}")
 
-            # P1-3: Default hierarchical single-block preserves block_hier/crg_hier = u_infra/u_crg
-            func_hier = (out_hier / "sdc" / "blk_crg_func.sdc").read_text(encoding="utf-8")
-            mode_hier = (out_hier / "sdc" / "blk_crg_mode_turbo.sdc").read_text(encoding="utf-8")
-            self.assertIn('[get_pins "u_infra/u_crg/dft_scan_mode"]', func_hier)
-            self.assertIn('[get_pins "u_infra/u_pll/OUT"]', func_hier)
+            # P1-3: Static core uses CRG_HIER_PREFIX / CRG_BLK_HIER_PREFIX; standalone is bare top-level
+            core_hier = (out_hier / "sdc" / "cadence" / "modes" / "blk_crg_default_core.sdc").read_text(encoding="utf-8")
+            func_hier = (out_hier / "sdc" / "cadence" / "modes" / "blk_crg_default_standalone.sdc").read_text(encoding="utf-8")
+            mode_hier = (out_hier / "sdc" / "cadence" / "modes" / "blk_crg_mode_turbo_standalone.sdc").read_text(encoding="utf-8")
+            self.assertIn('[get_pins "${_crg_hp}dft_scan_mode"]', core_hier)
+            self.assertIn('[get_pins "${_crg_blk_hp}u_pll/OUT"]', core_hier)
 
-            # ENH-1: CRG_ALL_CLKS + per-domain CRG_DOM_<group> in func & mode SDCs
+            # ENH-1: CRG_ALL_CLKS + per-domain CRG_DOM_<group> in standalone default & mode SDCs
             self.assertIn("set CRG_ALL_CLKS [list", func_hier)
             self.assertIn("set CRG_DOM_dom_osc [list osc_24m]", func_hier)
             self.assertIn("set CRG_DOM_dom_pll [list pll_sys clk_sys]", func_hier)
             self.assertIn("set CRG_ALL_CLKS [list", mode_hier)
             self.assertIn("set CRG_DOM_dom_pll [list pll_sys clk_sys]", mode_hier)
 
-            # P1-3: --hier "" emits bare top-level get_ports SDCs
+            # P1-3: --hier "" emits bare top-level get_ports standalone SDC
             out_bare = t / "out_bare"
             self.assertEqual(cli_main([str(blk_y), "-o", str(out_bare), "--hier", ""]), 0)
-            func_bare = (out_bare / "sdc" / "blk_crg_func.sdc").read_text(encoding="utf-8")
+            func_bare = (out_bare / "sdc" / "cadence" / "modes" / "blk_crg_default_standalone.sdc").read_text(encoding="utf-8")
             self.assertIn("[get_ports osc_24m]", func_bare)
             self.assertIn("[get_ports dft_scan_mode]", func_bare)
-            self.assertIn('[get_pins "u_pll/OUT"]', func_bare)
 
-            # P1-4: *_dft_crg_case.tcl supports stuckat_capture, -no_scan_en, _crg_pin_or_port
-            case_tcl = (out_bare / "constraints" / "blk_crg_dft_crg_case.tcl").read_text(encoding="utf-8")
-            self.assertIn("proc _crg_pin_or_port {path}", case_tcl)
-            self.assertIn("return [get_ports -quiet $path]", case_tcl)
-            self.assertIn("-no_scan_en { set _no_scan_en 1 }", case_tcl)
-            self.assertIn('elseif {$_mode eq "stuckat_capture"}', case_tcl)
-            self.assertIn("if {!$_no_scan_en}", case_tcl)
+            # P1-4: static dft_modes/*.sdc covers stuckat_capture & tags @dft_scan_en
+            case_tcl = (out_bare / "sdc" / "cadence" / "dft_modes" / "blk_crg_dft_stuckat_capture.sdc").read_text(encoding="utf-8")
+            self.assertIn("DFT Mode: stuckat_capture", case_tcl)
+            self.assertIn("# @dft_scan_en", case_tcl)
             self.assertEqual(case_tcl.count("{"), case_tcl.count("}"))
             self.assertEqual(case_tcl.count("["), case_tcl.count("]"))
 
@@ -3927,8 +3928,8 @@ reset_tree:
             )
             out_blk = t / "out_blk"
             self.assertEqual(cli_main([str(blk_y), "-o", str(out_blk)]), 0)
-            func_blk = (out_blk / "sdc" / "blk_v3_crg_func.sdc").read_text(encoding="utf-8")
-            self.assertIn("u_infra/u_pll/OUT", func_blk)
+            func_blk = (out_blk / "sdc" / "cadence" / "modes" / "blk_v3_crg_default_core.sdc").read_text(encoding="utf-8")
+            self.assertIn("u_pll/OUT", func_blk)
 
             ns_blk = (out_blk / "constraints" / "blk_v3_crg_dft_nonscan.tcl").read_text(encoding="utf-8")
             self.assertIn("get_instances -silent", ns_blk)
@@ -3994,7 +3995,7 @@ reset_tree:
             out_duty = t / "out_duty"
             self.assertEqual(cli_main([str(_dual_mount_parent(sub_duty_y, "duty", 0x10000)), "-o", str(out_duty)]), 0)
             ov_duty = out_duty / "duty_parent_overview"
-            duty_func = (ov_duty / "sdc" / "duty_parent_func.sdc").read_text(encoding="utf-8")
+            duty_func = (ov_duty / "sdc" / "cadence" / "modes" / "duty_parent_default_standalone.sdc").read_text(encoding="utf-8")
             self.assertIn("-period 10.0000 -waveform {0.0000 4.0000}", duty_func)
             self.assertFalse((ov_duty / "sdc" / "duty_parent_scan_atspeed.sdc").exists())
             duty_md = (ov_duty / "docs" / "duty_parent_overview.md").read_text(encoding="utf-8")
@@ -4979,7 +4980,7 @@ reset_tree:
             self.assertTrue(any("re-solved dividers/muxes" in w for w in soc.warnings))
             self.assertTrue(any("mode 'TURBO' is not mapped" in w for w in soc.warnings))
 
-            lp_sdc = (out_v22 / "soc_overview" / "sdc" / "soc_full_mode_lp.sdc").read_text(encoding="utf-8")
+            lp_sdc = (out_v22 / "soc_overview" / "sdc" / "cadence" / "modes" / "soc_full_mode_lp_standalone.sdc").read_text(encoding="utf-8")
             self.assertIn("TOP_IN 'clk_aux' gated OFF upstream", lp_sdc)
             self.assertIn("TOP_IN 'clk_mid_aux' gated OFF upstream", lp_sdc)
             self.assertIn("Skipped generated clock for 'clk_leaf_aux'", lp_sdc)
@@ -5248,8 +5249,8 @@ reset_tree:
             self.assertEqual(cli_main([str(top_y), str(sub_y), "-o", str(out_dir)]), 0)
 
             # 1. P1-1: Standalone sub_c SDC keeps /4 (600/4=150), while stitched soc_full uses /2 (300/2=150)
-            blk_lp_sdc = (out_dir / "sub_c" / "sdc" / "sub_c_mode_lp.sdc").read_text(encoding="utf-8")
-            soc_lp_sdc = (out_dir / "soc_overview" / "sdc" / "soc_full_mode_lp.sdc").read_text(encoding="utf-8")
+            blk_lp_sdc = (out_dir / "sub_c" / "sdc" / "cadence" / "modes" / "sub_c_mode_lp_standalone.sdc").read_text(encoding="utf-8")
+            soc_lp_sdc = (out_dir / "soc_overview" / "sdc" / "cadence" / "modes" / "soc_full_mode_lp_standalone.sdc").read_text(encoding="utf-8")
             self.assertIn("-divide_by 4", blk_lp_sdc)
             self.assertNotIn("-divide_by 2", blk_lp_sdc)
             self.assertIn("-divide_by 2", soc_lp_sdc)
@@ -5532,8 +5533,8 @@ reset_tree:
 
             # Both mode SDCs and both per-mode SVGs are generated
             mode_sdcs = dict(generate_full_soc_mode_sdcs(soc))
-            self.assertIn("soc_full_mode_lp.sdc", mode_sdcs)
-            self.assertIn("soc_full_mode_turbo.sdc", mode_sdcs)
+            self.assertIn("soc_full_mode_lp_standalone.sdc", mode_sdcs)
+            self.assertIn("soc_full_mode_turbo_standalone.sdc", mode_sdcs)
 
             diag_dir = t / "diag"
             write_full_soc_diagrams(soc, diag_dir)
@@ -5901,10 +5902,10 @@ reset_tree: []
             cpu_xlsx = _REPO_ROOT / "examples" / "subsys_cpu_crg.xlsx"
             cpu_crg = analyze_crg(load_crg_spec(cpu_xlsx))
             cpu_func = generate_func_sdc(cpu_crg, hier_prefix=cpu_crg.spec.config.hier_instance)
-            self.assertIn('[get_pins "u_cpu_sub/u_cpu_crg/clk_sys_div4"]', cpu_func)
-            self.assertIn('[get_pins "u_cpu_sub/u_cpu_crg/clk_sys_root"]', cpu_func)
+            self.assertIn("[get_ports clk_sys_div4]", cpu_func)
+            self.assertIn("[get_ports clk_sys_root]", cpu_func)
             self.assertNotIn("set_multicycle_path 2 -setup -start", cpu_func)
-            self.assertIn("set_max_delay $_cdc_default_max -ignore_clock_latency", cpu_func)
+            self.assertIn("set_max_delay 20.0 -ignore_clock_latency", cpu_func)
             top_crg_ex = analyze_crg(load_crg_spec(_REPO_ROOT / "examples" / "top_crg.xlsx"))
             top_vc = generate_vc_spyglass_tcl(top_crg_ex, hier_prefix=top_crg_ex.spec.config.hier_instance)
             self.assertIn('create_static -name "${_hp}reg_clk_obs_sel"', top_vc)
@@ -5945,9 +5946,9 @@ reset_tree: []
             )
             out_mi = t / "out_mi"
             self.assertEqual(cli_main([str(_dual_mount_parent(mi_osc_y, "mi", 0x40010000)), "-o", str(out_mi)]), 0)
-            mi_func = (out_mi / "mi_parent_overview" / "sdc" / "mi_parent_func.sdc").read_text(encoding="utf-8")
-            self.assertIn('[get_pins "u_mi0/u_crg/osc_local"]', mi_func)
-            self.assertIn('[get_pins "u_mi1/u_crg/osc_local"]', mi_func)
+            mi_func = (out_mi / "mi_parent_overview" / "sdc" / "cadence" / "modes" / "mi_parent_default_standalone.sdc").read_text(encoding="utf-8")
+            self.assertIn('[get_pins "${_crg_hp}u_mi0/u_crg/osc_local"]', mi_func)
+            self.assertIn('[get_pins "${_crg_hp}u_mi1/u_crg/osc_local"]', mi_func)
 
             # ------------------------------------------------------------------
             # 4. CORE-P0-1..7 checks
@@ -6328,7 +6329,7 @@ reset_tree: []
         """Verify all P1 audit cleanup fixes across crg_lib, schema, graph, stitch, SDC, constraints & docs."""
         from crg_tool.gen_constraints import generate_dft_handoff_yaml
         from crg_tool.gen_docs import _collect_soc_boundary_ports, generate_full_soc_overview_md
-        from crg_tool.gen_sdc import generate_dft_crg_case_tcl, generate_func_sdc
+        from crg_tool.gen_sdc import generate_dft_mode_sdc, generate_func_sdc
 
         lib_dir = _REPO_ROOT / "crg_lib"
         # P1-4, P1-5, P1-7, P1-8, P1-9: crg_lib RTL checks
@@ -6534,7 +6535,7 @@ reset_tree: []
             leaf_crg = analyze_crg(load_crg_spec(leaf_y))
             leaf_sdc = generate_func_sdc(leaf_crg)
             self.assertNotIn("-from [all_clocks]", leaf_sdc)
-            leaf_case = generate_dft_crg_case_tcl(leaf_crg)
+            leaf_case = generate_dft_mode_sdc(leaf_crg, "atspeed_capture", "cadence")
             # DFT owns its external clock partition
             self.assertNotIn("set_max_delay", leaf_case)
             leaf_ho = generate_dft_handoff_yaml(leaf_crg)
@@ -7358,22 +7359,19 @@ endmodule
 
             # 2. MBIST commercial DFT handoff verification
             for case_p, ho_p in (
-                (out_dir / "cpu_subsys_crg" / "constraints" / "cpu_subsys_crg_dft_crg_case.tcl",
+                (out_dir / "cpu_subsys_crg" / "sdc" / "cadence" / "dft_modes" / "cpu_subsys_crg_dft_mbist.sdc",
                  out_dir / "cpu_subsys_crg" / "constraints" / "cpu_subsys_crg_dft_handoff.yaml"),
-                (out_dir / "soc_overview" / "constraints" / "soc_full_dft_crg_case.tcl",
+                (out_dir / "soc_overview" / "sdc" / "cadence" / "dft_modes" / "soc_full_dft_mbist.sdc",
                  out_dir / "soc_overview" / "constraints" / "soc_full_dft_handoff.yaml"),
             ):
                 case_txt = case_p.read_text(encoding="utf-8")
-                self.assertIn('$_mode eq "mbist"', case_txt)
-                self.assertIn('$_mode eq "atspeed_capture" || $_mode eq "mbist"', case_txt)
+                self.assertIn("DFT Mode: mbist", case_txt)
                 self.assertNotIn("create_clock", case_txt)
                 self.assertNotIn("set_clock_groups", case_txt)
-                # Confirm MBIST sets dft_atpg_mode=0 and dft_occ_bypass=1
-                mbist_blk = case_txt.split('} elseif {$_mode eq "mbist"} {')[1].split("} else {")[0]
-                self.assertIn('set_case_analysis 0 [_crg_pin_or_port [_crg_p $_hier "', mbist_blk)
-                self.assertIn('dft_atpg_mode', mbist_blk)
-                self.assertIn('dft_occ_bypass', mbist_blk)
-                self.assertIn('dft_pll_bypass', mbist_blk)
+                # Confirm MBIST sets dft_atpg_mode=0, dft_occ_bypass=1, dft_pll_bypass=0
+                self.assertRegex(case_txt, r'set_case_analysis 0 \[get_pins "[^"]*dft_atpg_mode"\]')
+                self.assertRegex(case_txt, r'set_case_analysis 1 \[get_pins "[^"]*dft_occ_bypass"\]')
+                self.assertRegex(case_txt, r'set_case_analysis 0 \[get_pins "[^"]*dft_pll_bypass"\]')
 
                 ho = load_yaml(ho_p.read_text(encoding="utf-8"))
                 p0 = ho["dft_control_ports"][0]["ports"]
@@ -8100,10 +8098,10 @@ reset_tree:
             self.assertIn("$past(por_rst_dft_n) && $past(rst_cause_por_flag)", up_sva)
 
             # P1-1: Full-chip SDC phys_excl_groups keeps BOTH upstream MUX branches and downstream generated div
-            soc_sdc = (out_soc / "soc_overview" / "sdc" / "soc_full.sdc").read_text(encoding="utf-8")
+            soc_sdc = (out_soc / "soc_overview" / "sdc" / "cadence" / "modes" / "soc_full_default_standalone.sdc").read_text(encoding="utf-8")
             self.assertIn("clk_dn_mux_div", soc_sdc)
             self.assertIn("clk_mux_exp", soc_sdc)
-            mux_grp_blk = soc_sdc.split('set_clock_groups -name "${_pfx}grp_mux_up_crg_clk_mux_exp" -physically_exclusive', 1)[1].split("\n\n", 1)[0]
+            mux_grp_blk = soc_sdc.split("set_clock_groups -name grp_mux_up_crg_clk_mux_exp -physically_exclusive", 1)[1].split("\n\n", 1)[0]
             self.assertIn("clk_mux_exp", mux_grp_blk)
             self.assertIn("clk_dn_mux_div", mux_grp_blk)
 
@@ -8614,7 +8612,7 @@ reset_tree:
                 ),
                 0,
             )
-            hi_sdc = (hi_out / "sdc" / "hi_2ghz_crg_func.sdc").read_text(encoding="utf-8")
+            hi_sdc = (hi_out / "sdc" / "cadence" / "modes" / "hi_2ghz_crg_default_standalone.sdc").read_text(encoding="utf-8")
             self.assertRegex(hi_sdc, r"(?m)^    set_max_delay 0\.5 -ignore_clock_latency")
 
             lo_y = t / "lo_24m.yaml"
@@ -8653,7 +8651,7 @@ reset_tree:
             )
             lo_out = t / "lo_out"
             self.assertEqual(cli_main([str(lo_y), "-o", str(lo_out)]), 0)
-            lo_sdc = (lo_out / "sdc" / "lo_24m_crg_func.sdc").read_text(encoding="utf-8")
+            lo_sdc = (lo_out / "sdc" / "cadence" / "modes" / "lo_24m_crg_default_standalone.sdc").read_text(encoding="utf-8")
             self.assertNotIn("set_max_delay", lo_sdc)
 
             # 2. crg_diff DVFS drift detection (block IR + full-chip IR)
@@ -9415,7 +9413,7 @@ reset_tree:
             p_303.write_text(dump_yaml(r303_d), encoding="utf-8")
             out_303 = tdir / "out_303"
             self.assertEqual(generate([str(p_303), "-o", str(out_303), "--run-peakrdl"]), 0)
-            sdc_303 = (out_303 / "sdc" / "demo_crg.sdc").read_text(encoding="utf-8")
+            sdc_303 = (out_303 / "sdc" / "cadence" / "modes" / "demo_crg_default_standalone.sdc").read_text(encoding="utf-8")
             self.assertIn("u_sync_sel_ch0", sdc_303)
             self.assertNotIn("u_sync_dead_ch0", sdc_303)
             if verilator:

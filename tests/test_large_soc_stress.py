@@ -584,22 +584,21 @@ class TestLargeSocStressAndYamlWorkflow(unittest.TestCase):
             for script in scripts:
                 self.assertNotIn("sync_enabler", script.read_text(), script)
             self.assertEqual(len(list(portable.rglob("*_sdc_manifest.yaml"))), 8)
-            portable_sdc = portable / "soc_overview/sdc/soc_full.sdc"
-            view = portable_sdc.read_text()
-            self.assertLess(len(view.splitlines()), 10000)
-            self.assertEqual(view.count("set_clock_groups -asynchronous -allow_paths"), 1)
-            self.assertEqual(view.count("set_max_delay "), 3)
-            self.assertNotIn("-to $_sync_cell", view)
+            manifest = load_yaml((portable / "soc_overview/sdc/soc_full_sdc_manifest.yaml").read_text())
+            self.assertEqual(manifest["schema_version"], "1.2")
+            cad_def = (portable / "soc_overview/sdc/cadence/modes/soc_full_default_standalone.sdc").read_text()
+            self.assertNotIn("-to $_sync_cell", cad_def)
+            self.assertIn("set_clock_groups -asynchronous -allow_paths", cad_def)
+            self.assertNotIn("proc ", cad_def)
             modes = load_yaml((portable / "soc_overview/docs/soc_full_ir.yaml").read_text())["mode_map"]
             self.assertEqual(sum(len(m) for m in modes.values()), 24)
             try:
                 import tkinter
             except ImportError:
-                print("[SKIP] Tcl unavailable. Skipping portable SDC evaluation only.")
+                print("[SKIP] Tcl unavailable. Skipping static SDC evaluation only.")
             else:
-                def evaluate(script, mode):
+                def evaluate(script):
                     tcl = tkinter.Tcl()
-                    tcl.setvar("CRG_MODE", mode)
                     tcl.eval("""
                         foreach cmd {get_ports get_clocks get_cells} {
                             proc $cmd {args} {return [lindex $args end]}
@@ -646,17 +645,18 @@ class TestLargeSocStressAndYamlWorkflow(unittest.TestCase):
                     return periods, generated, pairs, bounds
 
                 for mode in ["", *modes]:
-                    suffix = "mode_" + mode.lower() if mode else "func"
-                    legacy = (out_dir / f"soc_overview/sdc/soc_full_{suffix}.sdc").read_text()
-                    periods, clocks, pairs, bounds = evaluate(view, mode)
-                    roots, expected, async_pairs, delays = evaluate(legacy, mode)
-                    self.assertTrue(clocks and pairs and bounds, suffix)
-                    self.assertEqual(clocks, expected, suffix)
-                    self.assertEqual(pairs, async_pairs, suffix)
+                    tag = "mode_" + mode.lower() if mode else "default"
+                    cad = (portable / f"soc_overview/sdc/cadence/modes/soc_full_{tag}_standalone.sdc").read_text()
+                    syn = (portable / f"soc_overview/sdc/synopsys/modes/soc_full_{tag}_standalone.sdc").read_text()
+                    periods, clocks, pairs, bounds = evaluate(cad)
+                    roots, expected, async_pairs, delays = evaluate(syn)
+                    self.assertTrue(clocks and pairs and bounds, tag)
+                    self.assertEqual(clocks, expected, tag)
+                    self.assertEqual(pairs, async_pairs, tag)
                     for actual, reference in ((periods, roots), (bounds, delays)):
-                        self.assertEqual(actual.keys(), reference.keys(), suffix)
+                        self.assertEqual(actual.keys(), reference.keys(), tag)
                         for key, val in reference.items():
-                            self.assertAlmostEqual(actual[key], val, delta=1e-4, msg=suffix)
+                            self.assertAlmostEqual(actual[key], val, delta=1e-4, msg=tag)
 
             # 1. Verify full-chip YAML IR (NO JSON snapshot!)
             ov_dir = out_dir / "soc_overview"
@@ -713,52 +713,44 @@ class TestLargeSocStressAndYamlWorkflow(unittest.TestCase):
             self.assertIn("Operating Modes & Frequency Matrix", cpu_spec)
             self.assertIn("`pll_cpu`=2400 MHz", cpu_spec)
 
-            # 5. Verify Pure Standard SDC 2.2 across 12 CRG instances (7 unique RTL modules, ZERO crg_sdc_utils.tcl!)
-            func_sdc = (ov_dir / "sdc" / "soc_full_func.sdc").read_text(encoding="utf-8")
+            # 5. Verify Static 3-Dialect SDC 2.2 across 12 CRG instances (7 unique RTL modules, ZERO crg_sdc_utils.tcl!)
+            func_sdc = (ov_dir / "sdc/cadence/modes/soc_full_default_standalone.sdc").read_text(encoding="utf-8")
             self.assertFalse((ov_dir / "sdc" / "crg_sdc_utils.tcl").exists())
             self.assertFalse((ov_dir / "sdc" / "clk_name_map.tcl").exists())
-            self.assertIn("(12 CRG instance(s), scope=soc_full)", func_sdc)
             self.assertFalse((ov_dir / "sdc" / "soc_full_top_integ.tcl").exists())
-            self.assertNotIn("CRG_HIER_", func_sdc)
             self.assertIn("set CRG_ALL_CLKS [list ", func_sdc)
             for k in range(4):
                 self.assertIn(f'create_clock -name cpu_cls{k}_crg_pll_cpu ', func_sdc)
-                self.assertIn(f'[get_pins "u_cpu_cls{k}/u_crg/pll_cpu"]', func_sdc)
-            # Topological order: media_isp_crg MUST appear before isp_leaf_crg!
-            self.assertLess(func_sdc.index("CRG Instance: media_isp_crg"), func_sdc.index("CRG Instance: isp_leaf_crg"))
+                self.assertIn(f'[get_pins "${{_crg_hp}}u_cpu_cls{k}/u_crg/pll_cpu"]', func_sdc)
             total_block_clks = len(re.findall(r"\bcreate_(?:generated_)?clock\b", func_sdc))
             self.assertGreaterEqual(total_block_clks, 70)
             # 8 unique block MMMC Mode SDCs (4 CPU + 4 NPU) + 5 full-chip union MMMC Mode SDCs (lp, mid, eco, nom, turbo)!
-            cpu_modes = list((out_dir / "cpu_cluster_crg" / "sdc").glob("*_mode_*.sdc"))
-            npu_modes = list((out_dir / "npu_core_crg" / "sdc").glob("*_mode_*.sdc"))
+            cpu_modes = list((out_dir / "cpu_cluster_crg/sdc/cadence/modes").glob("*_mode_*_standalone.sdc"))
+            npu_modes = list((out_dir / "npu_core_crg/sdc/cadence/modes").glob("*_mode_*_standalone.sdc"))
             self.assertEqual(len(cpu_modes), 4)
             self.assertEqual(len(npu_modes), 4)
-            full_modes = sorted(p.name for p in (ov_dir / "sdc").glob("soc_full_mode_*.sdc"))
+            full_modes = sorted(p.name for p in (ov_dir / "sdc/cadence/modes").glob("soc_full_mode_*_standalone.sdc"))
             self.assertEqual(
                 full_modes,
                 [
-                    "soc_full_mode_eco.sdc",
-                    "soc_full_mode_lp.sdc",
-                    "soc_full_mode_mid.sdc",
-                    "soc_full_mode_nom.sdc",
-                    "soc_full_mode_turbo.sdc",
+                    "soc_full_mode_eco_standalone.sdc",
+                    "soc_full_mode_lp_standalone.sdc",
+                    "soc_full_mode_mid_standalone.sdc",
+                    "soc_full_mode_nom_standalone.sdc",
+                    "soc_full_mode_turbo_standalone.sdc",
                 ],
             )
-            full_nom = (ov_dir / "sdc" / "soc_full_mode_nom.sdc").read_text(encoding="utf-8")
+            full_nom = (ov_dir / "sdc/cadence/modes/soc_full_mode_nom_standalone.sdc").read_text(encoding="utf-8")
             for k in range(4):
                 self.assertIn(f"create_clock -name cpu_cls{k}_crg_pll_cpu -period 0.4167 -waveform {{0.0000 0.2084}}", full_nom)
             for k in range(2):
                 self.assertIn(f"create_clock -name npu{k}_crg_pll_npu -period 0.6250 -waveform {{0.0000 0.3125}}", full_nom)
-            full_eco = (ov_dir / "sdc" / "soc_full_mode_eco.sdc").read_text(encoding="utf-8")
-            self.assertIn("CRG Instance: npu0_crg (RTL: npu_core_crg, SUBSYS/NPU | Mode: ECO (720 mV))", full_eco)
-            self.assertIn("CRG Instance: cpu_cls0_crg (RTL: cpu_cluster_crg, SUBSYS/CPU | Mode: nominal (default))", full_eco)
-
             # Strict standard SDC/Tcl lexical audit across EVERY generated SDC/Tcl file
             for p in list(out_dir.rglob("*.sdc")) + list(out_dir.rglob("*.tcl")):
                 code = "\n".join(ln for ln in p.read_text(encoding="utf-8").splitlines() if not ln.lstrip().startswith("#"))
                 self.assertEqual(code.count("{"), code.count("}"), f"Unbalanced braces in {p}")
                 self.assertEqual(code.count("["), code.count("]"), f"Unbalanced brackets in {p}")
-                self.assertNotIn("{*}", code.replace("{*}$_async_args", ""), p)
+                self.assertNotIn("{*}", code, p)
                 if p.suffix == ".sdc":
                     for bad in ("eval ", "uplevel ", "get_attribute"):
                         self.assertNotIn(bad, code, f"Non-standard '{bad}' in {p}")

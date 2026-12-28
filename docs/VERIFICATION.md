@@ -20,7 +20,7 @@ python tools/verify_artifacts.py output/check
 - 对照 RDL、IR、Markdown 和时钟图内嵌的 `META.$csr`，核对地址、原子写别名、位段与复位值。硬件直驱的只读字段没有存储单元，RDL 注释记录外部初值。
 - 对照 RTL、IR 和 Markdown 的端口方向与宽度。绑定展开检查连接和位宽。仿真器宏屏蔽的并发断言不在此项检查范围内。
 - 校验器优先使用无窗口的 `tkinter.Tcl()`，缺少该模块时自动调用 `tclsh`。两者均不可用时停止检查。每次求值都用 `interp create -safe` 创建独立的 Tcl 子解释器，结束后销毁。脚本不能执行外部命令、读写文件或加载其他脚本。
-- 便携 SDC 分别运行独立默认模式、独立各工作模式和集成默认模式。集成时仅为外部输入预注册上层时钟与周期，优先读取 SDC 清单，未生成清单时从 IR 推导。分文件 SDC 逐份执行。块级 CDC 覆盖裸端口和挂载分支，总览 CDC 覆盖默认和外层挂载分支。
+- 校验器核对 `<scope>_sdc_manifest.yaml`（Schema v1.2）列出的 `synopsys` / `cadence` / `vivado` 三套静态方言目录：逐一在安全 Tcl 沙箱中执行各 Mode 的 `*_core.sdc`（含 `CRG_HIER_PREFIX` / `CRG_BLK_HIER_PREFIX` 注入与剥离 `# @crg_preamble_begin`~`# @crg_preamble_end` 字面替换两种模式）、`*_standalone.sdc`、5 个纯静态 `dft_modes/*.sdc`（断言零建钟/零时钟组且含 `# @dft_scan_en`）以及 `*_vc_cdc.sdc`；并逐 Mode 断言 Manifest `domains` 并集与 `*_core.sdc` 实际建钟集合 1:1 一致。
 - 每个场景分别核对对象查询、建钟目标、主时钟、时钟组和外部宏引脚归属。CDC 还核对默认层次及 IR 声明的根时钟与派生时钟。未定义变量、语法错误、对象解析失败和 `CRG warning:` 都会阻断校验。一个场景的结果不能补足其他场景的缺失。
 - 用 `--external-pins pins.txt` 提供已确认的宏引脚，每行一个路径，空行和以 `#` 开头的行忽略。清单必须覆盖块与总览各自作用域内的声明。省略清单时，校验器仍核对 IR 中的绑定，并列出待集成确认的外部引脚。
 - 非 SDC 约束脚本按文件静态核对必需入口、`read_sdc` 目标、默认层次、CTS 分组及成员。启用层次展开时还核对网表路径，生成块支持点号和斜杠。`--tool none` 仍执行 SDC、端口、宏归属与脚本完整性检查，但不解析内部网表路径。

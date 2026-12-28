@@ -228,12 +228,15 @@ reset_tree: []
         pin = "u_top_pll/OUT"
         out = build(pin)
         verify(out, external_pins={pin})
-        for suffix, prefix in (("", "${_blk}"), ("_vc_cdc", "${_cdc_blk}")):
-            path = out / f"cpu_subsys_crg/sdc/cpu_subsys_crg{suffix}.sdc"
+        for rel, prefix in (
+            ("cadence/modes/cpu_subsys_crg_default_core.sdc", "${_crg_blk_hp}"),
+            ("cpu_subsys_crg_vc_cdc.sdc", "${_cdc_blk}"),
+        ):
+            path = out / f"cpu_subsys_crg/sdc/{rel}"
             with self.change(path, prefix + pin, prefix + "u_top_pll/TYPO"), self.assertRaisesRegex(ValueError, "TYPO"):
                 verify(out, external_pins={pin})
-        func = out / "cpu_subsys_crg/sdc/cpu_subsys_crg.sdc"
-        with self.change(func, "${_blk}", "${unknown}"), self.assertRaisesRegex(ValueError, "unknown.*no such variable"):
+        func = out / "cpu_subsys_crg/sdc/cadence/modes/cpu_subsys_crg_default_core.sdc"
+        with self.change(func, "${_crg_blk_hp}", "${unknown}"), self.assertRaisesRegex(ValueError, "unknown.*no such variable"):
             verify(out, external_pins={pin})
         alias = build("board_sys_clk")
         for suffix in ("", "_overview"):
@@ -243,10 +246,10 @@ reset_tree: []
         ir = load_yaml((old / "cpu_subsys_crg/docs/cpu_subsys_crg_ir.yaml").read_text())
         self.assertEqual(ir["provenance"]["applied_block_hier"], "u_wrap/u_cpu")
         self.assertNotIn("applied_block_hier", ir["config"])
-        pins = {"u_wrap/u_cpu/" + pin, "u_cpu/" + pin}
+        pins = {pin, "u_cpu/" + pin}
         verify(old, external_pins=pins)
         for missing in pins:
             with self.assertRaisesRegex(ValueError, "external_source_pins"):
                 verify(old, external_pins=pins - {missing})
-        with self.change(old / "cpu_subsys_crg/sdc/cpu_subsys_crg_func.sdc", pin), self.assertRaisesRegex(ValueError, "TYPO"):
+        with self.change(old / "cpu_subsys_crg/sdc/cadence/modes/cpu_subsys_crg_default_core.sdc", pin), self.assertRaisesRegex(ValueError, "TYPO"):
             verify(old, external_pins=pins)

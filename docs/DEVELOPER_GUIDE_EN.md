@@ -26,7 +26,7 @@
 │       ├── gen_rdl.py             # CSR IR adapter delegating SystemRDL 2.0 & in-process PeakRDL exports to soc_csr_gen
 │       ├── gen_rtl.py             # SystemVerilog-2012 RTL generator (clk_tree / rst_tree / top / filelist + collect_top_ports SSOT)
 │       ├── script_io.py           # Unified script header writer (SOURCE_DATE_EPOCH, Spec-SHA256 provenance, write_script)
-│       ├── gen_sdc.py             # SDC 2.2 portable constraints, v1.1 YAML manifest, DFT case Tcl, legacy split SDC
+│       ├── gen_sdc.py             # Static 3-dialect SDC/XDC, v1.2 YAML manifest, static DFT mode SDCs, structural CDC SDC
 │       ├── gen_constraints.py     # Synthesis/PnR (dont_touch), CTS (cts_innovus), CDC/RDC, DFT scan exclusions, DFT/UPF Handoff YAML
 │       ├── gen_sva.py             # Zero-intrusive explicit-port SVA & coverage generator (dv/<mod>_sva.sv & <mod>_sva.f, +define+CRG_SVA_AUTO_BIND)
 │       ├── gen_diagram.py         # Zero-CDN interactive HTML+SVG, pure SVG & editable XML (.drawio) schematic generators
@@ -131,9 +131,8 @@ By default (no macros defined), `crg_lib` uses synthesizable behavioral SystemVe
 * **Cross-CRG DRC**: Add to `stitch_soc_crgs()` in `soc_stitch.py`.
 
 ### 5.3 Modifying STA / CDC / DFT Constraints
-* `_portable_view()` resolves clocks and manifest data together. `_cell_delays()` uses `d_async` and first-stage cells.
-* Use `--legacy-sdc` for split-file regression.
-* **6-Mode DFT (incl. MBIST)**: Keep `gen_sdc.py` (`generate_dft_crg_case_tcl`), `gen_constraints.py` (`generate_dft_handoff_yaml`), and `gen_docs.py` (`DFT 6-Mode Pin Truth Table`) aligned.
+* `_solve_view()` solves clock lineages, domain relations, and snapshots once; `_render_core_sdc()` / `_render_standalone_sdc()` emit static 3-dialect SDCs from `_DIALECT_SPEC`; `_cell_delays()` traces `d_async` and first-stage cells.
+* **6-Mode DFT (incl. MBIST)**: Keep `gen_sdc.py` (`generate_dft_mode_sdc` for 5 static `dft_modes/*.sdc`), `gen_constraints.py` (`generate_dft_handoff_yaml`), and `gen_docs.py` (`DFT 6-Mode Pin Truth Table`) aligned.
 * **Backend/CDC/DFT Scripts**: Edit `gen_constraints.py`, always prefixing paths with `$_hp` (`[_crg_hp <crg_id>]`) so standalone and stitched flows stay identical.
 
 ---

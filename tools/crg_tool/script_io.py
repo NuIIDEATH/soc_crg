@@ -51,9 +51,15 @@ def provenance_context(spec_sha256: str) -> Iterator[None]:
         _SPEC_SHA_STACK.pop()
 
 
-def write_script(path: Path, body: str, *, spec_sha256: str = "") -> None:
+def write_script(path: Path, body: str, *, spec_sha256: str = "", dialect: str = "") -> None:
     name = path.name
     prefix = "#"
+    eff_dialect = dialect.lower().strip()
+    if not eff_dialect and path.suffix == ".sdc":
+        for d in ("synopsys", "cadence", "vivado"):
+            if d in path.parts:
+                eff_dialect = d
+                break
     if path.suffix == ".sh":
         tool, command = "Bash 4+, PeakRDL >=1.1", f"bash {name}"
     elif path.suffix == ".f":
@@ -66,7 +72,14 @@ def write_script(path: Path, body: str, *, spec_sha256: str = "") -> None:
     elif name.endswith(("_vc_spyglass.tcl", "_vc_cdc.tcl")):
         tool, command = "VC SpyGlass CDC W-2024.09 / RDC U-2023.03", f"source [file join $CRG_CONSTRAINT_DIR {name}]  (after elaborate)"
     elif path.suffix == ".sdc":
-        tool, command = "Timing constraints (SDC 2.2)", f"read_sdc [file join $CRG_SDC_DIR {name}]"
+        if eff_dialect == "vivado":
+            tool, command = "Vivado XDC", f"read_xdc -unmanaged {name}"
+        elif eff_dialect == "synopsys":
+            tool, command = "Synopsys PrimeTime / DC / FC / ICC2 (SDC 2.2)", f"read_sdc {name}"
+        elif eff_dialect == "cadence":
+            tool, command = "Cadence Genus / Innovus / Tempus (SDC 2.2)", f"read_sdc {name}"
+        else:
+            tool, command = "Timing constraints (SDC 2.2)", f"read_sdc [file join $CRG_SDC_DIR {name}]"
     elif name.endswith("_cts_innovus.tcl"):
         tool, command = "CTS Tcl", f"source [file join $CRG_CONSTRAINT_DIR {name}]"
     elif name.endswith("_jaspergold_cdc.tcl"):

@@ -25,7 +25,7 @@ from .script_io import (
     provenance_context,
     write_script,
 )
-from .gen_sdc import _SdcLineage, _compute_sdc_lineages, _generate_full_soc_func_or_mode, generate_dft_crg_case_tcl
+from .gen_sdc import _SdcLineage, _compute_sdc_lineages, _generate_full_soc_func_or_mode
 from .graph import AnalyzedCrg
 from .soc_stitch import StitchedSoc
 from .yaml_io import dump_yaml
@@ -1460,6 +1460,8 @@ def write_constraint_files(crg: AnalyzedCrg, out_dir: Path, hier_prefix: str = "
     p_jg = out_dir / f"{mod}_jaspergold_cdc.tcl"
     p_ns = out_dir / f"{mod}_dft_nonscan.tcl"
     p_dc = out_dir / f"{mod}_dft_crg_case.tcl"
+    if p_dc.is_file() and p_dc.read_bytes().startswith(b"# soc_crg "):
+        p_dc.unlink()
     p_dh = out_dir / f"{mod}_dft_handoff.yaml"
 
     sha = get_active_spec_sha256() or compute_spec_sha256(crg.spec.source_file)
@@ -1468,12 +1470,11 @@ def write_constraint_files(crg: AnalyzedCrg, out_dir: Path, hier_prefix: str = "
         p_cdc = _write_crossing_scripts(p_vc, generate_vc_spyglass_tcl(crg, hier_prefix=hier_prefix))
         write_script(p_jg, generate_jaspergold_cdc_tcl(crg, hier_prefix=hier_prefix))
         write_script(p_ns, generate_dft_nonscan_tcl(crg, hier_prefix=hier_prefix))
-        write_script(p_dc, generate_dft_crg_case_tcl(crg, hier_prefix=hier_prefix))
         p_dh.write_text(generate_dft_handoff_yaml(crg, hier_prefix=hier_prefix), encoding="utf-8")
 
         defaults = [(crg.spec.config.crg_id, hier_prefix.strip("/"))]
         return [
-            p_dt, p_vc, p_cdc, p_jg, p_ns, p_dc, p_dh,
+            p_dt, p_vc, p_cdc, p_jg, p_ns, p_dh,
             _write_cts(out_dir, mod, [crg], defaults),
             *_write_jg_waivers(out_dir, mod, [crg], defaults),
             _write_vc_waivers(out_dir, mod, [crg], defaults),
@@ -1626,6 +1627,8 @@ def write_full_soc_constraints(soc: StitchedSoc, out_dir: Path) -> list[Path]:
     p_jg = out_dir / f"{pfx}_jaspergold_cdc.tcl"
     p_ns = out_dir / f"{pfx}_dft_nonscan.tcl"
     p_dc = out_dir / f"{pfx}_dft_crg_case.tcl"
+    if p_dc.is_file() and p_dc.read_bytes().startswith(b"# soc_crg "):
+        p_dc.unlink()
     p_dh = out_dir / f"{pfx}_dft_handoff.yaml"
     p_upf = out_dir / f"{pfx}_upf_handoff.yaml"
 
@@ -1635,11 +1638,10 @@ def write_full_soc_constraints(soc: StitchedSoc, out_dir: Path) -> list[Path]:
         p_cdc = _write_crossing_scripts(p_vc, "\n".join(vc_parts) + "\n")
         write_script(p_jg, jg_script)
         write_script(p_ns, generate_dft_nonscan_tcl(soc))
-        write_script(p_dc, generate_dft_crg_case_tcl(soc))
         p_dh.write_text(generate_dft_handoff_yaml(soc), encoding="utf-8")
         p_upf.write_text(generate_upf_handoff_yaml(soc), encoding="utf-8")
         return [
-            p_dt, p_vc, p_cdc, p_jg, p_ns, p_dc, p_dh, p_upf,
+            p_dt, p_vc, p_cdc, p_jg, p_ns, p_dh, p_upf,
             _write_cts(out_dir, pfx, soc.crgs, mod_defaults, is_stitched=True),
             *_write_jg_waivers(out_dir, pfx, soc.crgs, mod_defaults),
             _write_vc_waivers(out_dir, pfx, soc.crgs, mod_defaults),

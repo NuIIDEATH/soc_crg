@@ -12,7 +12,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
 from crg_gen import main
-from crg_tool.gen_sdc import _SYNC_INPUTS
 from crg_tool.yaml_io import dump_yaml, load_yaml
 from verify_artifacts import PathMatcher, _TclSdcRunner, verify
 
@@ -34,9 +33,12 @@ class TestSandbox(unittest.TestCase):
             out = Path(tmp)
             self.assertEqual(main([str(ROOT / "examples/subsys_cpu_crg.xlsx"),
                                    "--cdc-target-flow", "fpga", "--run-peakrdl", "-o", tmp]), 0)
-            sdc = (out / "sdc/cpu_subsys_crg.sdc").read_text()
+            sdc = (out / "sdc/vivado/modes/cpu_subsys_crg_default_standalone.sdc").read_text()
             self.assertIn("read_xdc -unmanaged", sdc)
-            self.assertNotIn("set_clock_sense -stop_propagation", sdc)
+            self.assertNotIn("set_clock_sense", sdc)
+            self.assertNotIn("set_sense", sdc)
+            self.assertIn("DIRECTION == IN && !IS_CLOCK", sdc)
+            self.assertIn("-datapath_only", sdc)
             self.assertNotIn("sync_enabler", (out / "constraints/cpu_subsys_crg_jaspergold_cdc.tcl").read_text())
             self.assertGreater(verify(out)[0], 0)
 
@@ -66,20 +68,25 @@ class TestSandbox(unittest.TestCase):
 
     def test_sync_input_collection(self):
         for matcher in (PathMatcher({"sync", "sync/d_async"}), None):
-            script = _SYNC_INPUTS + """
-                create_clock -name c -period 2 [get_ports a]
-                set cells [get_cells -quiet sync]
-                set pins [_crg_sync_in_pins $cells]
-                if {$pins ne "pin:sync/D"} {error "unexpected endpoint"}
-                set_max_delay 1 -ignore_clock_latency -from [get_clocks c] -through [get_pins sync/d_async] -to $pins
-                foreach bad {{} sync cell:unknown} {
-                    if {[llength [get_pins -quiet -of_objects $bad -filter {direction==in}]]} {error "invalid owner"}
-                }
-            """
-            _TclSdcRunner(matcher, {"a"}, set(), set()).run(script, {}, ())
-            for bad in ("get_pins -of_objects sync", "set_max_delay 1 -through [get_pins sync/d_async] -to $cells"):
-                with self.assertRaises(ValueError):
-                    _TclSdcRunner(matcher, {"a"}, set(), set()).run(script + bad, {}, ())
+            for filt in (
+                "pin_direction == in && is_clock_pin == false",
+                "direction == in && is_clock == false",
+                "DIRECTION == IN && !IS_CLOCK",
+            ):
+                script = f"""
+                    create_clock -name c -period 2 [get_ports a]
+                    set cells [get_cells -quiet sync]
+                    set pins [get_pins -quiet -of_objects $cells -filter "{filt}"]
+                    if {{$pins ne "pin:sync/D"}} {{error "unexpected endpoint"}}
+                    set_max_delay 1 -ignore_clock_latency -from [get_clocks c] -through [get_pins sync/d_async] -to $pins
+                    foreach bad {{{{}} sync cell:unknown}} {{
+                        if {{[llength [get_pins -quiet -of_objects $bad -filter "{filt}"]]}} {{error "invalid owner"}}
+                    }}
+                """
+                _TclSdcRunner(matcher, {"a"}, set(), set()).run(script, {}, ())
+                for bad in ("get_pins -of_objects sync", "set_max_delay 1 -through [get_pins sync/d_async] -to $cells"):
+                    with self.assertRaises(ValueError):
+                        _TclSdcRunner(matcher, {"a"}, set(), set()).run(script + bad, {}, ())
 
     def test_no_backend(self):
         with patch.dict(sys.modules, tkinter=None), patch("shutil.which", return_value=None):
@@ -153,13 +160,12 @@ reset_tree: []
             path.write_text(text)
 
     def test_full_branch_isolation(self):
-        path = self.full / "soc_overview/sdc/soc_full.sdc"
-        self.assertFalse(path.with_name("soc_full_sdc_manifest.yaml").exists())
+        core_def = self.full / "soc_overview/sdc/cadence/modes/soc_full_default_core.sdc"
+        core_lp = self.full / "soc_overview/sdc/cadence/modes/soc_full_mode_lp_core.sdc"
+        self.assertFalse((self.full / "soc_overview/sdc/soc_full_sdc_manifest.yaml").exists())
         self.assertEqual(verify(self.full, tool="none"), (4, 0))
-        text = path.read_text()
-        lp = '} elseif {[string equal -nocase $_mode "LP"]} {'
-        with self.changed(path, text.replace(lp, lp + '\nget_pins $missing_in_lp', 1)):
-            with self.assertRaisesRegex(ValueError, r"\[LP\].*missing_in_lp"):
+        with self.changed(core_lp, core_lp.read_text() + "\nget_pins $missing_in_lp\n"):
+            with self.assertRaisesRegex(ValueError, r"mode_lp.*missing_in_lp"):
                 verify(self.full, tool="none")
         # Older releases may have neither a manifest nor embedded input records.
         ir_path = self.full / "soc_overview/docs/soc_full_ir.yaml"
@@ -167,13 +173,13 @@ reset_tree: []
         ir.pop("sdc_clock_inputs")
         with self.changed(ir_path, dump_yaml(ir)):
             self.assertEqual(verify(self.full, tool="none"), (4, 0))
+        text = core_def.read_text()
         old = "u_cpu_sub/u_cluster1/u_pll/OUT"
         new = "u_cpu_sub/u_cluster1/u_cpu_crg/pll_cpu"
-        for prefix in ('"', '"${_hier}'):
-            with self.changed(path, text.replace(prefix + old, prefix + new, 1)):
-                with self.assertRaisesRegex(ValueError, "macro pin"):
-                    verify(self.full, tool="none")
-        with self.changed(path, "\n".join(l for l in text.splitlines() if old not in l)):
+        with self.changed(core_def, text.replace("${_crg_hp}" + old, "${_crg_hp}" + new, 1)):
+            with self.assertRaisesRegex(ValueError, "macro pin"):
+                verify(self.full, tool="none")
+        with self.changed(core_def, "\n".join(l for l in text.splitlines() if old not in l)):
             with self.assertRaises(ValueError):
                 verify(self.full, tool="none")
 
@@ -191,8 +197,8 @@ reset_tree: []
             with self.subTest(old=old), self.changed(path, text.replace(old, new)):
                 with self.assertRaises(ValueError):
                     verify(self.partial, tool="none", external_pins=pins)
-        func = path.with_name("cpu_subsys_crg.sdc")
-        with self.changed(func, func.read_text().replace("${_blk}u_top_pll/OUT", "${_hier}clk_sys_root")):
+        func = self.partial / "cpu_subsys_crg/sdc/cadence/modes/cpu_subsys_crg_default_core.sdc"
+        with self.changed(func, func.read_text().replace("${_crg_blk_hp}u_top_pll/OUT", "${_crg_hp}clk_sys_root")):
             with self.assertRaisesRegex(ValueError, "macro pin"):
                 verify(self.partial, tool="none", external_pins=pins)
 
@@ -204,7 +210,7 @@ reset_tree: []
                 verify(self.full, tool="none")
 
     def test_safe_interpreter(self):
-        func = self.tiny / "sdc/tiny.sdc"
+        func = self.tiny / "sdc/cadence/modes/tiny_default_core.sdc"
         self.assertEqual(verify(self.tiny, tool="none"), (1, 0))
         victim = self.base / "must-not-exist"
         for injected in ("exec echo pwned", f"open {{{victim}}} w", "set value $bad_src"):

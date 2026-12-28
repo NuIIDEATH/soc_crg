@@ -101,7 +101,7 @@ def invoke(args, expected=0):
 def evaluate(directory, fpga):
     import tkinter
     for path in directory.rglob("*"):
-        if path.suffix!=".sdc" and not path.name.endswith(("_dont_touch.tcl","_dft_crg_case.tcl",
+        if path.suffix!=".sdc" and not path.name.endswith(("_dont_touch.tcl",
                                                        "_vc_spyglass.tcl","_jaspergold_cdc.tcl")):
             continue
         t = tkinter.Tcl()
@@ -119,7 +119,9 @@ def evaluate(directory, fpga):
                 set_rdc_define_assertion_sequence set_rdc_synchronizer config_rtlds check_cdc
                 set_dont_touch set_ungroup set_boundary_optimization} {proc $cmd {args} {}}
         """)
-        if fpga and not path.name.endswith(("_vc_cdc.sdc","_vc_spyglass.tcl","_jaspergold_cdc.tcl")):
+        is_vivado_sdc = "vivado" in path.parts
+        is_asic_sdc = "synopsys" in path.parts or "cadence" in path.parts
+        if (is_vivado_sdc or (fpga and not is_asic_sdc)) and not path.name.endswith(("_vc_cdc.sdc","_vc_spyglass.tcl","_jaspergold_cdc.tcl")):
             t.eval("proc set_property {args} {}")
         else:
             t.eval("""
@@ -130,9 +132,6 @@ def evaluate(directory, fpga):
             """)
         try:
             t.call("source",str(path))
-            for proc in t.splitlist(t.eval("info procs apply_*_dft_crg_case")):
-                for mode in ("stuckat_shift","stuckat_capture","atspeed_shift","atspeed_capture","mbist"):
-                    t.call(proc,"-hier","","-mode",mode)
         except tkinter.TclError as exc:
             raise AssertionError(f"{path}: {t.eval('set errorInfo')}") from exc
 
@@ -332,7 +331,7 @@ class TestMatrix(unittest.TestCase):
             invoke([spec,"-o",out,"--run-peakrdl"])
             verify(out)
             for rel, old, new in (
-                ("sdc/matrix_crg.sdc","","\nset_false_path -to [get_pins {u_clk_tree/no_such_pin}]\n"),
+                ("sdc/cadence/modes/matrix_crg_default_core.sdc","","\nset_false_path -to [get_pins {u_clk_tree/no_such_pin}]\n"),
                 ("constraints/matrix_crg_dft_nonscan.tcl","","\n_crg_mark_nonscan_leaf \"bad_missing_*\"\n"),
                 ("csr/matrix_crg_csr.rdl","CRG_INFO @ 0x0;","CRG_INFO @ 0xFC;"),
                 ("docs/matrix_crg_spec.md","`CRG_INFO`","`BAD_INFO`"),

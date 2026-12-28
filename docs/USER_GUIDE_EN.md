@@ -14,8 +14,8 @@ Using a **3-Sheet workbook (`.xlsx`)** or **Git-friendly YAML (`.yaml`/`.yml`)**
 | `specs/` | `<mod>.yaml`, `<mod>.xlsx` | Parsed source snapshots under the output root for one block or inside the full or partial overview directory for stitched designs. |
 | `csr/` | `<mod>_csr.rdl`, `<mod>_csr.xlsx`, `gen_csr.sh`, `soc_crg_top.rdl`, `soc_crg_top.xlsx`, `gen_soc_csr.sh` | **RTL / DV / FW**: SystemRDL 2.0 & styled CSR Block/Map Excel workbooks emitted via `soc_csr_gen` (supporting `apb3-flat`/`apb4-flat`/`axi4-lite-flat`, optional SoC-managed base addresses, atomic `_SET`/`_CLR`, and cold/warm reset separation). In-process PeakRDL generates RTL, `*_hwif.rpt`, UVM RAL, C Headers, single-file offline HTML docs, and IP-XACT. |
 | `rtl/` | `<mod>.sv`, `<mod>_clk_tree.sv`, `<mod>_rst_tree.sv`, `crg_filelist.f`, `crg_filelist_abs.f` | **RTL / DV / Synthesis**: Synthesizable SystemVerilog-2012 RTL featuring 1-bit toggle CDC handshakes, 4-mode CBC sequencers, phase-aligned divider groups, and DFT bypasses. |
-| `sdc/` | `<mod>.sdc`, `<mod>_sdc_manifest.yaml` (v1.1), `<mod>_vc_cdc.sdc` | Portable timing constraints, v1.1 integration manifest, and structural analysis view |
-| `constraints/` | `<mod>_dont_touch.tcl`, `constraints/*_cts_*.tcl`, `<mod>_dft_nonscan.tcl`, `<mod>_dft_crg_case.tcl`, `<mod>_dft_handoff.yaml`, `<mod>_{vc_spyglass,vc_cdc,jaspergold_cdc}.tcl`, waiver templates (`*_vc_cdc_waiver.tcl`, `*_jg_{cdc,superlint}_waiver.tcl`); stitched overview also emits `<scope>_upf_handoff.yaml` | Protect hierarchy and clock anchors, configure CTS skew groups and ignore pins, configure CDC/RDC checks, and hand off DFT modes and power domains. |
+| `sdc/` | `{synopsys,cadence,vivado}/modes/<scope>_{default\|mode_<m>}_{core\|standalone}.sdc`, `{synopsys,cadence,vivado}/dft_modes/<scope>_dft_<mode>.sdc`, `<scope>_sdc_manifest.yaml` (v1.2), `<scope>_vc_cdc.sdc` | Compile-time static 3-dialect timing/DFT constraints, v1.2 per-mode manifest, and structural analysis view |
+| `constraints/` | `<mod>_dont_touch.tcl`, `constraints/*_cts_*.tcl`, `<mod>_dft_nonscan.tcl`, `<mod>_dft_handoff.yaml`, `<mod>_{vc_spyglass,vc_cdc,jaspergold_cdc}.tcl`, waiver templates (`*_vc_cdc_waiver.tcl`, `*_jg_{cdc,superlint}_waiver.tcl`); stitched overview also emits `<scope>_upf_handoff.yaml` | Protect hierarchy and clock anchors, configure CTS skew groups and ignore pins, configure CDC/RDC checks, and hand off DFT non-scan exclusions and power domains. |
 | `dv/` | `<mod>_sva.sv`, `<mod>_sva.f` | **DV / Formal**: Zero-intrusive `bind` SVA (10 assertion categories + coverage; opt-in via `+define+CRG_SVA_AUTO_BIND`, disabled by default; excluded from synthesis `crg_filelist.f`). |
 | `diagram/` | `<mod>_{clock,reset}_tree.{html,svg,drawio}`, `<mod>_clock_tree_mode_<m>.svg` | **Architecture / Review**: Zero-CDN offline interactive schematic viewer (search, trace, async domain highlight, DVFS switcher), per-mode static SVGs, and editable XML. |
 | `docs/` | `<mod>_spec.md`, `<mod>_ir.yaml`, `soc_full_overview.md` | **All Teams / FW**: Markdown architecture specification, copy-pasteable Firmware Bring-Up sequences, and machine-readable post-analysis IR. |
@@ -67,9 +67,9 @@ python3 tools/crg_gen.py <spec1.xlsx|yaml> [spec2.xlsx|yaml ...] [OPTIONS]
 | `--cdc-strict-audit` | Off | Shorthand for `--cdc-default-max-delay 0` to expose unconstrained crossings. | Run periodically before tapeout to verify zero uncaptured CDC paths. |
 | `--cdc-sync-margin` | `0.8` | Multibit handshake bus skew fraction in `(0, 1]`. | Keep `0.8` unless tighter margin is mandated by signoff rules. |
 | `--cdc-target-flow` | `asic` | Selects `asic` (`-ignore_clock_latency` + hold exemptions) or `fpga` (`-datapath_only`). | Keep `asic` for ASIC tapeout; switch to `fpga` for prototyping. |
-| `--emit-manifest / --no-emit-manifest` | On | Controls emission of `<scope>_sdc_manifest.yaml` alongside portable `.sdc`. | Keep enabled for automated top-level integration scripts. |
-| `--legacy-sdc` | Off | Emits legacy split `*_func.sdc` / `*_mode_*.sdc` files instead of single-file portable `.sdc`. | Enable only for legacy flows that cannot consume single-file portable `.sdc`. |
-| `--hier <PATH>` | — | Overrides instance path for single-block companion scripts (default is bare block even with `block_hier`; legacy scripts retain configured instance). | Pass `--hier` for subsystem-top scripts; set `CRG_HIER` at load time for portable `.sdc`. |
+| `--emit-manifest / --no-emit-manifest` | On | Controls emission of `<scope>_sdc_manifest.yaml` (schema v1.2). | Keep enabled for automated top-level integration scripts. |
+| `--legacy-sdc` | Off | Deprecated compatibility flag (all runs now emit static 3-dialect SDC + Manifest v1.2). | Omit in new flows. |
+| `--hier <PATH>` | — | Overrides instance path for single-block companion scripts; static `*_core.sdc` and `dft_modes/*.sdc` use `CRG_HIER_PREFIX` / `CRG_BLK_HIER_PREFIX`. | Pass `--hier` for subsystem-top scripts; set `CRG_HIER_PREFIX` when sourcing static core SDCs. |
 
 > **IR ABI Drift Audit**: `python3 tools/crg_diff.py old_ir.yaml new_ir.yaml [--fail-on-breaking] [--json]` compares both `crg_block_ir` and `soc_full_crg_ir` snapshots, classifying changes into `BREAKING` vs `NON-BREAKING`.
 
@@ -155,31 +155,20 @@ verilator --lint-only -Wall -f build/crg/soc_overview/rtl/soc_full_crg_filelist_
 
 During at-speed capture and MBIST, the divider starts at `div_default`. A standalone programmable DIV with minimum ratio 1 uses bypass. MBIST retains functional APB clocking with the scan clock parked.
 
-### 4.3 Single-file timing integration
+### 4.3 Static 3-dialect timing integration
 
-Load `<mod>.sdc` or `soc_full.sdc` once per scenario. Leave `CRG_HIER` empty for standalone use. Set `CRG_MODE` before loading to select an operating point. The highest level creates root clocks, groups, hold exemptions and default delay ceilings. Standalone blocks use zero ns boundary budgets for reset, APB, DFT, request, status and clock-enable data signals. Review these against real interface requirements.
+Every generation emits compile-time fully static constraints under `sdc/{synopsys,cadence,vivado}/modes/` and `dft_modes/`:
 
-For integration, create the upstream clocks first. Supply each external clock input with a list of clock names and the shortest period in ns. Internal PLLs default to their local targets. Use a unique prefix per instance.
+* **Standalone (`*_standalone.sdc`)**: Load `<scope>_{default|mode_<m>}_standalone.sdc` directly for self-contained verification (includes root clocks, static clock groups, Layer 1/2 bounds, `vclk_async_rst`, and 0 ns standalone boundary budgets).
+* **Top-level integration (`*_core.sdc` + Manifest v1.2)**: Omits `set_clock_groups` and `vclk_async_rst`; contains root/generated clocks, mode `set_case_analysis`/clock stops, internal reset exceptions, and Layer 2 synchronizer/shadow-bus bounds. Set `CRG_HIER_PREFIX` (and `CRG_BLK_HIER_PREFIX` for single-block external macro pins) before loading, or strip `# @crg_preamble_begin`..`# @crg_preamble_end` for literal path substitution. External `TOP_IN` roots in single-CRG or partial-stitch cores are marked with `# @crg_ext_root_begin <port>` / `# @crg_ext_root_end` and `scope: external_top_in` in the manifest.
 
 ```tcl
-set CRG_HIER u_cpu_sub/u_cpu_crg
-set CRG_CLK_PREFIX cpu0_
-set CRG_IN_CLKS(osc_24m_buf) {osc_24m}
-set CRG_IN_PERIOD(osc_24m_buf) 41.6667
-set CRG_IN_CLKS(clk_sys_root) {pll_sys}
-set CRG_IN_PERIOD(clk_sys_root) 0.833333
-set CRG_IN_CLKS(clk_sys_div4) {clk_sys_div4}
-set CRG_IN_PERIOD(clk_sys_div4) 3.333333
-# LOCAL_PLL uses its internal clock target unless explicitly overridden.
-set CRG_SYNC_PAIRS {{clk_sys_root clk_sys_div4}}
-set CRG_DFT_MODE 0
-read_sdc [file join $CRG_SDC_DIR cpu_subsys_crg.sdc]
-set child_clocks $::CRG_OUT_CLKS(cpu0_clk_cpu_core0)
+# Subsystem core integration (read_sdc for Synopsys/Cadence; read_xdc -unmanaged for Vivado)
+set CRG_HIER_PREFIX u_cpu_sub/u_cpu_crg
+read_sdc [file join $CRG_SDC_DIR cadence modes cpu_subsys_crg_default_core.sdc]
 ```
 
-Pass `child_clocks` and its shortest period to the next instance. Refresh the input arrays and synchronous pairs before each load. Exported clocks persist across instances. `CRG_SYNC_PAIRS` accepts input port pairs in either order. `CRG_DFT_MODE=1` skips functional case analysis, propagation stops and internal CDC bounds. Hardware requests accept optional launch clock lists and periods in integrated designs.
-
-`--emit-manifest` writes a version **1.1** functional clock manifest by default (`hier_scope`, `clock_inputs` with `default_period_ns`/`duty_cycle`/`src_type`/`async_group`/`source_pin_scope`, `clock_outputs` with `default_period_ns`/`async_groups`/`out_period_key`, `clken_outputs`, `domains`, `hw_req_inputs`, `reset_inputs`, `modes`, `exclusive_pairs`, `explicit_async_pairs`, and `internal_cdc_pairs`). Portable `.sdc` also exports `::CRG_OUT_PERIOD`, `::CRG_CLK_PERIOD`, `::CRG_CLK_DOMAIN`, `::CRG_DOMAIN_CLKS`, `::CRG_EXPLICIT_ASYNC_PAIRS`, `::CRG_INTERNAL_ROOT_PERIOD`, `::CRG_CLKEN_RATIO`, and `::CRG_CLKEN_PARENT_CLKS`, and accepts `CRG_SDC_HIER` and `CRG_DEFER_EXCL_GROUPS`. Use `--no-emit-manifest` to disable the manifest or `--legacy-sdc` for split static `*_func.sdc` / `*_mode_*.sdc` files. A cell exception also affects synchronous capture alternatives on the same register. The generator preserves synchronous timing for such mixed endpoints and emits a comment. Check asynchronous budgets in a mode that selects a single MUX branch.
+`--emit-manifest` writes a version **1.2** per-mode clock manifest by default (`default_view` and `modes[]` snapshots with `clock_periods_ns`, `clock_sources`, `output_clocks`, `domains`, `exclusive_pairs`, `explicit_async_pairs`, `gated_off_outputs`, `output_periods_ns`, `clken_ratios`, `clken_parent_clocks`, plus `artifacts.sdc.dialects`, `domain_metadata`, `hw_req_inputs` with `is_vector`/`data_pin_suffixes`/`sync_inst_variants`, `reset_inputs`, and `internal_cdc_pairs`). All static `*_core.sdc`, `*_standalone.sdc`, and `dft_modes/*.sdc` files contain zero `proc`/`foreach`/`switch`/`::CRG_*`/`$_view`. Vivado XDC files unconditionally require `read_xdc -unmanaged <file>`. Use `--no-emit-manifest` to disable the manifest. A cell exception also affects synchronous capture alternatives on the same register. The generator preserves synchronous timing for such mixed endpoints and emits a comment. Check asynchronous budgets in a mode that selects a single MUX branch.
 
 #### Inline CDC timing and hierarchy checks
 
@@ -201,7 +190,7 @@ Older placement flows before v21.x may count clock latency. Upgrade or use `--st
 Before `compare_block_to_top`, compare generated clock source pins, reset input delays (0 ns) and the virtual reset clock period (100 ns). Internally connected resets cease to be boundary inputs. Never apply `set_output_delay` to clock outputs such as `clk_*_o` (`CLK_0026`).
 
 For synthesis preservation vs. PnR CTS, keep the two scripts separate:
-* Source `constraints/*_dont_touch.tcl` after elaboration and again after mapping (protects CRG container/ancestor hierarchies, anchors, and leaf cells; supports scalar `CRG_HIER`, `CRG_SDC_HIER`, or `CRG_HIER(<id>)` array in either load order with `<mod>.sdc`).
+* Source `constraints/*_dont_touch.tcl` after elaboration and again after mapping (protects CRG container/ancestor hierarchies, anchors, and leaf cells; supports scalar `CRG_HIER`, `CRG_SDC_HIER`, or `CRG_HIER(<id>)` array).
 * Source `constraints/*_cts_*.tcl` once per scenario during PnR/CTS after clocks are defined to create per-instance `SYNC_DIV` skew groups and CTS ignore pins, and verify the created skew-group count matches the active master branches.
 
 Hierarchical generated clocks and case analysis can trigger `HIER_001`. Verify `ungroup_ok=false`, `boundary_opto=false` and the mapped clock anchor before granting an object-specific waiver. Generated SDC files append **commented-only** signoff review templates (zero active constraint impact) bound to concrete instance paths:
@@ -211,9 +200,7 @@ Hierarchical generated clocks and case analysis can trigger `HIER_001`. Verify `
 
 Use the standalone CTS script when only skew groups and ignore pins are needed. It detects the available interface. Avoid creating the same groups twice in one scenario.
 
-When loading blocks individually, check `::CRG_OUT_CLKS` for each mode before passing the clocks to the next block. If all allowed parents are off, the export may be empty or absent. Clear stale mappings and omit a fully stopped child. Use the stitched mode view if other child clocks remain active. An empty `CRG_IN_CLKS` is invalid.
-
-In layered FPGA timing, `-datapath_only` covers asynchronous clock pairs. Only exclusive groups and the virtual reset group remain. Use a Tcl reader for the generated control flow.
+Perform multi-CRG stitching inside `soc_crg` via `[SUB_CRGS]` to produce unified `soc_full` static SDC views. In layered FPGA timing (`vivado/`), `-datapath_only` covers asynchronous clock pairs while exclusive groups and `vclk_async_rst` remain; load with `read_xdc -unmanaged`.
 
 ### 4.4 DFT handoff
 
@@ -223,7 +210,7 @@ For emulation, verify odd dividers, both-edge logic and low-level gate latches a
 Use `dft_occ_mode = PLACEHOLDER` for downstream OCC insertion. The DFT flow defines test clocks. The generator omits scan SDC files.
 1. Read `constraints/<scope>_dft_handoff.yaml` for OCC insertion points, 6-mode control port truth tables (including `MBIST`), and reset bypass maps.
 2. Source `constraints/<scope>_dft_nonscan.tcl` (keeps `u_csr` scannable; excludes all clock/reset/sync/CBC/cause flops).
-3. Source `constraints/<scope>_dft_crg_case.tcl` and apply per-mode case analysis (e.g., `apply_<scope>_dft_crg_case -hier u_crg -mode atspeed_capture` or `-mode mbist`).
+3. Load one of the 5 static DFT mode files under `sdc/<dialect>/dft_modes/<scope>_dft_{stuckat_shift,stuckat_capture,atspeed_shift,atspeed_capture,mbist}.sdc` with `CRG_HIER_PREFIX` set (lines tagged `;# @dft_scan_en` may be stripped when the DFT tool owns `scan_en`).
 
 ### 4.5 CDC / RDC signoff
 Initialize crossing checks before elaboration. Follow the working directory instructions in the generated scripts. Verify clock pairs, reset polarity, synchronizer depth, quasi-static signals and divider handshakes.

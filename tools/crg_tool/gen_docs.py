@@ -13,7 +13,7 @@ from typing import Any
 
 from . import __version__
 from .gen_rtl import TopPortSpec, collect_top_ports
-from .gen_sdc import _block_mount_prefix, _generate_full_soc_func_or_mode, _portable_view, _SdcLineage, _compute_sdc_lineages
+from .gen_sdc import _block_mount_prefix, _generate_full_soc_func_or_mode, extract_sdc_clock_inputs, _SdcLineage, _compute_sdc_lineages
 from .graph import AnalyzedCrg
 from .script_io import compute_soc_provenance, compute_spec_sha256
 from .soc_stitch import StitchedSoc
@@ -158,9 +158,7 @@ def generate_markdown_report(crg: AnalyzedCrg, *, legacy_sdc=False) -> str:
                 if rm.pll_overrides
                 else "nominal"
             )
-            sdc_f = f"`{cfg.module_name}_mode_{rm.mode.name.lower()}.sdc`"
-            if not legacy_sdc:
-                sdc_f = f"`set CRG_MODE {rm.mode.name}` then load `{cfg.module_name}.sdc`"
+            sdc_f = f"`<dialect>/modes/{cfg.module_name}_mode_{rm.mode.name.lower()}_{{core|standalone}}.sdc`"
             lines.append(
                 f"| **{rm.mode.name}** | {rm.mode.voltage_mv} | {pll_s} | {sdc_f} | {rm.mode.description} |"
             )
@@ -545,7 +543,7 @@ def analyzed_crg_to_ir_dict(crg: AnalyzedCrg, *, applied_hier: str | None = None
     cfg = crg.spec.config
     sdc_lineages = _compute_sdc_lineages(crg)
     sdc_clocks = _build_ir_sdc_clocks(crg, sdc_lineages)
-    _, sdc_manifest = _portable_view(crg, None)
+    sdc_clock_inputs = extract_sdc_clock_inputs(crg)
     spec_sha = compute_spec_sha256(getattr(crg.spec, "source_file", ""))
     prov = _build_provenance(spec_sha, {cfg.crg_id: spec_sha})
     if applied_hier is not None:
@@ -605,7 +603,7 @@ def analyzed_crg_to_ir_dict(crg: AnalyzedCrg, *, applied_hier: str | None = None
             for s in crg.spec.clk_sources
         ],
         **({"external_source_pins": blk_ext_pins} if blk_ext_pins else {}),
-        "sdc_clock_inputs": list(sdc_manifest.get("clock_inputs", [])),
+        "sdc_clock_inputs": sdc_clock_inputs,
         "clk_nodes": [
             {
                 "name": cname,
@@ -761,8 +759,7 @@ def stitched_soc_to_ir_dict(soc: StitchedSoc) -> dict[str, Any]:
     all_lins: dict[str, dict[str, list[_SdcLineage]]] = {}
     if soc.crgs:
         _generate_full_soc_func_or_mode(soc, lineages_out=all_lins)
-        _, soc_sdc_manifest = _portable_view(soc, None)
-        soc_sdc_clock_inputs = list(soc_sdc_manifest.get("clock_inputs", []))
+        soc_sdc_clock_inputs = extract_sdc_clock_inputs(soc)
     else:
         soc_sdc_clock_inputs = []
     soc_sdc_clocks: list[dict[str, Any]] = []
@@ -897,8 +894,7 @@ def generate_full_soc_overview_md(soc: StitchedSoc, *, legacy_sdc=False) -> str:
         "",
         "> Aggregated automatically from CRG specs (PeakRDL SET/CLR + 4-Mode CBC + Operating Modes).",
         "",
-        f"Load ../sdc/{soc.scope_name}_func.sdc or ../sdc/{soc.scope_name}_mode_<mode>.sdc." if legacy_sdc else
-        f"Use `../sdc/{soc.scope_name}.sdc` for standalone timing or set `CRG_SDC_HIER` (or scalar `CRG_HIER`) and boundary clock mappings before integration. Legacy generation emits separate mode files.",
+        f"Load static per-dialect SDCs from `../sdc/{{synopsys,cadence,vivado}}/modes/{soc.scope_name}_{{default|mode_<m>}}_{{core|standalone}}.sdc` and `dft_modes/` (indexed by `../sdc/{soc.scope_name}_sdc_manifest.yaml`, schema v1.2).",
         "",
         "## Executive Summary",
         "",
