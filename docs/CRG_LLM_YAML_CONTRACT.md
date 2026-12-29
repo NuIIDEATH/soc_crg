@@ -77,11 +77,12 @@ Set `clock_tree[].async_group` only on a clock-generating stage, such as a divid
 - Allowed keys: `name` (or `mode_name`), `voltage_mv`, `sub_modes` (dict `mount_id: mode`), `description`
 
 ### `clock_tree[]`
-- Allowed keys: `subsystem`, `clk_name`, `clk_src`, `mux_type`, `sta_mux_policy` (or `mux_policy`), `div_type`, `div_ratio`, `sync_group`, `icg_mode`, `hw_clk_ack`, `occ`, `export_port`, `reg_offset`, `async_group`, `description`, `modes` (dict `{MODE_NAME: spec}`), or flat `mode:<MODE_NAME>`
+- Allowed keys: `subsystem`, `clk_name`, `clk_src`, `mux_type`, `sta_mux_policy` (or `mux_policy`), `div_type`, `div_ratio`, `sync_group`, `icg_mode`, `hw_clk_ack`, `hw_req_src_clk`, `occ`, `export_port`, `reg_offset`, `async_group`, `description`, `modes` (dict `{MODE_NAME: spec}`), or flat `mode:<MODE_NAME>`
 - `mux_type`: `NONE` | `GF_MUX` | `MUX`
 - `div_type`: `NONE` | `INT` | `ICG` | `SYNC_ICG` | `SYNC_50DUTY` | `CLKEN` | `CLKEN_ALIGN` | `INV`
 - `icg_mode`: `NONE` | `FIXED_ON` | `SW_ON` | `SW_OFF` | `SW_ON_HW` | `SW_OFF_HW`
 - `hw_clk_ack`: bool (only valid on standalone non-CBC `SW_ON`, `SW_OFF`, `SW_ON_HW`, `SW_OFF_HW` ICG channels; disallowed on `NONE` / `FIXED_ON` or CBC-bound channels)
+- `hw_req_src_clk`: optional YAML-only string (`EXTERNAL`, `<local_clk>`, or `<src_crg_id>.<clk_name>`; defaults to `EXTERNAL` when omitted); requires `hw_cg` (`SW_ON_HW`/`SW_OFF_HW`), cannot target a `CLKEN` or `SCAN` clock or an unexported clock of another CRG; cross-CRG references outside standalone/partial-stitch scope degrade to `resolved_in_crg=false` with a warning
 
 ### `reset_tree[]`
 - Allowed keys: `subsystem`, `rst_name`, `rst_src`, `sync_clk`, `sync_stages`, `rst_mode`, `cbc_clks`, `sw_rst`, `active_low`, `bit_pos`, `export_port`, `description`

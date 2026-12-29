@@ -617,6 +617,7 @@ def analyzed_crg_to_ir_dict(crg: AnalyzedCrg, *, applied_hier: str | None = None
                 "anchor_inst": crg.clk_anchor_inst.get(cname, ""),
                 "anchor_pin": crg.clk_anchor_pin[cname],
                 "export_port": n.export_port,
+                **({"hw_req_src_clk": n.hw_req_src_clk} if n.hw_req_src_clk else {}),
             }
             for cname in crg.clk_topo_order
             for n in [crg.clk_nodes_map[cname]]

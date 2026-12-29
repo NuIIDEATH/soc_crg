@@ -1753,6 +1753,30 @@ def analyze_crg(spec: CrgSpec) -> AnalyzedCrg:
                 if c not in all_clks:
                     errors.append(f"{mod}: 1_Overview[CLOCK_GROUPS] row {grp.excel_row} ({grp.group_name}): unknown clock '{c}'")
 
+    for cn in spec.clk_nodes:
+        raw_hsrc = (cn.hw_req_src_clk or "").strip()
+        if not raw_hsrc:
+            continue
+        if not cn.hw_cg:
+            errors.append(f"{mod}: clock '{cn.name}' sets hw_req_src_clk='{raw_hsrc}' without hw_cg enabled")
+            continue
+        if raw_hsrc.upper() == "EXTERNAL":
+            continue
+        if "." in raw_hsrc:
+            lhs, rhs = raw_hsrc.split(".", 1)
+            if lhs not in {spec.config.crg_id, spec.config.module_name}:
+                # Cross-CRG reference: validated in stitch_soc_crgs() or degraded in standalone SDC
+                continue
+            target_clk = rhs
+        else:
+            target_clk = raw_hsrc
+        if target_clk not in all_clks:
+            errors.append(f"{mod}: clock '{cn.name}' hw_req_src_clk '{raw_hsrc}' not found in local clock tree/sources")
+        elif target_clk in clk_sources_map and clk_sources_map[target_clk].src_type == "SCAN":
+            errors.append(f"{mod}: clock '{cn.name}' hw_req_src_clk '{raw_hsrc}' cannot target SCAN clock")
+        elif target_clk in clk_nodes_map and clk_nodes_map[target_clk].cell_type == "CLKEN":
+            errors.append(f"{mod}: clock '{cn.name}' hw_req_src_clk '{raw_hsrc}' cannot target CLKEN pulse node")
+
     if errors:
         raise SpecValidationError(errors)
 

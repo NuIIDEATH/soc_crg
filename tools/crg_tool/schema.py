@@ -208,6 +208,7 @@ class ClkNode:
     icg_sw_ctrl: bool = False          # Used by SYNC_DIV when branch also has SW enable
     hw_cg: bool = False                # True -> exposes hw_clk_req_<name> for HW auto-CG
     hw_clk_ack: bool = False           # True -> exposes hw_clk_ack_<name> synchronized active status
+    hw_req_src_clk: str = ""           # Optional YAML-only launch clock for hw_clk_req_<name> CDC closure
     sync_group: str = ""               # Phase-aligned sync divider group name
     sync_div_mode: str = "SYNC_ICG"    # SYNC_ICG | SYNC_50DUTY
     clken_leading: bool = True         # True: ARM leading-edge CLKEN (cnt==div-1); False: aligned (cnt==0)
@@ -1133,6 +1134,22 @@ def _lower_clock_row(row_num: int, r: dict[str, str], spec: CrgSpec, errors: lis
             f"{ctx} ({clk_name}): hw_clk_ack=Y requires a standalone SW/HW ICG stage "
             f"(not supported on {icg_mode} or div_type '{div_type}' without standalone ICG)"
         )
+    row_hw_req_src = _clean_opt(r.get("hw_req_src_clk", ""))
+    if row_hw_req_src:
+        if not any(cfg.get("hw_cg", False) for _, cfg in stages):
+            errors.append(
+                f"{ctx} ({clk_name}): hw_req_src_clk '{row_hw_req_src}' requires a HW auto-CG stage "
+                f"(icg_mode SW_ON_HW or SW_OFF_HW)"
+            )
+        elif row_hw_req_src.upper() == "EXTERNAL":
+            row_hw_req_src = "EXTERNAL"
+        elif "." in row_hw_req_src:
+            lhs, rhs = row_hw_req_src.split(".", 1)
+            _check_ident(lhs.strip(), f"{ctx}.hw_req_src_clk(crg)", errors)
+            _check_ident(rhs.strip(), f"{ctx}.hw_req_src_clk(clk)", errors)
+            row_hw_req_src = f"{lhs.strip()}.{rhs.strip()}"
+        else:
+            _check_ident(row_hw_req_src, f"{ctx}.hw_req_src_clk", errors)
 
     for s_idx, (tag, cfg) in enumerate(stages):
         is_last = s_idx == len(stages) - 1
@@ -1162,6 +1179,7 @@ def _lower_clock_row(row_num: int, r: dict[str, str], spec: CrgSpec, errors: lis
                 icg_sw_ctrl=cfg.get("icg_sw_ctrl", False),
                 hw_cg=cfg.get("hw_cg", False),
                 hw_clk_ack=(row_hw_ack if tag == "ICG" else False),
+                hw_req_src_clk=(row_hw_req_src if cfg.get("hw_cg", False) else ""),
                 sync_group=cfg.get("sync_group", ""),
                 sync_div_mode=cfg.get("sync_div_mode", "SYNC_ICG"),
                 clken_leading=cfg.get("clken_leading", True),
@@ -1506,8 +1524,8 @@ _YAML_MODE_KEYS: frozenset[str] = frozenset({
 _YAML_CLK_TREE_KEYS: frozenset[str] = frozenset({
     "subsystem", "clk_name", "clk_src", "mux_type", "sta_mux_policy",
     "mux_policy", "div_type", "div_ratio", "sync_group", "icg_mode",
-    "hw_clk_ack", "occ", "export_port", "reg_offset", "async_group",
-    "description", "modes",
+    "hw_clk_ack", "hw_req_src_clk", "occ", "export_port", "reg_offset",
+    "async_group", "description", "modes",
 })
 _YAML_RST_TREE_KEYS: frozenset[str] = frozenset({
     "subsystem", "rst_name", "rst_src", "sync_clk", "sync_stages", "rst_mode",
@@ -2134,6 +2152,8 @@ def export_spec_to_xlsx(spec: CrgSpec, out_xlsx: str | Path) -> Path:
     _def_cfg = GlobalConfig()
     if any(n.hw_clk_ack for n in spec.clk_nodes):
         print(f"[WARN] {cfg.crg_id}: export_spec_to_xlsx omits YAML-only field 'hw_clk_ack' (keep YAML as SSOT).", file=sys.stderr)
+    if any(n.hw_req_src_clk for n in spec.clk_nodes):
+        print(f"[WARN] {cfg.crg_id}: export_spec_to_xlsx omits YAML-only field 'hw_req_src_clk' (keep YAML as SSOT).", file=sys.stderr)
     if any(not rn.active_low for rn in spec.rst_nodes):
         print(f"[WARN] {cfg.crg_id}: export_spec_to_xlsx omits YAML-only field 'active_low=N' on reset_tree (keep YAML as SSOT).", file=sys.stderr)
     if cfg.apb_data_width != _def_cfg.apb_data_width:

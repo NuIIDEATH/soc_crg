@@ -198,6 +198,15 @@ def _diff_block_ir(old_ir: dict[str, Any], new_ir: dict[str, Any]) -> tuple[list
         for fk in ("cell_type", "parents", "anchor_inst", "anchor_pin", "async_groups"):
             if fk in ocn and fk in ncn and ocn[fk] != ncn[fk]:
                 breaking.append(f"clk_nodes: '{cname}' {fk} changed ({ocn[fk]} -> {ncn[fk]})")
+        ohw = str(ocn.get("hw_req_src_clk", "")).strip()
+        nhw = str(ncn.get("hw_req_src_clk", "")).strip()
+        ohw_norm = "" if ohw.upper() == "EXTERNAL" else ohw
+        nhw_norm = "" if nhw.upper() == "EXTERNAL" else nhw
+        if ohw_norm != nhw_norm:
+            if ohw_norm:
+                breaking.append(f"clk_nodes: '{cname}' hw_req_src_clk changed ({ohw_norm} -> {nhw_norm or 'EXTERNAL'})")
+            else:
+                non_breaking.append(f"clk_nodes: '{cname}' hw_req_src_clk added ({nhw_norm})")
         if "freq_mhz_max" in ocn and "freq_mhz_max" in ncn:
             of = float(ocn["freq_mhz_max"] or 0.0)
             nf = float(ncn["freq_mhz_max"] or 0.0)

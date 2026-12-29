@@ -702,6 +702,117 @@ def _strip_preamble_and_subst(text: str, hp_val: str, blk_val: str) -> str:
     return "\n".join(out) + "\n"
 
 
+_UNSET_EPILOGUE_RE = re.compile(r"^unset -nocomplain(?: _[a-zA-Z0-9_]+)+$")
+
+
+def _verify_static_anchors(
+    path: Path,
+    text: str,
+    expected_inst_hier: dict[str, str],
+    *,
+    allow_ext_root: bool = False,
+    allow_nested_ext: bool = False,
+    allow_shared_root: bool = False,
+    allow_hw_req_cross: bool = False,
+    stop_at_marker: str | None = None,
+) -> None:
+    """Strictly verify @crg_inst / @crg_ext_root / @crg_shared_root / @crg_hw_req_cross anchor pairing & containment."""
+    in_pre = False
+    inst_cid: str | None = None
+    in_ext = False
+    in_shared = False
+    cross_hdr: tuple[str, str, str] | None = None
+    seen_insts: set[str] = set()
+    found_marker = stop_at_marker is None
+
+    for num, raw in enumerate(text.splitlines(), 1):
+        s = raw.strip()
+        if not s:
+            continue
+        if stop_at_marker is not None and s == stop_at_marker:
+            found_marker = True
+            break
+        if s.startswith("# @crg_"):
+            parts = s.split()
+            tag = parts[1] if len(parts) >= 2 else ""
+            if tag == "@crg_preamble_begin":
+                check(len(parts) == 2, f"{path}:{num}: malformed @crg_preamble_begin: {s}")
+                check(not in_pre and inst_cid is None and not in_ext and not in_shared and cross_hdr is None,
+                      f"{path}:{num}: invalid @crg_preamble_begin nesting")
+                in_pre = True
+            elif tag == "@crg_preamble_end":
+                check(len(parts) == 2, f"{path}:{num}: malformed @crg_preamble_end: {s}")
+                check(in_pre, f"{path}:{num}: unmatched @crg_preamble_end")
+                in_pre = False
+            elif tag == "@crg_epilogue":
+                check(len(parts) == 2, f"{path}:{num}: malformed @crg_epilogue: {s}")
+                check(not in_pre and inst_cid is None and not in_ext and not in_shared and cross_hdr is None,
+                      f"{path}:{num}: misplaced @crg_epilogue inside open anchor")
+            elif tag == "@crg_inst_begin":
+                check(len(parts) == 4, f"{path}:{num}: malformed @crg_inst_begin: {s}")
+                check(inst_cid is None and not in_pre and not in_ext and not in_shared and cross_hdr is None,
+                      f"{path}:{num}: nested or misplaced @crg_inst_begin: {s}")
+                cid, hp = parts[2], parts[3]
+                check(cid in expected_inst_hier, f"{path}:{num}: unknown crg_id '{cid}' in @crg_inst_begin")
+                want_hp = expected_inst_hier[cid].strip("/") or "."
+                check(hp == want_hp, f"{path}:{num}: @crg_inst_begin {cid} rel_hier '{hp}' != expected '{want_hp}'")
+                inst_cid = cid
+                seen_insts.add(cid)
+            elif tag == "@crg_inst_end":
+                check(len(parts) == 3 and inst_cid == parts[2] and not in_ext,
+                      f"{path}:{num}: unmatched @crg_inst_end: {s} (open={inst_cid!r}, in_ext={in_ext})")
+                inst_cid = None
+            elif tag == "@crg_ext_root_begin":
+                check(len(parts) == 3, f"{path}:{num}: malformed @crg_ext_root_begin: {s}")
+                placement_ok = allow_ext_root and (allow_nested_ext or inst_cid is None)
+                check(placement_ok and not in_ext and not in_pre and not in_shared and cross_hdr is None,
+                      f"{path}:{num}: invalid @crg_ext_root_begin placement (inst_cid={inst_cid!r})")
+                in_ext = True
+            elif tag == "@crg_ext_root_end":
+                check(len(parts) == 2, f"{path}:{num}: malformed @crg_ext_root_end: {s}")
+                check(in_ext, f"{path}:{num}: unmatched @crg_ext_root_end")
+                in_ext = False
+            elif tag == "@crg_shared_root_begin":
+                check(len(parts) == 3, f"{path}:{num}: malformed @crg_shared_root_begin: {s}")
+                check(allow_shared_root and inst_cid is None and not in_shared and not in_pre and not in_ext and cross_hdr is None,
+                      f"{path}:{num}: @crg_shared_root_begin must sit outside @crg_inst anchors")
+                in_shared = True
+            elif tag == "@crg_shared_root_end":
+                check(len(parts) == 2, f"{path}:{num}: malformed @crg_shared_root_end: {s}")
+                check(in_shared, f"{path}:{num}: unmatched @crg_shared_root_end")
+                in_shared = False
+            elif tag == "@crg_hw_req_cross_begin":
+                check(len(parts) == 5, f"{path}:{num}: malformed @crg_hw_req_cross_begin: {s}")
+                check(allow_hw_req_cross and inst_cid is None and cross_hdr is None and not in_pre and not in_ext and not in_shared,
+                      f"{path}:{num}: @crg_hw_req_cross_begin must sit outside @crg_inst anchors")
+                dst_c, src_c, hw_p = parts[2], parts[3], parts[4]
+                check(dst_c in expected_inst_hier and src_c in expected_inst_hier and dst_c != src_c,
+                      f"{path}:{num}: invalid CRG IDs in @crg_hw_req_cross_begin: {s}")
+                cross_hdr = (dst_c, src_c, hw_p)
+            elif tag == "@crg_hw_req_cross_end":
+                check(len(parts) == 5 and cross_hdr == (parts[2], parts[3], parts[4]),
+                      f"{path}:{num}: unmatched @crg_hw_req_cross_end: {s} (open={cross_hdr!r})")
+                cross_hdr = None
+            else:
+                raise ValueError(f"{path}:{num}: unknown @crg_ directive: {s}")
+            continue
+        if s.startswith("#"):
+            continue
+        if in_pre or inst_cid is not None or in_ext or in_shared or cross_hdr is not None:
+            continue
+        check(bool(_UNSET_EPILOGUE_RE.fullmatch(s)),
+              f"{path}:{num}: stray executable statement outside anchors: {s}")
+
+    check(found_marker, f"{path}: missing expected standalone section marker '{stop_at_marker}'")
+    check(not in_pre, f"{path}: unclosed @crg_preamble_begin")
+    check(inst_cid is None, f"{path}: unclosed @crg_inst_begin {inst_cid}")
+    check(not in_ext, f"{path}: unclosed @crg_ext_root_begin")
+    check(not in_shared, f"{path}: unclosed @crg_shared_root_begin")
+    check(cross_hdr is None, f"{path}: unclosed @crg_hw_req_cross_begin {cross_hdr}")
+    check(seen_insts == set(expected_inst_hier),
+          f"{path}: @crg_inst coverage mismatch: got {sorted(seen_insts)}, expected {sorted(expected_inst_hier)}")
+
+
 def verify_sdc_dir(block, stem, ir, matcher, scopes, ports, external, *, overview):
     directory = block / "sdc"
     cdc = directory / f"{stem}_vc_cdc.sdc"
@@ -718,45 +829,164 @@ def verify_sdc_dir(block, stem, ir, matcher, scopes, ports, external, *, overvie
         macros = _expected_block_macro_by_clk_from_ir(ir)
         modes = [m["name"] for m in ir["modes"]]
 
+    dft_mode_names = ("stuckat_shift", "stuckat_capture", "atspeed_shift", "atspeed_capture", "mbist")
+    expected_mode_keys = {"default", *(m.lower() for m in modes)}
     manifest = None
     manifest_domains_by_mode: dict[str, set[str]] = {}
+    expected_inst_hier: dict[str, str] = (
+        {cid: hp.strip("/") for cid, hp in scopes.items()}
+        if overview
+        else {next(iter(scopes)): ""}
+    )
     if manifest_p.is_file():
         manifest = load_yaml(manifest_p.read_text(encoding="utf-8"))
         check(manifest.get("schema_version") == "1.2", f"{manifest_p}: expected schema_version '1.2', got {manifest.get('schema_version')!r}")
+        crg_insts = manifest.get("crg_instances")
+        check(isinstance(crg_insts, dict) and crg_insts, f"{manifest_p}: missing crg_instances")
+        check(set(crg_insts) == set(expected_inst_hier),
+              f"{manifest_p}: crg_instances keys {sorted(crg_insts)} != expected {sorted(expected_inst_hier)}")
+        for cid, meta in crg_insts.items():
+            check(str(meta.get("rel_hier", "")).strip("/") == expected_inst_hier[cid],
+                  f"{manifest_p}: crg_instances[{cid}].rel_hier {meta.get('rel_hier')!r} != {expected_inst_hier[cid]!r}")
+            drives = meta.get("drives_clocks")
+            check(isinstance(drives, list), f"{manifest_p}: crg_instances[{cid}].drives_clocks must be list")
+            if not overview:
+                check(drives == [], f"{manifest_p}: single-CRG crg_instances[{cid}].drives_clocks must be empty")
+            for drv in drives:
+                check(isinstance(drv, dict) and drv.get("dst_crg") in crg_insts and bool(drv.get("src_signal")) and bool(drv.get("dst_signal")),
+                      f"{manifest_p}: malformed drives_clocks entry on {cid}: {drv}")
         dialects_cfg = manifest.get("artifacts", {}).get("sdc", {}).get("dialects", {})
         for d in ("synopsys", "cadence", "vivado"):
             check(d in dialects_cfg, f"{manifest_p}: missing dialect '{d}'")
-            for m_key, pair in dialects_cfg[d].get("modes", {}).items():
+            d_modes_map = dialects_cfg[d].get("modes", {})
+            check({k.lower() for k in d_modes_map} == expected_mode_keys,
+                  f"{manifest_p}: {d} modes keys {sorted(d_modes_map)} != expected {sorted(expected_mode_keys)}")
+            for m_key, pair in d_modes_map.items():
                 for kind in ("core", "standalone"):
                     rel = pair.get(kind, "")
                     check(rel and (directory / rel).is_file(), f"{manifest_p}: missing {d} {m_key} {kind} file '{rel}'")
-            for dm_key, rel in dialects_cfg[d].get("dft_modes", {}).items():
+            d_dft_map = dialects_cfg[d].get("dft_modes", {})
+            check(set(d_dft_map) == set(dft_mode_names),
+                  f"{manifest_p}: {d} dft_modes keys {sorted(d_dft_map)} != expected {sorted(dft_mode_names)}")
+            for dm_key, rel in d_dft_map.items():
                 check(rel and (directory / rel).is_file(), f"{manifest_p}: missing {d} dft_mode {dm_key} file '{rel}'")
             if not overview:
-                for dm_key, rel in dialects_cfg[d].get("dft_modes_standalone", {}).items():
+                d_dft_sa_map = dialects_cfg[d].get("dft_modes_standalone", {})
+                check(set(d_dft_sa_map) == set(dft_mode_names),
+                      f"{manifest_p}: {d} dft_modes_standalone keys {sorted(d_dft_sa_map)} != expected {sorted(dft_mode_names)}")
+                for dm_key, rel in d_dft_sa_map.items():
                     check(rel and (directory / rel).is_file(), f"{manifest_p}: missing {d} dft_mode_standalone {dm_key} file '{rel}'")
-        dv_doms = manifest.get("default_view", {}).get("domains", {})
-        manifest_domains_by_mode["default"] = {c for clks in dv_doms.values() for c in clks}
-        for m_entry in manifest.get("modes", []):
-            m_doms = m_entry.get("domains", {})
-            manifest_domains_by_mode[m_entry["name"].lower()] = {c for clks in m_doms.values() for c in clks}
+        manifest_mode_names = {m_entry["name"].lower() for m_entry in manifest.get("modes", [])}
+        check(manifest_mode_names == {m.lower() for m in modes},
+              f"{manifest_p}: manifest modes {sorted(manifest_mode_names)} != IR modes {sorted(m.lower() for m in modes)}")
+        hw_ports_set = {hw.get("port") for hw in manifest.get("hw_req_inputs", [])}
+        all_manifest_views = [("default", manifest.get("default_view", {}))] + [
+            (m_entry["name"].lower(), m_entry) for m_entry in manifest.get("modes", [])
+        ]
+        union_inst_clks_by_cid: dict[str, set[str]] = {cid: set() for cid in crg_insts}
+        for vkey, view_d in all_manifest_views:
+            v_doms = view_d.get("domains", {})
+            dom_clks = {c for clks in v_doms.values() for c in clks}
+            manifest_domains_by_mode[vkey] = dom_clks
+            inst_clks_map = view_d.get("inst_clocks")
+            check(isinstance(inst_clks_map, dict) and set(inst_clks_map) == set(crg_insts),
+                  f"{manifest_p} [{vkey}]: missing or mismatched inst_clocks")
+            inst_union: set[str] = set()
+            for cid, clist in inst_clks_map.items():
+                cset = set(clist)
+                overlap = inst_union & cset
+                check(not overlap, f"{manifest_p} [{vkey}]: clock(s) {sorted(overlap)} duplicated across inst_clocks")
+                inst_union |= cset
+                union_inst_clks_by_cid[cid].update(clist)
+            ext_b = set(view_d.get("external_boundary_clocks") or [])
+            sr_list = view_d.get("shared_root_clocks") or []
+            sr_clks_list = [r["clock"] for r in sr_list]
+            check(len(sr_clks_list) == len(set(sr_clks_list)),
+                  f"{manifest_p} [{vkey}]: duplicate clock entries in shared_root_clocks")
+            sr_clks = set(sr_clks_list)
+            check(not (inst_union & ext_b) and not (inst_union & sr_clks) and not (ext_b & sr_clks),
+                  f"{manifest_p} [{vkey}]: overlapping clocks among inst_clocks/external_boundary_clocks/shared_root_clocks")
+            check(
+                (inst_union | ext_b | sr_clks) == dom_clks,
+                f"{manifest_p} [{vkey}]: clock partition conservation violated: "
+                f"extra={sorted((inst_union | ext_b | sr_clks) - dom_clks)}, "
+                f"missing={sorted(dom_clks - (inst_union | ext_b | sr_clks))}",
+            )
+            for sr in sr_list:
+                check(sr.get("owner_crg") in crg_insts,
+                      f"{manifest_p} [{vkey}]: shared_root_clocks invalid owner_crg: {sr}")
+                check(sr.get("target_kind", "crg_pins") in {"crg_pins", "port", "macro_pin"},
+                      f"{manifest_p} [{vkey}]: shared_root_clocks invalid target_kind: {sr}")
+                sr_pins = sr.get("pins", [])
+                check(isinstance(sr_pins, list) and len(sr_pins) >= 2,
+                      f"{manifest_p} [{vkey}]: shared_root_clocks '{sr.get('clock')}' must list >=2 consumer pins")
+                for pin_ent in sr_pins:
+                    check(pin_ent.get("crg_id") in crg_insts,
+                          f"{manifest_p} [{vkey}]: shared_root pin invalid crg_id: {pin_ent}")
+                    rp = str(pin_ent.get("rel_pin", "")).strip("/")
+                    check(bool(rp), f"{manifest_p} [{vkey}]: empty shared_root rel_pin in {sr}")
+                    if matcher is not None:
+                        check(matcher.match(rp), f"{manifest_p} [{vkey}]: unresolved shared_root pin '{rp}'")
+            hw_dst_map = view_d.get("hw_req_dst_clocks", {})
+            check(isinstance(hw_dst_map, dict) and set(hw_dst_map) <= hw_ports_set,
+                  f"{manifest_p} [{vkey}]: hw_req_dst_clocks keys outside hw_req_inputs ports")
+            for hwp, dclks in hw_dst_map.items():
+                check(set(dclks) <= dom_clks,
+                      f"{manifest_p} [{vkey}]: hw_req_dst_clocks[{hwp}] references unknown clock(s) {sorted(set(dclks) - dom_clks)}")
+            for cs in view_d.get("clock_sources", {}).values():
+                for tgt in cs.get("targets", []):
+                    if tgt.get("kind") == "pin":
+                        check(tgt.get("crg_id") in crg_insts,
+                              f"{manifest_p} [{vkey}]: clock_sources pin target missing valid crg_id: {tgt}")
+                        tp = str(tgt.get("path", "")).strip("/")
+                        check(bool(tp), f"{manifest_p} [{vkey}]: empty clock_sources target pin: {tgt}")
+                        if matcher is not None:
+                            check(tp in external or tp in bare or matcher.match(tp),
+                                  f"{manifest_p} [{vkey}]: unresolved clock_sources target pin '{tp}'")
+        for cid, meta in crg_insts.items():
+            check(
+                set(meta.get("all_clocks") or []) == union_inst_clks_by_cid[cid],
+                f"{manifest_p}: crg_instances[{cid}].all_clocks mismatch across views",
+            )
+        for hw in manifest.get("hw_req_inputs", []):
+            check(hw.get("crg_id") in crg_insts, f"{manifest_p}: hw_req_inputs missing valid crg_id: {hw}")
+            res_flag = hw.get("resolved_in_crg")
+            check(isinstance(res_flag, bool), f"{manifest_p}: hw_req_inputs missing bool resolved_in_crg: {hw}")
+            if res_flag:
+                check(hw.get("src_crg_id") in crg_insts and bool(hw.get("src_clk")),
+                      f"{manifest_p}: resolved hw_req_inputs missing valid src_crg_id/src_clk: {hw}")
+            else:
+                check(hw.get("src_crg_id") is None,
+                      f"{manifest_p}: unresolved hw_req_inputs must have src_crg_id=null: {hw}")
+            is_vec = bool(hw.get("is_vector"))
+            if is_vec:
+                bi = hw.get("bit_index")
+                check(isinstance(bi, int) and not isinstance(bi, bool) and bi >= 0,
+                      f"{manifest_p}: vector hw_req_inputs missing bit_index: {hw}")
+                check(hw.get("data_pin_suffixes") == [f"/d_async[{bi}]"],
+                      f"{manifest_p}: vector hw_req_inputs data_pin_suffixes mismatch bit_index {bi}: {hw}")
+            else:
+                check("bit_index" not in hw or hw.get("bit_index") is None,
+                      f"{manifest_p}: scalar hw_req_inputs must not set bit_index: {hw}")
+        for ce in manifest.get("clken_outputs", []):
+            check(ce.get("crg_id") in crg_insts, f"{manifest_p}: clken_outputs missing valid crg_id: {ce}")
         if matcher is not None:
             for hw in manifest.get("hw_req_inputs", []):
                 variants = hw.get("sync_inst_variants", [])
                 suffixes = hw.get("data_pin_suffixes", ["/d_async"])
                 check(
                     any(matcher.match(v + s) for v in variants for s in suffixes),
-                    f"{manifest_p}: unresolved hw_req_inputs sync_inst_variants {variants}",
+                    f"{manifest_p}: unresolved hw_req_inputs sync_inst_variants {variants} suffixes {suffixes}",
                 )
+                if hw.get("is_vector"):
+                    bi = hw["bit_index"]
+                    check(
+                        any(matcher.match(f"{v}/gen_sync_bit[{bi}]/sync_ff0_q") for v in variants),
+                        f"{manifest_p}: unresolved vector hw_req_inputs gen_sync_bit[{bi}]/sync_ff0_q for {variants}",
+                    )
             for ce in manifest.get("clken_outputs", []):
                 cpin = ce.get("clken_pin", "")
                 check(cpin and matcher.match(cpin), f"{manifest_p}: unresolved clken_pin '{cpin}'")
-            for cs in manifest.get("default_view", {}).get("clock_sources", {}).values():
-                for tgt in cs.get("targets", []):
-                    if tgt.get("kind") == "pin":
-                        tp = str(tgt.get("path", "")).strip("/")
-                        check(tp and (tp in external or tp in bare or matcher.match(tp)),
-                              f"{manifest_p}: unresolved clock_sources target pin '{tp}'")
             for ri in manifest.get("reset_inputs", []):
                 for tgt in ri.get("targets", []):
                     if tgt.get("kind") == "pin":
@@ -836,7 +1066,6 @@ def verify_sdc_dir(block, stem, ir, matcher, scopes, ports, external, *, overvie
         count += run_scenario(cdc, cdc_text, "CDC mounted", {"CRG_SDC_HIER": "__OUTER__", "CRG_BLK_HIER": "__BLK__"}, macros, is_cdc=True)
 
     # 2. Static 3-dialect modes + dft_modes
-    dft_mode_names = ("stuckat_shift", "stuckat_capture", "atspeed_shift", "atspeed_capture", "mbist")
     mode_tags = [("default", "default", False)] + [(f"mode_{m.lower()}", m.lower(), True) for m in modes]
     for dialect in ("synopsys", "cadence", "vivado"):
         d_modes = directory / dialect / "modes"
@@ -853,6 +1082,25 @@ def verify_sdc_dir(block, stem, ir, matcher, scopes, ports, external, *, overvie
             standalone_txt = standalone_p.read_text(encoding="utf-8")
             check(not _STATIC_FORBIDDEN_RE.search(core_txt), f"{core_p}: contains forbidden dynamic Tcl construct")
             check(not _STATIC_FORBIDDEN_RE.search(standalone_txt), f"{standalone_p}: contains forbidden dynamic Tcl construct")
+            _verify_static_anchors(
+                core_p,
+                core_txt,
+                expected_inst_hier,
+                allow_ext_root=True,
+                allow_nested_ext=not overview,
+                allow_shared_root=overview,
+                allow_hw_req_cross=overview,
+            )
+            _verify_static_anchors(
+                standalone_p,
+                standalone_txt,
+                expected_inst_hier,
+                allow_ext_root=overview,
+                allow_nested_ext=False,
+                allow_shared_root=overview,
+                allow_hw_req_cross=overview,
+                stop_at_marker="# Unified Static Clock Groups & Layer 1 Bounds",
+            )
             if dialect == "vivado":
                 check("read_xdc -unmanaged" in core_txt, f"{core_p}: missing read_xdc -unmanaged header note")
                 check("read_xdc -unmanaged" in standalone_txt, f"{standalone_p}: missing read_xdc -unmanaged header note")
@@ -903,6 +1151,7 @@ def verify_sdc_dir(block, stem, ir, matcher, scopes, ports, external, *, overvie
             dft_txt = dft_p.read_text(encoding="utf-8")
             check(not _STATIC_FORBIDDEN_RE.search(dft_txt), f"{dft_p}: contains forbidden dynamic Tcl construct")
             check("# @dft_scan_en" in dft_txt, f"{dft_p}: missing # @dft_scan_en tag")
+            _verify_static_anchors(dft_p, dft_txt, expected_inst_hier)
             if dialect == "vivado":
                 check("read_xdc -unmanaged" in dft_txt, f"{dft_p}: missing read_xdc -unmanaged header note")
             dft_init = {"CRG_HIER_PREFIX": "__INST__"} if not overview else {"CRG_HIER_PREFIX": ""}
@@ -929,6 +1178,7 @@ def verify_sdc_dir(block, stem, ir, matcher, scopes, ports, external, *, overvie
                 dft_sa_txt = dft_sa_p.read_text(encoding="utf-8")
                 check(not _STATIC_FORBIDDEN_RE.search(dft_sa_txt), f"{dft_sa_p}: contains forbidden dynamic Tcl construct")
                 check("# @dft_scan_en" in dft_sa_txt, f"{dft_sa_p}: missing # @dft_scan_en tag")
+                _verify_static_anchors(dft_sa_p, dft_sa_txt, expected_inst_hier)
                 if dialect == "vivado":
                     check("read_xdc -unmanaged" in dft_sa_txt, f"{dft_sa_p}: missing read_xdc -unmanaged header note")
                 count += run_scenario(dft_sa_p, dft_sa_txt, f"{dialect}/dft/{dm}-standalone", {}, {}, is_dft=True, dialect=dialect)

@@ -1379,6 +1379,93 @@ def stitch_soc_crgs(crgs: list[AnalyzedCrg], *, entry_crg_id: str = "") -> Stitc
         raise SpecValidationError(boot_errors)
     check_warm_mux_branches(crg_by_mod, clocks=clk_links_by_dst, resets=rst_links_by_dst, partial=is_partial)
 
+    # Cross-CRG validation of optional YAML `hw_req_src_clk` launch clocks
+    hw_req_errors: list[str] = []
+    for c in ordered:
+        cid = c.spec.config.crg_id
+        for cn in c.spec.clk_nodes:
+            raw_hsrc = (cn.hw_req_src_clk or "").strip()
+            if not raw_hsrc or raw_hsrc.upper() == "EXTERNAL":
+                continue
+            if "." in raw_hsrc:
+                lhs, rhs = raw_hsrc.split(".", 1)
+                src_c = crg_by_mod.get(lhs)
+                if src_c is None:
+                    by_mid = [x for x in ordered if x.spec.config.mount_id == lhs]
+                    if len(by_mid) == 1:
+                        src_c = by_mid[0]
+                    elif len(by_mid) > 1:
+                        hw_req_errors.append(
+                            f"Cross-CRG hw_req_src_clk: {cid}.{cn.name} reference '{raw_hsrc}' is ambiguous "
+                            f"across CRGs {[x.spec.config.crg_id for x in by_mid]}"
+                        )
+                        continue
+                if src_c is None:
+                    by_mod = [x for x in ordered if x.spec.config.module_name == lhs]
+                    if len(by_mod) == 1:
+                        src_c = by_mod[0]
+                    elif len(by_mod) > 1:
+                        hw_req_errors.append(
+                            f"Cross-CRG hw_req_src_clk: {cid}.{cn.name} reference '{raw_hsrc}' is ambiguous "
+                            f"across CRGs {[x.spec.config.crg_id for x in by_mod]}"
+                        )
+                        continue
+                if src_c is None:
+                    if is_partial:
+                        warnings.append(
+                            f"{cid}: clock '{cn.name}' hw_req_src_clk '{raw_hsrc}' targets CRG '{lhs}' outside "
+                            f"partial-stitch scope '{scope_name}'; degraded to resolved_in_crg=false."
+                        )
+                    else:
+                        hw_req_errors.append(
+                            f"Cross-CRG hw_req_src_clk: {cid}.{cn.name} references unknown CRG '{lhs}' in '{raw_hsrc}'"
+                        )
+                    continue
+                if rhs not in src_c.clk_sources_map and rhs not in src_c.clk_nodes_map:
+                    hw_req_errors.append(
+                        f"Cross-CRG hw_req_src_clk: {cid}.{cn.name} references unknown clock '{rhs}' in CRG '{src_c.spec.config.crg_id}'"
+                    )
+                elif rhs in src_c.clk_sources_map and src_c.clk_sources_map[rhs].src_type == "SCAN":
+                    hw_req_errors.append(
+                        f"Cross-CRG hw_req_src_clk: {cid}.{cn.name} cannot target SCAN clock '{src_c.spec.config.crg_id}.{rhs}'"
+                    )
+                elif rhs in src_c.clk_nodes_map and src_c.clk_nodes_map[rhs].cell_type == "CLKEN":
+                    hw_req_errors.append(
+                        f"Cross-CRG hw_req_src_clk: {cid}.{cn.name} cannot target CLKEN pulse node '{src_c.spec.config.crg_id}.{rhs}'"
+                    )
+                elif (
+                    src_c.spec.config.crg_id != cid
+                    and rhs in src_c.clk_nodes_map
+                    and not src_c.clk_nodes_map[rhs].export_port
+                ):
+                    hw_req_errors.append(
+                        f"Cross-CRG hw_req_src_clk: {cid}.{cn.name} cannot target unexported internal clock "
+                        f"'{src_c.spec.config.crg_id}.{rhs}' (set export_port: true or reference an exported clock/source)"
+                    )
+            else:
+                if raw_hsrc in c.clk_sources_map or raw_hsrc in c.clk_nodes_map:
+                    continue
+                matches = [
+                    x for x in ordered
+                    if (raw_hsrc in x.clk_sources_map and x.clk_sources_map[raw_hsrc].src_type != "SCAN")
+                    or (raw_hsrc in x.clk_nodes_map and x.clk_nodes_map[raw_hsrc].export_port and x.clk_nodes_map[raw_hsrc].cell_type != "CLKEN")
+                ]
+                if not matches:
+                    hw_req_errors.append(
+                        f"Cross-CRG hw_req_src_clk: {cid}.{cn.name} clock '{raw_hsrc}' not found in stitched scope"
+                    )
+                elif len(matches) > 1:
+                    hw_req_errors.append(
+                        f"Cross-CRG hw_req_src_clk: {cid}.{cn.name} bare clock '{raw_hsrc}' is ambiguous across "
+                        f"{[x.spec.config.crg_id for x in matches]} — qualify as '<crg_id>.{raw_hsrc}'"
+                    )
+                elif raw_hsrc in matches[0].clk_nodes_map and matches[0].clk_nodes_map[raw_hsrc].cell_type == "CLKEN":
+                    hw_req_errors.append(
+                        f"Cross-CRG hw_req_src_clk: {cid}.{cn.name} cannot target CLKEN pulse node '{matches[0].spec.config.crg_id}.{raw_hsrc}'"
+                    )
+    if hw_req_errors:
+        raise SpecValidationError(hw_req_errors)
+
     return StitchedSoc(
         crgs=ordered,
         entry_crg_id=entry_crg.spec.config.crg_id,
