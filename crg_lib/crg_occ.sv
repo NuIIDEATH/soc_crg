@@ -45,17 +45,20 @@ module crg_occ #(
 );
 
 `ifdef CRG_TECH_DFT_OCC
-    /* verilator lint_off UNUSEDSIGNAL */
-    logic unused_occ_dft;
-    assign unused_occ_dft = &{1'b0, dft_rst_bypass, dft_rst_n};
-    /* verilator lint_on UNUSEDSIGNAL */
+    logic occ_rst_n;
+    crg_dft_rst_mux u_occ_dft_rst_mux (
+        .func_rst_n     (rst_n),
+        .dft_rst_n      (dft_rst_n),
+        .dft_rst_bypass (dft_rst_bypass),
+        .rst_out_n      (occ_rst_n)
+    );
 
     dft_occ_macro #(
         .CAPTURE_PULSES (CAPTURE_PULSES)
     ) u_occ_macro (
         .fast_clk     (fast_clk),
         .slow_clk     (scan_clk),
-        .rst_n        (rst_n),
+        .rst_n        (occ_rst_n),
         .scan_mode    (scan_mode),
         .atpg_mode    (atpg_mode),
         .atspeed_mode (atspeed_mode),

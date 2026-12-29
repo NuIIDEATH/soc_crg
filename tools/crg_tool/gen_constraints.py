@@ -506,7 +506,7 @@ def _emit_dont_touch_body(crg: AnalyzedCrg) -> list[str]:
         ]
     )
 
-    if crg.spec.config.dft_occ_mode == "INTERNAL":
+    if crg.spec.config.dft_occ_mode == "INTERNAL" and any(n.cell_type == "OCC" for n in crg.spec.clk_nodes):
         lines.append('_crg_apply_preserve "${_hp}u_clk_tree/*/shift_active*" dont_touch')
     for stub in sorted(stubs):
         lines.append(f'_crg_keep_hierarchy "${{_hp}}{stub}" 1')
@@ -984,11 +984,16 @@ def _write_jg_waivers(out_dir: Path, name: str, crgs: list[AnalyzedCrg],
             )
         plan = _apb_reset_plan(c)
         if plan.warm and plan.por_sync:
-            src_rst = (
-                f"{hp}u_sync_apb_src_rst.rst_sync_out_q"
-                if plan.external
-                else f"{hp}u_rst_tree.u_{cfg.apb_rst_name}.rst_sync_out_q"
-            )
+            if plan.external:
+                src_rst = f"{hp}u_sync_apb_src_rst.rst_sync_out_q"
+            else:
+                apb_rn = c.rst_nodes_map.get(cfg.apb_rst_name)
+                if apb_rn is not None and apb_rn.rst_mode in {"CBC_ASYNC", "CBC_SYNC_CLKON"}:
+                    src_rst = f"{hp}u_rst_tree.u_cbc_{cfg.apb_rst_name}.rst_fsm_n_q"
+                elif apb_rn is not None and apb_rn.rst_mode == "ASYNC_PASS":
+                    src_rst = f"{hp}u_rst_tree.u_dft_rst_{cfg.apb_rst_name}.rst_out_n"
+                else:
+                    src_rst = f"{hp}u_rst_tree.u_{cfg.apb_rst_name}.rst_sync_out_q"
             dst_rst = f"{hp}u_sync_por_apb.rst_sync_out_q"
             waiver(
                 "RDC_RS_DFRS",
@@ -1531,32 +1536,51 @@ def write_full_soc_constraints(soc: StitchedSoc, out_dir: Path) -> list[Path]:
     vc_parts.extend(mixed_stages_warn)
     min_rst_stages = min((_min_rst_depth(c) for c in soc.crgs), default=2)
     vc_parts.extend(_vc_setup(pfx, min_cdc_stages, min_rst_stages))
+    vc_emitted_rsts: set[str] = set()
+    shared_rst_groups: dict[tuple[str, str], list[tuple[str, str, bool]]] = defaultdict(list)
+    shared_rst_names_by_crg: dict[str, set[str]] = defaultdict(set)
+    # Collect partial-stitch external boundary resets and same-name POR roots cleanly without duplicate create_reset -name
+    por_roots_by_name: dict[str, list[tuple[str, str, bool]]] = defaultdict(list)
+    for c in soc.crgs:
+        for rs in c.spec.rst_sources:
+            if rs.src_type == "POR":
+                por_roots_by_name[rs.name].append((c.spec.config.crg_id, rs.name, rs.active_low))
+
     if soc.is_partial and soc.external_rst_ins:
-        ext_rst_groups: dict[tuple[str, str], list] = defaultdict(list)
+        ext_rst_by_name: dict[str, list[tuple[str, str, bool]]] = defaultdict(list)
         for ep in soc.external_rst_ins:
-            ext_rst_groups[(ep.from_crg or "", ep.up_sig)].append(ep)
-        for (from_crg, up_sig), eps in ext_rst_groups.items():
-            sense = "low" if eps[0].active_low else "high"
-            if len(eps) == 1:
-                ep = eps[0]
-                vc_parts.append(f"set _hp_ext [_crg_hp {ep.dst_crg}]")
+            entry = (ep.dst_crg, ep.dst_signal, ep.active_low)
+            if entry not in ext_rst_by_name[ep.up_sig]:
+                ext_rst_by_name[ep.up_sig].append(entry)
+        for up_sig, entries in ext_rst_by_name.items():
+            # Merge any same-name POR roots into the same create_reset to avoid duplicate -name
+            if up_sig in por_roots_by_name:
+                for p_ent in por_roots_by_name.pop(up_sig):
+                    if p_ent not in entries:
+                        entries.append(p_ent)
+                    shared_rst_names_by_crg[p_ent[0]].add(p_ent[1])
+            if len({e[2] for e in entries}) != 1:
+                raise ValueError(f"Conflicting reset polarity for external reset {up_sig}")
+            sense = "low" if entries[0][2] else "high"
+            vc_emitted_rsts.add(up_sig)
+            if len(entries) == 1:
+                r_cid, r_sig, _ = entries[0]
+                vc_parts.append(f"set _hp_ext [_crg_hp {r_cid}]")
                 vc_parts.append(
-                    f'if {{$_hp_ext eq ""}} {{ create_reset -name {up_sig} -async -sense {sense} [get_ports {ep.dst_signal}] }} '
-                    f'else {{ create_reset -name {up_sig} -async -sense {sense} [get_pins "${{_hp_ext}}{ep.dst_signal}"] }}'
+                    f'if {{$_hp_ext eq ""}} {{ create_reset -name {up_sig} -async -sense {sense} [get_ports {r_sig}] }} '
+                    f'else {{ create_reset -name {up_sig} -async -sense {sense} [get_pins "${{_hp_ext}}{r_sig}"] }}'
                 )
             else:
                 vc_parts.append('set _ext_rst_pins ""')
-                for ep in eps:
-                    vc_parts.append(f"set _hp_ext [_crg_hp {ep.dst_crg}]")
+                for r_cid, r_sig, _ in entries:
+                    vc_parts.append(f"set _hp_ext [_crg_hp {r_cid}]")
                     vc_parts.append(
-                        f'if {{$_hp_ext eq ""}} {{ append_to_collection _ext_rst_pins [get_ports {ep.dst_signal}] }} '
-                        f'else {{ append_to_collection _ext_rst_pins [get_pins "${{_hp_ext}}{ep.dst_signal}"] }}'
+                        f'if {{$_hp_ext eq ""}} {{ append_to_collection _ext_rst_pins [get_ports {r_sig}] }} '
+                        f'else {{ append_to_collection _ext_rst_pins [get_pins "${{_hp_ext}}{r_sig}"] }}'
                     )
                 vc_parts.append(f"create_reset -name {up_sig} -async -sense {sense} $_ext_rst_pins")
     # Shared-root broadcast resets (e.g. chip-top por_rst_n fanning out in parallel to top + sub-CRGs):
     # aggregate ALL fanout pins into one VC SpyGlass create_reset so downstream CRGs are never undeclared!
-    shared_rst_groups: dict[tuple[str, str], list[tuple[str, str, bool]]] = defaultdict(list)
-    shared_rst_names_by_crg: dict[str, set[str]] = defaultdict(set)
     for lk in soc.reset_links:
         if not lk.is_shared_root:
             continue
@@ -1574,12 +1598,7 @@ def write_full_soc_constraints(soc: StitchedSoc, out_dir: Path) -> list[Path]:
             shared_rst_groups[key].append((lk.dst_crg, lk.dst_signal, dst_alow))
         shared_rst_names_by_crg[lk.dst_crg].add(lk.dst_signal)
 
-    roots = defaultdict(list)
-    for c in soc.crgs:
-        for rs in c.spec.rst_sources:
-            if rs.src_type == "POR":
-                roots[rs.name].append((c.spec.config.crg_id, rs.name, rs.active_low))
-    for name, pins in roots.items():
+    for name, pins in por_roots_by_name.items():
         if len(pins) < 2:
             continue
         if len({pin[2] for pin in pins}) != 1:
@@ -1593,6 +1612,9 @@ def write_full_soc_constraints(soc: StitchedSoc, out_dir: Path) -> list[Path]:
     if shared_rst_groups:
         vc_parts.append("# --- Shared-Root Broadcast Resets (parallel fanout across TOP + Sub-CRGs) ---")
         for (_, up_sig), entries in shared_rst_groups.items():
+            if up_sig in vc_emitted_rsts:
+                continue
+            vc_emitted_rsts.add(up_sig)
             sense = "low" if entries[0][2] else "high"
             vc_parts.append('set _shared_rst_pins ""')
             for r_cid, r_sig, _ in entries:
@@ -1604,7 +1626,6 @@ def write_full_soc_constraints(soc: StitchedSoc, out_dir: Path) -> list[Path]:
             vc_parts.append(f"create_reset -name {up_sig} -async -sense {sense} $_shared_rst_pins")
         vc_parts.append("")
 
-    vc_emitted_rsts: set[str] = set()
     for crg in soc.crgs:
         cid_c = crg.spec.config.crg_id
         vc_parts.extend(

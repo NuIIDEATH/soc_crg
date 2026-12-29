@@ -42,16 +42,16 @@ module tb_stress_primitives;
                 // Direct non-zero handover ch1 -> ch2 must never glitch or collide
                 sel=2;
                 #40000;
-                assert (active==2);
+                assert (active==2) else $fatal(1,"mux active!=2 got %b",active);
                 sel=4;
                 #40000;
-                assert (active==4);
+                assert (active==4) else $fatal(1,"mux active!=4 got %b",active);
             end
             sel=3'(1 << $urandom_range(0,2));
             #($urandom_range(50,3800));
             if (i%11==0) begin
                 #40000;
-                assert (active==sel);
+                assert (active==sel) else $fatal(1,"mux active %b != sel %b",active,sel);
             end
         end
         done[0]=1;
@@ -70,7 +70,7 @@ module tb_stress_primitives;
         last_occ=$time;
     end
     always @(occ.fast_gated or occ.scan_gated)
-        assert (!(occ.fast_gated && occ.scan_gated));
+        assert (!(occ.fast_gated && occ.scan_gated)) else $fatal(1,"occ fast/scan overlap");
     initial begin
         logic [3:0] mask;
         int start;
@@ -84,7 +84,7 @@ module tb_stress_primitives;
                 @(negedge scan);
             end
             #1;
-            assert (occ.cap_mask_q==mask);
+            assert (occ.cap_mask_q==mask) else $fatal(1,"occ mask %b != %b",occ.cap_mask_q,mask);
             park=i[0];
             #($urandom_range(1,2*half_scan-2));
             se=0;
@@ -93,7 +93,7 @@ module tb_stress_primitives;
             mask=occ.cap_mask_q;
             #16000;
             assert (pulses-start==$countones(mask)) else $fatal(1,"capture %b got %d",mask,pulses-start);
-            assert (occ.capture_done_q);
+            assert (occ.capture_done_q) else $fatal(1,"occ capture_done_q not set");
             #($urandom_range(1,half_scan));
             se=1;
             park=0;
@@ -114,13 +114,13 @@ module tb_stress_primitives;
         bit [5:0] visited;
         bit was_parked;
         always @(negedge fast) if (rst_n) visited[cbc.state_q]=1;
-        always @(released) if (rst_n && m==0) assert (en==0);
+        always @(released) if (rst_n && m==0) assert (en==0) else $fatal(1,"cbc async en!=0 on rst edge");
         always @(negedge fast) if (rst_n) begin
-            if (m==1 && cbc.state_q==0) assert (&en);
+            if (m==1 && cbc.state_q==0) assert (&en) else $fatal(1,"cbc sync_clkon en!=all1 in reset");
             // Busy reflects the preceding FSM sample.
-            if (was_parked) assert (!busy);
+            if (was_parked) assert (!busy) else $fatal(1,"cbc busy stuck while parked");
             was_parked = cbc.state_q==5;
-            if (was_parked) assert (en==0 && !released && !ack);
+            if (was_parked) assert (en==0 && !released && !ack) else $fatal(1,"cbc parked state invariant");
             if (!done[m+2]) begin sw=3'($urandom); hw=3'($urandom); end
         end
         initial begin
@@ -132,12 +132,12 @@ module tb_stress_primitives;
                 #($urandom_range(1,2400)) parent=1;
                 #($urandom_range(1,11500)) req=0;
                 #18000;
-                assert (!released && !ack && !busy && en==0);
+                assert (!released && !ack && !busy && en==0) else $fatal(1,"cbc reset assert settle failed");
                 req=1;
                 #18000;
-                assert (released && ack && !busy);
+                assert (released && ack && !busy) else $fatal(1,"cbc reset release settle failed");
             end
-            assert (visited == (m==0 ? 6'b111101 : 6'b101111));
+            assert (visited == (m==0 ? 6'b111101 : 6'b101111)) else $fatal(1,"cbc visited=%b",visited);
             done[m+2]=1;
         end
 
@@ -171,7 +171,7 @@ module tb_stress_primitives;
                 if (rst_n) assert ($time-prev_edge>=500) else $fatal(1,"divider runt");
                 prev_edge=$time;
             end
-            always @(negedge fast) if (rst_n && !enabled[j]) assert (!out_clk[j]);
+            always @(negedge fast) if (rst_n && !enabled[j]) assert (!out_clk[j]) else $fatal(1,"sync_div clk high while disabled");
         end
         initial begin
             #30000;
@@ -189,7 +189,7 @@ module tb_stress_primitives;
                 gates=4'($urandom);
                 requests=4'($urandom);
                 #12000;
-                assert (enabled==(gates|requests));
+                assert (enabled==(gates|requests)) else $fatal(1,"sync_div enabled %b != %b",enabled,(gates|requests));
                 gates=15; requests=0;
                 #12000;
             end

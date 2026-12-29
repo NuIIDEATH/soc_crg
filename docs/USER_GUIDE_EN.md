@@ -75,7 +75,7 @@ python3 tools/crg_gen.py <spec1.xlsx|yaml> [spec2.xlsx|yaml ...] [OPTIONS]
 
 ---
 
-Each explicit export directory overrides only that format. A snapshot reflects the source before temporary CLI overrides. Recursive exports update `spec_file` links by format. With `--no-recurse`, only the current level is exported and its child references stay unchanged. Automatic exports skip source paths. Explicit destinations can overwrite originals. Keep YAML for `hw_clk_ack` and active-high reset outputs, which the workbook omits with a warning.
+Each explicit export directory overrides only that format. A snapshot reflects the source before temporary CLI overrides. Recursive exports update `spec_file` links by format. With `--no-recurse`, only the current level is exported and its child references stay unchanged. Automatic exports skip source paths. Explicit destinations can overwrite originals. Keep YAML for `hw_clk_ack`, `allow_lower_asil: true`, and active-high reset outputs, which the workbook omits with a warning.
 
 ## 3. Specification Guide (3-Sheet XLSX & YAML SSOT)
 
@@ -102,7 +102,7 @@ Each explicit export directory overrides only that format. A snapshot reflects t
   * `Lock Gate` (`Y`/`N`): Valid for `PLL`/`LOCAL_PLL` (default `Y`) and `PAD` (default `N`). `Y` inserts `crg_pll_gate` (`<src>_lock` port + lock-synchronized gating + `PLL_STATUS` CSR); `N` omits lock gating (PLLs still get `u_dft_pll_bypass_*`).
   * `Source Pin`: Standalone `*_standalone.sdc` uses the named input port. In single-block `*_core.sdc`, a macro pin (`u_pll/OUT`) is prefixed by `CRG_BLK_HIER_PREFIX` (defaults to empty, does not auto-derive parent of `CRG_HIER_PREFIX`); root scope and physical targets are exported in Manifest v1.2 `clock_sources`. Stitched views resolve actual source locations (blank = default port/CRG pin; `i_clk` = top port; `u_pll/OUT` = macro pin; `CRG_PIN` = force CRG boundary pin).
 * **`[RST_SOURCES]`**: Root reset inputs (`POR`, `WDT`, `SW_GLB`, `EXT`, `DBG`, `TOP_IN`). Non-`POR`/`TOP_IN` sources are automatically recorded by `crg_rst_cause` (cold-POR sticky latch); `WDT`/`DBG` sources also get software mask bits in `RST_MASK`.
-* **`[MODES]`**: Up to 8 Operating Modes / DVFS voltage corners (e.g., `LP`, `NOM`, `TURBO`). `Sub Modes` maps parent modes to child CRG modes (e.g., `cpu=NOM, npu=TURBO`).
+* **`[MODES]`**: 8 default Operating Mode / DVFS voltage corner slots (expanding automatically for more modes; e.g., `LP`, `NOM`, `TURBO`). `Sub Modes` maps parent modes to child CRG modes (e.g., `cpu=NOM, npu=TURBO`).
 * Enter each child instance in the parent’s `[SUB_CRGS]` table. Repeat `Spec File` with a unique `Mount ID`, `Hier Path` and `APB Offset` per instance. Use `Port Map` for local aliases.
 
 ### 3.2 Sheet 2: `2_Clock_Tree` (1 Row = 1 Clock Channel)
@@ -148,8 +148,8 @@ python3 tools/crg_gen.py specs/top_crg.xlsx -o build/crg --export-yaml specs/yam
 # Generate RTL + invoke PeakRDL automatically
 python3 tools/crg_gen.py specs/top_crg.xlsx -o build/crg --run-peakrdl
 
-# Lint with Verilator (-Wall)
-verilator --lint-only -Wall -f build/crg/soc_overview/rtl/soc_full_crg_filelist_abs.f
+# Lint & cross-verify RTL, SVA, RDL, IR, SDC, CTS and Manifests
+python3 tools/verify_artifacts.py build/crg
 ```
 *Note*: Behavioral `crg_lib` requires no macro defines for simulation. For ASIC gate-level synthesis, pass `+define+CRG_TECH_ASIC_STD`.
 
@@ -207,7 +207,7 @@ Perform multi-CRG stitching inside `soc_crg` via `[SUB_CRGS]` to produce unified
 During MBIST, asserting `dft_rst_n=0` also resets the lock qualification chain through `por_rst_dft_n`. Outputs of `crg_pll_gate` may stop. Stop issuing transactions first. Keep the reference and PLL running, release reset and wait for lock synchronization and gate reopening before starting the memory test. Use an independent clock for the wait.
 
 For emulation, verify odd dividers, both-edge logic and low-level gate latches against the target clock model. Check duty cycle, pulse count and half-cycle timing after conversion.
-Use `dft_occ_mode = PLACEHOLDER` for downstream OCC insertion. The DFT flow defines test clocks. The generator omits scan SDC files.
+Use `dft_occ_mode = PLACEHOLDER` for downstream OCC insertion. The DFT flow defines test clocks; the generator omits legacy test-clock scan SDC files (static CRG-internal DFT case-analysis files live under `sdc/<dialect>/dft_modes/`).
 1. Read `constraints/<scope>_dft_handoff.yaml` for OCC insertion points, 6-mode control port truth tables (including `MBIST`), and reset bypass maps.
 2. Source `constraints/<scope>_dft_nonscan.tcl` (keeps `u_csr` scannable; excludes all clock/reset/sync/CBC/cause flops).
 3. Load one of the 5 static DFT mode files under `sdc/<dialect>/dft_modes/<scope>_dft_{stuckat_shift,stuckat_capture,atspeed_shift,atspeed_capture,mbist}.sdc` with `CRG_HIER_PREFIX` set (lines tagged `;# @dft_scan_en` may be stripped when the DFT tool owns `scan_en`).

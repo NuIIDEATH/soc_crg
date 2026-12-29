@@ -710,6 +710,9 @@ def _parse_port_map_str(raw: str, ctx: str, errors: list[str]) -> dict[str, str]
             continue
         k, v = [p.strip() for p in tok.split("=", 1)]
         _check_ident(k, f"{ctx}.port_map.{k}", errors)
+        if not v:
+            errors.append(f"{ctx}.port_map.{k}: mapping target cannot be empty")
+            continue
         pmap[k] = v
     return pmap
 
@@ -1194,6 +1197,7 @@ def _lower_clock_row(row_num: int, r: dict[str, str], spec: CrgSpec, errors: lis
     for k, v in r.items():
         if k.startswith("mode:") and v.strip():
             mname = k.split(":", 1)[1].strip().upper()
+            _check_ident(mname, f"{ctx}.modes.{mname}", errors)
             _ensure_mode_registered(spec, mname)
             row_modes[mname] = v.strip()
     if row_modes:
@@ -1300,9 +1304,19 @@ def _load_crg_spec_xlsx(path_obj: Path) -> CrgSpec:
     if "CONFIG" not in sections:
         raise SpecValidationError([f"{path_obj.name}: Sheet '1_Overview' missing [CONFIG] section"])
 
-    cfg_kv = {r.get("key", "").strip().lower(): r.get("value", "").strip() for _, r in sections["CONFIG"] if r.get("key")}
+    cfg_kv: dict[str, str] = {}
+    for row_num, r in sections["CONFIG"]:
+        raw_k = r.get("key", "").strip().lower()
+        if not raw_k:
+            continue
+        if raw_k in cfg_kv:
+            errors.append(f"{path_obj.name}:1_Overview[CONFIG] row {row_num}: duplicate parameter '{raw_k}'")
+            continue
+        cfg_kv[raw_k] = r.get("value", "").strip()
     if "instance_name" in cfg_kv:
         errors.append("Unknown CONFIG.instance_name. Set Mount ID in the parent [SUB_CRGS] table.")
+    unknown_cfg = {k: v for k, v in cfg_kv.items() if k != "instance_name"}
+    _check_unknown_keys(unknown_cfg, _YAML_CONFIG_KEYS, f"{path_obj.name}:1_Overview[CONFIG]", errors)
     spec.config = _build_global_config(cfg_kv, errors)
     mod = spec.config.module_name
 
@@ -1878,7 +1892,7 @@ def expand_sub_crgs(
 
             next_mp = child_spec.config.block_hier
             child_apb_off_explicit = parent_apb_off_explicit or m.apb_offset_explicit
-            if child_apb_off_explicit or child_raw.config.apb_base_addr_explicit:
+            if m.apb_offset_explicit or child_raw.config.apb_base_addr_explicit:
                 child_spec.config.apb_base_addr = _add_hex_offsets(child_apb_off, child_raw.config.apb_base_addr)
                 child_spec.config.apb_base_addr_explicit = True
             else:
@@ -1897,7 +1911,7 @@ def expand_sub_crgs(
                     visiting | {sub_p},
                 )
 
-    _walk(root_spec, rp.parent, "", root_spec.config.mount_prefix, "0x0000_0000", False, {rp})
+    _walk(root_spec, rp.parent, "", root_spec.config.block_hier.strip("/"), "0x0000_0000", False, {rp})
     if errors:
         raise SpecValidationError(errors)
     return root_spec, expanded, raw_by_mod

@@ -156,8 +156,18 @@ module crg_clk_obs #(
 
     generate
         if (ALLOW_DIV1) begin : gen_allow_div1
+            // Latch bypass select only while both mux inputs are quiescent LOW
+            // to prevent multi-bit CDC skew or mid-pulse glitch on u_obs_div1_mux.
+            logic bypass_div1_q;
+            always_ff @(posedge clk_selected or negedge rst_sync_n) begin
+                if (!rst_sync_n) begin
+                    bypass_div1_q <= 1'b0;
+                end else if (!obs_en_sync && !obs_out_q) begin
+                    bypass_div1_q <= (obs_div_sync == '0);
+                end
+            end
             logic bypass_div1;
-            assign bypass_div1 = (~scan_mode) & (obs_div_sync == '0);
+            assign bypass_div1 = (~scan_mode) & bypass_div1_q;
 `ifdef CRG_TECH_FPGA
             assign clk_obs_out = bypass_div1 ? clk_gated_in : obs_out_q;
 `else

@@ -12,6 +12,7 @@ import copy
 import contextlib
 import json
 import math
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -277,6 +278,8 @@ def main(argv: list[str] | None = None) -> int:
                     child = (source.parent / mount.spec_file).resolve()
                     if child in names:
                         mount.spec_file = f"{names[child]}.{ext}"
+                    elif child.exists():
+                        mount.spec_file = Path(os.path.relpath(child, dest.parent.resolve())).as_posix()
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 if ext == "yaml":
                     dest.write_text(spec_to_yaml(exported), encoding="utf-8")

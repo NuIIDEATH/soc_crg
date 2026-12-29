@@ -386,3 +386,106 @@ reset_tree: []
         core_al = out_al / "sdc/cadence/modes/top_crg_default_core.sdc"
         with self.change(core_al, '"${_crg_hp}dft_scan_mode"', '"dft_scan_mode"'), self.assertRaises(ValueError):
             verify(out_al, tool="none")
+
+    def test_full_repo_audit_regressions(self):
+        """Lock down full-repo audit findings across schema, graph, stitch, diff, sdc, constraints, sva."""
+        from crg_tool.gen_constraints import generate_dont_touch_tcl
+        from crg_tool.gen_sva import generate_sva_sv
+
+        # SCH-8: single-CRG PLL ref_clk cycle rejected
+        cyc_doc = {
+            "config": {"module_name": "cyc_crg", "crg_role": "TOP", "subsys_name": "SYS",
+                       "apb_base_addr": "0x0", "apb_clk_name": "osc", "apb_rst_name": "por_rst_n", "por_rst_name": "por_rst_n"},
+            "clk_sources": [
+                {"name": "osc", "src_type": "OSC", "freq_mhz_max": 24, "async_group": "g_osc"},
+                {"name": "pll_a", "src_type": "PLL", "freq_mhz_max": 400, "ref_clk": "clk_a", "async_group": "g_pa"},
+            ],
+            "rst_sources": [{"name": "por_rst_n", "src_type": "POR", "active_low": True}],
+            "clock_tree": [{"subsystem": "SYS", "clk_name": "clk_a", "clk_src": "pll_a", "export_port": True}],
+            "reset_tree": [],
+        }
+        p_cyc = self.d / "cyc.yaml"
+        p_cyc.write_text(dump_yaml(cyc_doc))
+        with self.assertRaisesRegex(SpecValidationError, "Cycle detected|cycle"):
+            analyze_crg(load_crg_spec(p_cyc))
+
+        # SCH-9: invalid YAML auto-registered mode name rejected
+        badm_doc = {
+            "config": {"module_name": "badm_crg", "crg_role": "TOP", "subsys_name": "SYS",
+                       "apb_base_addr": "0x0", "apb_clk_name": "osc", "apb_rst_name": "por_rst_n", "por_rst_name": "por_rst_n"},
+            "clk_sources": [{"name": "osc", "src_type": "OSC", "freq_mhz_max": 24, "async_group": "g_osc"}],
+            "rst_sources": [{"name": "por_rst_n", "src_type": "POR", "active_low": True}],
+            "clock_tree": [{"subsystem": "SYS", "clk_name": "clk_a", "clk_src": "osc", "icg_mode": "SW_ON",
+                            "modes": {"LP/1": "OFF"}, "export_port": True}],
+            "reset_tree": [],
+        }
+        p_badm = self.d / "badm.yaml"
+        p_badm.write_text(dump_yaml(badm_doc))
+        with self.assertRaises(SpecValidationError):
+            load_crg_spec(p_badm)
+
+        # CON-1 + SVA-1: dft_occ_mode=INTERNAL with 0 OCC omits shift_active*; cbc_post_cycles=0 SVA uses $past
+        occ0_doc = {
+            "config": {"module_name": "occ0_crg", "crg_role": "TOP", "subsys_name": "SYS",
+                       "apb_base_addr": "0x0", "apb_clk_name": "osc", "apb_rst_name": "por_rst_n", "por_rst_name": "por_rst_n",
+                       "dft_occ_mode": "INTERNAL", "cbc_post_cycles": 0},
+            "clk_sources": [{"name": "osc", "src_type": "OSC", "freq_mhz_max": 100, "async_group": "g_osc"}],
+            "rst_sources": [{"name": "por_rst_n", "src_type": "POR", "active_low": True}],
+            "clock_tree": [{"subsystem": "SYS", "clk_name": "clk_a", "clk_src": "osc", "icg_mode": "SW_ON", "export_port": True}],
+            "reset_tree": [{"subsystem": "SYS", "rst_name": "rst_a_n", "rst_src": "por_rst_n", "sync_clk": "osc",
+                            "rst_mode": "CBC_ASYNC", "cbc_clks": "clk_a", "sw_rst": "SW_REL", "export_port": True}],
+        }
+        p_occ0 = self.d / "occ0.yaml"
+        p_occ0.write_text(dump_yaml(occ0_doc))
+        c_occ0 = analyze_crg(load_crg_spec(p_occ0))
+        self.assertNotIn("shift_active", generate_dont_touch_tcl(c_occ0))
+        self.assertIn("$past(", generate_sva_sv(c_occ0))
+
+        # SCH-3 + SDC-1: partial stitch shared external freq conflict rejected; mixed port+pin emits single create_clock
+        def _ext_sub(name, addr, freq, sp, alow=True):
+            p = self.d / f"{name}.yaml"
+            p.write_text(dump_yaml({
+                "config": {"module_name": name, "crg_role": "SUBSYS", "subsys_name": "S",
+                           "hier_instance": f"u_{name}", "apb_base_addr": addr,
+                           "apb_clk_name": "clk_in", "apb_rst_name": "por_rst_n", "por_rst_name": "por_rst_n"},
+                "clk_sources": [{"name": "clk_in", "src_type": "TOP_IN", "freq_mhz_max": freq,
+                                 "from_crg": "top_crg", "src_signal": "clk_sys", "source_pin": sp, "async_group": "g_s"}],
+                "rst_sources": [
+                    {"name": "por_rst_n", "src_type": "POR", "active_low": True},
+                    {"name": "rst_in_n", "src_type": "TOP_IN", "active_low": alow, "from_crg": "top_crg", "src_signal": "rst_sys_n"},
+                ],
+                "clock_tree": [{"subsystem": "S", "clk_name": "clk_o", "clk_src": "clk_in", "icg_mode": "SW_ON", "export_port": True}],
+                "reset_tree": [],
+            }))
+            return p
+
+        with self.assertRaisesRegex(SpecValidationError, "freq_mhz_max conflict"):
+            stitch_soc_crgs([analyze_crg(load_crg_spec(_ext_sub("fa", "0x0", 100, ""))),
+                             analyze_crg(load_crg_spec(_ext_sub("fb", "0x1000", 400, "")))])
+        with self.assertRaisesRegex(SpecValidationError, "active_low polarity conflict"):
+            stitch_soc_crgs([analyze_crg(load_crg_spec(_ext_sub("pa", "0x0", 100, "", True))),
+                             analyze_crg(load_crg_spec(_ext_sub("pb", "0x1000", 100, "", False)))])
+        out_mix = self.d / "out_mix"
+        self.assertEqual(crg_gen.main([str(_ext_sub("ma", "0x0", 100, "board_clk")),
+                                       str(_ext_sub("mb", "0x1000", 100, "")), "--run-peakrdl", "-o", str(out_mix)]), 0)
+        mix_cad = (out_mix / "ma_overview/sdc/cadence/modes/ma_default_core.sdc").read_text()
+        mix_viv = (out_mix / "ma_overview/sdc/vivado/modes/ma_default_core.sdc").read_text()
+        self.assertIn("[add_to_collection [get_ports board_clk]", mix_cad)
+        self.assertIn("[concat [get_ports board_clk]", mix_viv)
+        self.assertNotIn(" -add ", mix_cad)
+        verify(out_mix, tool="none")
+
+        # DIFF-1 + DIFF-2 + DIFF-3 + DIFF-4
+        from crg_tool.gen_docs import analyzed_crg_to_ir_dict
+        ir0 = analyzed_crg_to_ir_dict(c_occ0)
+        ir_soc0 = load_yaml(dump_yaml(ir0))
+        ir_soc1 = load_yaml(dump_yaml(ir0))
+        ir_soc0["config"].update(apb_base_addr="0x00000000", apb_base_addr_explicit=False)
+        ir_soc1["config"].update(apb_base_addr="0x40010000", apb_base_addr_explicit=True)
+        brk_own, nb_own = crg_diff.diff_ir_dicts(ir_soc0, ir_soc1)
+        self.assertEqual(brk_own, [])
+        self.assertTrue(any("ownership changed" in m for m in nb_own), nb_own)
+        ir_anc = load_yaml(dump_yaml(ir0))
+        ir_anc["config"]["auto_clk_anchor"] = False
+        brk_anc, _ = crg_diff.diff_ir_dicts(ir0, ir_anc)
+        self.assertTrue(any("auto_clk_anchor" in m for m in brk_anc), brk_anc)

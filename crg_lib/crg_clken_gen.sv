@@ -52,12 +52,16 @@ module crg_clken_gen #(
 );
 
     localparam logic [DIV_W-1:0] ONE_VAL     = DIV_W'(1);
-    localparam logic [DIV_W-1:0] MIN_DIV_VAL = (MIN_DIV < 1) ? ONE_VAL : DIV_W'(MIN_DIV);
-    localparam logic [DIV_W-1:0] MAX_DIV_VAL = (MAX_DIV > 0) ? DIV_W'(MAX_DIV) : {DIV_W{1'b1}};
-    localparam logic [DIV_W-1:0] DEF_DIV_VAL = (DEFAULT_DIV < MIN_DIV)
-                                               ? MIN_DIV_VAL
-                                               : ((MAX_DIV > 0 && DEFAULT_DIV > MAX_DIV)
-                                                  ? MAX_DIV_VAL : DIV_W'(DEFAULT_DIV));
+    localparam logic [DIV_W-1:0] ALL_ONES    = {DIV_W{1'b1}};
+    localparam int               MAX_ENC     = int'(ALL_ONES);
+    localparam int               EFF_MIN     = (MIN_DIV < 1) ? 1 : ((MIN_DIV > MAX_ENC) ? MAX_ENC : MIN_DIV);
+    localparam int               EFF_MAX     = (MAX_DIV <= 0 || MAX_DIV > MAX_ENC) ? MAX_ENC
+                                               : ((MAX_DIV < EFF_MIN) ? EFF_MIN : MAX_DIV);
+    localparam int               EFF_DEF     = (DEFAULT_DIV < EFF_MIN) ? EFF_MIN
+                                               : ((DEFAULT_DIV > EFF_MAX) ? EFF_MAX : DEFAULT_DIV);
+    localparam logic [DIV_W-1:0] MIN_DIV_VAL = DIV_W'(EFF_MIN);
+    localparam logic [DIV_W-1:0] MAX_DIV_VAL = DIV_W'(EFF_MAX);
+    localparam logic [DIV_W-1:0] DEF_DIV_VAL = DIV_W'(EFF_DEF);
 
     // 0. Synchronize async reset release into clk_in domain
     logic rst_sync_n;

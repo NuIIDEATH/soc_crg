@@ -28,7 +28,7 @@ Allowed top-level mapping keys:
 | `crg_role` | `TOP` \| `SUBSYS` | `"TOP"` | Hierarchy role |
 | `subsys_name` | identifier | `"TOP"` | Subsystem owner (upper-cased) |
 | `block_hier` | path | `""` | Container hierarchy inside physical block |
-| `crg_hier` | path | `""` | CRG instance name inside container |
+| `crg_hier` | path | `""` (`u_<module_name>` if omitted) | CRG instance name inside container |
 | `hier_instance` | path | `""` | Combined alias for `block_hier/crg_hier` |
 | `apb_base_addr` | hex/int (optional) | `""` (`"0x0000_0000"`) | CSR base aligned to 2^apb_addr_width bytes; omit to delegate global base allocation to top-level `soc_csr_gen` Map |
 | `csr_cpuif` | enum | `"apb3-flat"` | `apb3-flat` \| `apb4-flat` \| `axi4-lite-flat` (CSR slave bus interface) |
@@ -108,7 +108,7 @@ python3 tools/crg_gen.py --init-yaml my_crg.yaml
 
 # Machine-readable DRC check
 python3 tools/crg_gen.py my_crg.yaml --check-only --json-report
-python3 tools/crg_gen.py my_crg.yaml --cdc-constraint-mode layered --cdc-default-max-delay 20 --cdc-sync-margin 0.8 --cdc-target-flow asic --no-emit-manifest
+python3 tools/crg_gen.py my_crg.yaml --cdc-constraint-mode layered --cdc-default-max-delay 20 --cdc-sync-margin 0.8 --cdc-target-flow asic
 # Alternatives include --strict-async-groups, --cdc-strict-audit, and --no-emit-manifest
 
 # ABI & CSR drift audit between old and new IR

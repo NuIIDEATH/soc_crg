@@ -437,9 +437,9 @@ def _safe_eval(commands, initial, script, observe, callback):
 class _TclSdcRunner:
     COMMANDS = tuple("""
         get_ports get_pins get_cells get_nets get_clocks all_clocks sizeof_collection
-        remove_from_collection create_clock create_generated_clock set_clock_groups
-        set_case_analysis set_false_path set_max_delay set_sense set_clock_sense
-        set_input_delay set_output_delay set_multicycle_path puts
+        add_to_collection remove_from_collection create_clock create_generated_clock
+        set_clock_groups set_case_analysis set_false_path set_max_delay set_sense
+        set_clock_sense set_input_delay set_output_delay set_multicycle_path puts
     """.split())
 
     def __init__(self, matcher, ports, allowed_macros, macro_suffixes, *, dialect=None, require_inst_prefix=""):
@@ -453,6 +453,7 @@ class _TclSdcRunner:
         self.run_roots = set()
         self.run_gens = set()
         self.run_defined_clocks = set()
+        self.run_clock_group_names = set()
         self.run_clk_macros = {}
         self.run_clock_groups_count = 0
         self.objects = set()
@@ -555,12 +556,14 @@ class _TclSdcRunner:
         name = options["-name"]
         key = name.removeprefix(self.prefix)
         check(name and (targets or (cmd == "create_clock" and name == "vclk_async_rst")), f"{cmd}: missing target for {name}")
+        check(name not in self.run_defined_clocks, f"{cmd}: duplicate clock name {name}")
         if cmd == "create_clock":
             self.run_roots.add(key)
             macros = {t[6:] for t in targets if t.startswith("macro:")}
             self.run_clk_macros.setdefault(key, set()).update(macros)
         else:
-            self._targets(options["-source"])
+            src_targets = self._targets(options["-source"])
+            check(len(src_targets) == 1, f"create_generated_clock -source must be single pin/port, got {src_targets!r}")
             master = options["-master_clock"]
             check(master in self.run_defined_clocks, f"undefined master clock {master}")
             self.run_gens.add(key)
@@ -575,9 +578,19 @@ class _TclSdcRunner:
             self.run_clock_groups_count += 1
             if self.dialect == "vivado":
                 check("-allow_paths" not in args, "vivado forbids -allow_paths")
+            if "-name" in args:
+                gname = args[args.index("-name") + 1]
+                check(gname not in self.run_clock_group_names, f"duplicate set_clock_groups -name {gname}")
+                self.run_clock_group_names.add(gname)
             groups = [args[i+1].split() for i, x in enumerate(args) if x == "-group"]
             check(groups and all(g and set(g) <= self.run_defined_clocks for g in groups),
                   f"empty or undefined clock group {groups}")
+            seen_in_cmd = set()
+            for g in groups:
+                gset = set(g)
+                overlap = seen_in_cmd & gset
+                check(not overlap, f"overlapping clocks across -group clauses: {sorted(overlap)}")
+                seen_in_cmd |= gset
         elif cmd in ("set_case_analysis", "set_sense", "set_clock_sense"):
             self._targets(args[-1])
         elif cmd == "set_false_path":
@@ -621,6 +634,8 @@ class _TclSdcRunner:
             return str(len(args[0].split()))
         elif cmd == "all_clocks":
             return " ".join(sorted(self.run_defined_clocks))
+        elif cmd == "add_to_collection":
+            return " ".join(x for arg in args for x in arg.split())
         elif cmd == "remove_from_collection":
             return " ".join(x for x in args[0].split() if x not in args[1].split())
         elif cmd == "puts":
@@ -641,7 +656,7 @@ class _TclSdcRunner:
         self.run_defined_clocks.update(value for key, value in initial.items() if key.startswith("CRG_IN_CLKS("))
         cmds = list(self.COMMANDS)
         if self.dialect == "vivado":
-            cmds = [c for c in cmds if c not in ("sizeof_collection", "remove_from_collection", "set_sense", "set_clock_sense")]
+            cmds = [c for c in cmds if c not in ("sizeof_collection", "add_to_collection", "remove_from_collection", "set_sense", "set_clock_sense")]
         elif self.dialect == "synopsys":
             cmds = [c for c in cmds if c != "set_sense"]
         elif self.dialect == "cadence":
@@ -736,6 +751,17 @@ def verify_sdc_dir(block, stem, ir, matcher, scopes, ports, external, *, overvie
             for ce in manifest.get("clken_outputs", []):
                 cpin = ce.get("clken_pin", "")
                 check(cpin and matcher.match(cpin), f"{manifest_p}: unresolved clken_pin '{cpin}'")
+            for cs in manifest.get("default_view", {}).get("clock_sources", {}).values():
+                for tgt in cs.get("targets", []):
+                    if tgt.get("kind") == "pin":
+                        tp = str(tgt.get("path", "")).strip("/")
+                        check(tp and (tp in external or tp in bare or matcher.match(tp)),
+                              f"{manifest_p}: unresolved clock_sources target pin '{tp}'")
+            for ri in manifest.get("reset_inputs", []):
+                for tgt in ri.get("targets", []):
+                    if tgt.get("kind") == "pin":
+                        tp = str(tgt.get("path", "")).strip("/")
+                        check(tp and matcher.match(tp), f"{manifest_p}: unresolved reset_inputs target pin '{tp}'")
 
     count = 0
 
@@ -937,9 +963,10 @@ def verify_constraints_dir(block, stem, matcher, scopes, expected_cts_groups, *,
             )
         actual_cts = {}
         defaults = {}
-        prefix = jg = ""
+        prefix = prefix_ext = prefix_sr = jg = ""
         anchors = False
         reads = 0
+        seen_vc_resets: set[str] = set()
         for num, line in enumerate(text.splitlines(), 1):
             if line.lstrip().startswith("#"):
                 continue
@@ -953,6 +980,12 @@ def verify_constraints_dir(block, stem, matcher, scopes, expected_cts_groups, *,
                     fname = next(g for g in result.groups() if g is not None)
                     check(fname == f"{stem}_vc_cdc.sdc" and (block / "sdc" / fname).is_file(),
                           f"{path}:{num}: missing or invalid read_sdc target {fname}")
+                if path.name.endswith(("_vc_spyglass.tcl", "_vc_cdc.tcl")):
+                    cr_names = re.findall(r"\bcreate_reset\s+-name\s+(\S+)", line)
+                    if cr_names:
+                        for rn in dict.fromkeys(cr_names):
+                            check(rn not in seen_vc_resets, f"{path}:{num}: duplicate create_reset -name {rn}")
+                            seen_vc_resets.add(rn)
             definition = re.match(r'^\s*set\s+_CRG_DEFAULT_HIER\((\w+)\)\s+"([^"]*)"', line)
             if definition:
                 cid, hp = definition.groups()
@@ -960,10 +993,16 @@ def verify_constraints_dir(block, stem, matcher, scopes, expected_cts_groups, *,
                 check(defaults[cid] == scopes.get(cid), f"{path}:{num}: _CRG_DEFAULT_HIER({cid}) does not match IR")
             for cid in re.findall(r'\[_crg_hp\s+(\w+)\]', line):
                 check(cid in defaults, f"{path}:{num}: missing _CRG_DEFAULT_HIER({cid})")
-            scope = re.search(r'set _hp \[_crg_hp (\w+)\]', line)
+            scope = re.search(r'set (_hp|_hp_ext|_hp_sr) \[_crg_hp (\w+)\]', line)
             if scope:
-                hp = defaults[scope[1]]
-                prefix = hp + "/" if hp else ""
+                hp = defaults[scope[2]]
+                val = hp + "/" if hp else ""
+                if scope[1] == "_hp":
+                    prefix = val
+                elif scope[1] == "_hp_ext":
+                    prefix_ext = val
+                else:
+                    prefix_sr = val
             if is_cts and line.startswith("_crg_create_sync_skew_group "):
                 sg = re.match(r'^_crg_create_sync_skew_group\s+(\S+)\s+\[list\s+([^\]]*)\]', line)
                 check(sg, f"{path}:{num}: invalid CTS skew group")
@@ -1004,11 +1043,12 @@ def verify_constraints_dir(block, stem, matcher, scopes, expected_cts_groups, *,
                 check(matcher.match(value), f"{path}:{num}: unresolved {value}")
             for match in LOOKUP.finditer(line):
                 values = _extract_tcl_items(match[1])
-                if any(re.search(r'\$(?!\{(?:_hier|_hp|hier|_jg_hp)\})', value) for value in values):
+                if any(re.search(r'\$(?!\{(?:_hier|_hp|_hp_ext|_hp_sr|hier|_jg_hp)\})', value) for value in values):
                     continue
                 checked += 1
                 targets = [re.sub(r'\[_crg_hp (\w+)\]', lambda m: (defaults[m[1]] + "/") if defaults[m[1]] else "",
-                                  v.replace("${_hp}", prefix)) for v in values]
+                                  v.replace("${_hp}", prefix).replace("${_hp_ext}", prefix_ext).replace("${_hp_sr}", prefix_sr))
+                           for v in values]
                 hits = [matcher.match(re.sub(r'\$\{(?:_hier|hier|_jg_hp)\}', '', v)) for v in targets]
                 check(any(hits) if "-quiet" in match[0] else all(hits), f"{path}:{num}: unresolved {match[1]}")
         if is_entry:
@@ -1062,9 +1102,6 @@ def verify(root, *, tool: str = "verilator", external_pins: set[str] | None = No
             items | ({f"{eff_hier}/{p}" for p in items} if eff_hier else set()))
         scopes = {ir["config"]["instance_name"]: eff_hier}
         ports = {p["name"] for p in ir["top_ports"]}
-        ports.update(src["source_pin"] for src in ir.get("clk_sources", [])
-                     if src.get("source_pin") and "/" not in src["source_pin"]
-                     and src["source_pin"].upper() != "CRG_PIN")
         cts = _expected_cts_groups_from_block(ir, ir["config"]["instance_name"])
         count += verify_constraints_dir(block, mod_name, matcher, scopes, cts, overview=False)
         count += verify_sdc_dir(block, mod_name, ir, matcher, scopes, ports, actual, overview=False)

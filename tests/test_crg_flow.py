@@ -344,7 +344,7 @@ class TestSocCrgFullSuite(unittest.TestCase):
         text = sdc_path.read_text(encoding="utf-8")
         code_lines = [ln for ln in text.splitlines() if not ln.lstrip().startswith("#")]
         code_text = "\n".join(code_lines)
-        self.assertNotIn("{*}", code_text.replace("{*}$_async_args", "").replace("{*}$_names($_k)", ""))
+        self.assertNotIn("{*}", code_text)
         self.assertEqual(code_text.count("{"), code_text.count("}"), f"{sdc_path.name}: unbalanced braces!")
         self.assertEqual(code_text.count("["), code_text.count("]"), f"{sdc_path.name}: unbalanced brackets!")
 

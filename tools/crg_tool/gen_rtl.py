@@ -2351,6 +2351,7 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
             warm = need_warm_resync and cname not in cold_targets
             csr_reset = apb_rst_eff if warm else tgl_rst_n
             resync_cond = f"{swm_d1} || warm_rst_resync_pulse" if warm else swm_d1
+            cold_en_pfx = "apb_post_rst_cold_sync && " if warm else ""
             max_clamp_lit = f"{f.width}'d{dn.div_max}"
             min_clamp_lit = f"{f.width}'d{dn.div_min}"
             if dn.div_max < ((1 << f.width) - 1):
@@ -2375,7 +2376,7 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
                     f"            {sw_tgl} <= 1'b0;",
                     f"            {rtr} <= 1'b0;",
                     f"            {tx_buf} <= {f.width}'d{f.reset_val};",
-                    f"        end else if ({resync_cond}) begin",
+                    f"        end else if ({cold_en_pfx}({resync_cond})) begin",
                     f"            if (!{infl}) begin",
                     f"                {sw_tgl} <= ~{sw_tgl};",
                     f"                {rtr} <= 1'b0;",
@@ -2383,7 +2384,7 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
                     "            end else begin",
                     f"                {rtr} <= 1'b1;",
                     "            end",
-                    f"        end else if ({rtr} && !{infl}) begin",
+                    f"        end else if ({cold_en_pfx}{rtr} && !{infl}) begin",
                     f"            {sw_tgl} <= ~{sw_tgl};",
                     f"            {rtr} <= 1'b0;",
                     f"            {tx_buf} <= {clamp_expr};",
@@ -2411,7 +2412,9 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
             ack_s = f"sync_div_ack_tgl_{gname}_apb_sync"
             infl = f"sync_div_in_flight_{gname}"
             rtr = f"sync_div_retrig_{gname}_q"
-            sync_trig = f"{f.signal_name} || warm_rst_resync_pulse" if need_warm_resync and gname not in cold_targets else f.signal_name
+            warm_grp = need_warm_resync and gname not in cold_targets
+            sync_trig = f"{f.signal_name} || warm_rst_resync_pulse" if warm_grp else f.signal_name
+            grp_en_pfx = "apb_post_rst_cold_sync && " if warm_grp else ""
             grp = next((g for g in crg.sync_div_groups if g.group_name == gname), None)
             grp_dyn_members = [m for m in grp.members if m.sw_ctrl] if grp is not None else []
             tx_resets: list[str] = []
@@ -2439,7 +2442,7 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
                     f"            {sw_tgl} <= 1'b0;",
                     f"            {rtr} <= 1'b0;",
                     *tx_resets,
-                    f"        end else if ({sync_trig}) begin",
+                    f"        end else if ({grp_en_pfx}({sync_trig})) begin",
                     f"            if (!{infl}) begin",
                     f"                {sw_tgl} <= ~{sw_tgl};",
                     f"                {rtr} <= 1'b0;",
@@ -2447,7 +2450,7 @@ def generate_top_sv(crg: AnalyzedCrg) -> str:
                     "            end else begin",
                     f"                {rtr} <= 1'b1;",
                     "            end",
-                    f"        end else if ({rtr} && !{infl}) begin",
+                    f"        end else if ({grp_en_pfx}{rtr} && !{infl}) begin",
                     f"            {sw_tgl} <= ~{sw_tgl};",
                     f"            {rtr} <= 1'b0;",
                     *tx_latches,

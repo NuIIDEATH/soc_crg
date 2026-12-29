@@ -5,7 +5,7 @@
 ## 1. 推荐入口：层次多实例示例（`[SUB_CRGS]` 统一部署）
 
 ```bash
-# 从 Excel 工作簿生成（默认输出便携 SDC v1.1 + v1.1 清单 + RTL + RDL + 原理图 + specs/ 快照）
+# 从 Excel 工作簿生成（默认输出全静态三方言 SDC + v1.2 清单 + RTL + RDL + 原理图 + specs/ 快照）
 .venv/bin/python tools/crg_gen.py examples/hierarchical/top_crg.xlsx --run-peakrdl -o output/demo-xlsx
 
 # 从 Git 友好型 YAML SSOT 生成（与 .xlsx 100% 等价）

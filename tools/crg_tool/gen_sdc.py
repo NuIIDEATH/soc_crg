@@ -129,6 +129,8 @@ def _make_gen_clk_names(
         cand = f"{base}__{suffix}"
         if cand in used_names:
             cand = f"{cand}_{idx}"
+        while cand in used_names:
+            cand = f"{cand}_g"
         used_names.add(cand)
         out.append(cand)
     return out
@@ -562,7 +564,7 @@ def _emit_cdc_source_target(
     if "/" not in sp:
         if always_hier and not is_multi_inst:
             return _emit_cdc_port_or_pin_var(lines, var_name, "$_cdc_outer", sp)
-        return _emit_cdc_port_or_pin_var(lines, var_name, "$_hp", src_name, port_sig=sp)
+        return _emit_cdc_port_or_pin_var(lines, var_name, "$_hp", src_name, port_sig=sp if is_stitched else "")
     bh = rel_block_hier.strip("/")
     if is_stitched:
         b_pfx = f"{bh}/" if bh else ""
@@ -1585,9 +1587,10 @@ def _solve_view(target: StitchedSoc | AnalyzedCrg, mode: str | ResolvedMode | No
         sources = list(dict.fromkeys(ports[l.root_source] for l in lins))
         if node.cell_type == "CLKEN":
             rm = profiles[c.spec.config.crg_id]
-            ratio = node.div_min if node.sw_ctrl else node.div_default
             if rm:
-                ratio = rm.div_overrides.get(node.name, ratio)
+                ratio = rm.div_overrides.get(node.name, node.div_default)
+            else:
+                ratio = node.div_min if node.sw_ctrl else node.div_default
             hp_c = next((hp for bc, hp, _ in blocks if bc.spec.config.crg_id == c.spec.config.crg_id), "").strip("/")
             clken_rel = f"u_clk_tree/u_{node.name}/clken_out"
             clken_pin = f"{hp_c}/{clken_rel}" if hp_c else clken_rel
@@ -1753,10 +1756,12 @@ def _render_core_body(
         else:
             raw_tgt = view.st.root_targets[key]
             tgt_expr = _prefix_pin_expr(raw_tgt, hp_var)
-            lines.append(f"create_clock -name {key} -period {per:.4f} -waveform {wf} {tgt_expr}")
             if key in view.st.extra_roots:
                 extra_expr = _prefix_pin_expr(view.st.extra_roots[key], hp_var)
-                lines.append(f"create_clock -name {key} -period {per:.4f} -waveform {wf} -add {extra_expr}")
+                join_cmd = "concat" if dialect == "vivado" else "add_to_collection"
+                lines.append(f"create_clock -name {key} -period {per:.4f} -waveform {wf} [{join_cmd} {tgt_expr} {extra_expr}]")
+            else:
+                lines.append(f"create_clock -name {key} -period {per:.4f} -waveform {wf} {tgt_expr}")
         if is_ext:
             lines.append("# @crg_ext_root_end")
 
@@ -1959,10 +1964,9 @@ def _render_standalone_sdc(
         }
         for c, hp, _ in view.blocks:
             cid = c.spec.config.crg_id
-            if not hp or c.spec.config.crg_role == "TOP" or target.is_partial:
-                for src in c.spec.rst_sources:
-                    if src.src_type == "POR" and (cid, src.name) not in internal_rsts:
-                        top_por_ports.append(src.name)
+            for src in c.spec.rst_sources:
+                if src.src_type == "POR" and (cid, src.name) not in internal_rsts:
+                    top_por_ports.append(src.name)
         for rport in dict.fromkeys(top_por_ports):
             lines.append(f"set_false_path -from [get_ports {rport}]")
         ext_rst_groups: dict[tuple[str, str], list[str]] = defaultdict(list)
@@ -2046,7 +2050,17 @@ def _build_manifest_v12(
         merged: dict[str, dict[str, Any]] = {}
         for v in all_views:
             for item in getattr(v, attr):
-                merged.setdefault(item[key], item)
+                k = item[key]
+                if k not in merged:
+                    merged[k] = {
+                        fk: list(fv) if isinstance(fv, list) else fv
+                        for fk, fv in item.items()
+                    }
+                else:
+                    cur = merged[k]
+                    for fk, fv in item.items():
+                        if isinstance(fv, list) and isinstance(cur.get(fk), list):
+                            cur[fk] = list(dict.fromkeys([*cur[fk], *fv]))
         return list(merged.values())
 
     cdc_merged: dict[tuple[str, str, int], bool] = {}
@@ -2451,11 +2465,13 @@ def _emit_func_or_mode_body(
             is_top_primary_port = always_hier and not is_multi_inst and src.source_pin == "" and src.src_type in {"OSC", "PAD"}
             clk_name = cname
             if fanout and not is_top_primary_port and src.source_pin.upper() in {"", "CRG_PIN"}:
+                local_pin_expr = f'[get_pins "${{_cdc_hp_{mod}}}{src.name}"]'
                 pins = [f"${{_cdc_hp_{mod}}}{src.name}", *fanout]
                 targets = " ".join(f'"{pin}"' for pin in dict.fromkeys(pins))
-                tgt_expr = f"[get_pins [list {targets}]]"
-                lines.append(f"create_clock -name {cname} -period {per:.4f} -waveform {wf} {tgt_expr}")
-                st.root_targets[cname] = tgt_expr
+                clk_tgt_expr = f"[get_pins [list {targets}]]"
+                lines.append(f"create_clock -name {cname} -period {per:.4f} -waveform {wf} {clk_tgt_expr}")
+                st.root_targets[cname] = clk_tgt_expr
+                tgt_expr = local_pin_expr
             else:
                 tgt_expr = _emit_cdc_source_target(
                     lines, f"_src_{mod}__{src.name}", src.name, src.src_type, src.source_pin, mount_prefix,
@@ -2642,7 +2658,10 @@ def _emit_func_or_mode_body(
                             lines.append(f"set_case_analysis 0 {obj}")
                     local_lineages[cname] = []
                     continue
-            eff_div = mode_div_ovr.get(cname, node.div_min if node.sw_ctrl else node.div_default)
+            if mode_profile is not None:
+                eff_div = mode_div_ovr.get(cname, node.div_default)
+            else:
+                eff_div = node.div_min if node.sw_ctrl else node.div_default
             local_lineages[cname] = list(incoming)
             if st.portable and eff_div <= 1:
                 continue
@@ -2687,8 +2706,8 @@ def _emit_func_or_mode_body(
                 local_lineages[cname] = []
                 continue
 
-            if mode_profile is not None and cname in mode_div_ovr:
-                eff_div = mode_div_ovr[cname]
+            if mode_profile is not None:
+                eff_div = mode_div_ovr.get(cname, node.div_default)
             else:
                 eff_div = node.div_min if node.sw_ctrl else node.div_default
 
@@ -2886,7 +2905,7 @@ def _reset_boundary(
                 continue
             if vc_cdc and not soc:
                 cdc_names.append(src.name)
-            elif not hp or (soc and (crg.spec.config.crg_role == "TOP" or (soc.is_partial and src.src_type == "POR"))):
+            elif not hp or (soc and (crg.spec.config.crg_role == "TOP" or src.src_type == "POR")):
                 targets.append(f"[get_ports {src.name}]")
                 cdc_names.append(src.name)
     if soc:
@@ -3136,8 +3155,7 @@ def _emit_shared_external_clocks(
                 q_expr = f"[get_pins [list {quoted_pins}]]"
             tgt_expr = p_expr
             st.extra_roots[cname] = q_expr
-            lines.append(f"create_clock -name {cname} -period {per:.4f} -waveform {wf} {p_expr}")
-            lines.append(f"create_clock -name {cname} -period {per:.4f} -waveform {wf} -add {q_expr}")
+            lines.append(f"create_clock -name {cname} -period {per:.4f} -waveform {wf} [add_to_collection {p_expr} {q_expr}]")
 
         st.root_targets[cname] = tgt_expr
         dom = rep.async_group or f"grp_{up_sig}"
@@ -3580,6 +3598,8 @@ def generate_dft_mode_sdc(
             for cname in c.clk_topo_order:
                 node = c.clk_nodes_map[cname]
                 if node.cell_type in {"MUX", "GF_MUX"}:
+                    if not node.sw_ctrl:
+                        continue
                     as_idx = _atspeed_sel_for_mux(c, node.parents)
                     for bi in range(len(node.parents)):
                         val = 1 if bi == as_idx else 0
@@ -3592,7 +3612,7 @@ def generate_dft_mode_sdc(
                                 f"set_case_analysis 0 {_pin_get(p_var, f'u_clk_tree/u_{cname}/gen_gf_n/gen_ch[{bi}]/u_ch_icg/en')}"
                             )
                 elif node.cell_type in {"DIV", "SYNC_DIV"}:
-                    eff_div = 1 if node.cell_type == "DIV" and node.sw_ctrl and node.div_min == 1 else node.div_default
+                    eff_div = 1 if (node.cell_type == "DIV" and node.sw_ctrl and node.dft_bypass and node.div_min == 1) else node.div_default
                     for value, pin in _div_cases(c, cname, eff_div):
                         lines.append(f"set_case_analysis {value} {_pin_get(p_var, pin)}")
             lines.extend(_emit_reset_exceptions(c, p_var, dialect=dialect))

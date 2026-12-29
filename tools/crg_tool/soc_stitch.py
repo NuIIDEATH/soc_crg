@@ -1005,22 +1005,42 @@ def stitch_soc_crgs(crgs: list[AnalyzedCrg], *, entry_crg_id: str = "") -> Stitc
         rel_block_hier_by_crg[cid] = _strip_lca(c.spec.config.block_hier)
         mount_prefix_by_crg[cid] = _strip_lca(c.spec.config.mount_prefix)
 
-    if is_partial and external_clk_ins:
-        ext_duty_by_root: dict[tuple[str, str], list[tuple[str, str, float]]] = defaultdict(list)
+    if is_partial and (external_clk_ins or external_rst_ins):
+        ext_clk_by_root: dict[tuple[str, str], list[tuple[str, str, float, float]]] = defaultdict(list)
         for ep in external_clk_ins:
             dst_c = crg_by_mod.get(ep.dst_crg)
             src_obj = dst_c.clk_sources_map.get(ep.dst_signal) if dst_c else None
             if src_obj is not None:
-                ext_duty_by_root[(ep.from_crg or "", ep.up_sig)].append((ep.dst_crg, ep.dst_signal, src_obj.duty_cycle))
-        duty_errs: list[str] = []
-        for (f_crg, u_sig), d_entries in sorted(ext_duty_by_root.items()):
-            if max(d for _, _, d in d_entries) - min(d for _, _, d in d_entries) > 1e-4:
-                detail = ", ".join(f"{cid}.{sig}={dc:g}%" for cid, sig, dc in d_entries)
-                duty_errs.append(
+                ext_clk_by_root[(ep.from_crg or "", ep.up_sig)].append(
+                    (ep.dst_crg, ep.dst_signal, src_obj.duty_cycle, src_obj.freq_mhz_max)
+                )
+        ext_errs: list[str] = []
+        for (f_crg, u_sig), c_entries in sorted(ext_clk_by_root.items()):
+            if max(d for _, _, d, _ in c_entries) - min(d for _, _, d, _ in c_entries) > 1e-4:
+                detail = ", ".join(f"{cid}.{sig}={dc:g}%" for cid, sig, dc, _ in c_entries)
+                ext_errs.append(
                     f"Shared external clock '{f_crg}.{u_sig}' duty_cycle conflict across consumers: {detail}"
                 )
-        if duty_errs:
-            raise SpecValidationError(duty_errs)
+            f_min = min(f for _, _, _, f in c_entries)
+            f_max = max(f for _, _, _, f in c_entries)
+            if f_max > 0 and (f_max - f_min) / f_max > 0.01:
+                detail = ", ".join(f"{cid}.{sig}={fm:g}MHz" for cid, sig, _, fm in c_entries)
+                ext_errs.append(
+                    f"Shared external clock '{f_crg}.{u_sig}' freq_mhz_max conflict across consumers: {detail}"
+                )
+        ext_rst_by_root: dict[tuple[str, str], list[tuple[str, str, bool]]] = defaultdict(list)
+        for ep in external_rst_ins:
+            ext_rst_by_root[(ep.from_crg or "", ep.up_sig)].append((ep.dst_crg, ep.dst_signal, ep.active_low))
+        for (f_crg, u_sig), r_entries in sorted(ext_rst_by_root.items()):
+            if len({al for _, _, al in r_entries}) > 1:
+                detail = ", ".join(
+                    f"{cid}.{sig}={'active_low' if al else 'active_high'}" for cid, sig, al in r_entries
+                )
+                ext_errs.append(
+                    f"Shared external reset '{f_crg}.{u_sig}' active_low polarity conflict across consumers: {detail}"
+                )
+        if ext_errs:
+            raise SpecValidationError(ext_errs)
     if is_partial and (external_clk_ins or external_rst_ins):
         print(f"[PARTIAL STITCH] scope='{scope_name}' external boundary pins:", file=sys.stderr)
         for ep in external_clk_ins:
@@ -1046,6 +1066,10 @@ def stitch_soc_crgs(crgs: list[AnalyzedCrg], *, entry_crg_id: str = "") -> Stitc
                     cid = dst_c.spec.config.crg_id
                     dst_links = links_by_dst.get(cid, [])
                     upstream_cids = set(topo_parents_by_dst.get(cid, [])) | {lk.src_crg for lk in dst_links}
+                    mscope = dst_c.spec.config.mount_scope.strip("/")
+                    mp_parent = by_mpath.get(mscope) if mscope else None
+                    if mp_parent is not None:
+                        upstream_cids.add(mp_parent.spec.config.crg_id)
                     # Check if an already-resolved topological upstream parent explicitly maps dst_c via sub_modes
                     explicit_sub_m: str | None = None
                     explicit_owner = ""
@@ -1336,6 +1360,19 @@ def stitch_soc_crgs(crgs: list[AnalyzedCrg], *, entry_crg_id: str = "") -> Stitc
             boot_errors.append(
                 f"Cross-CRG CSR Boot Deadlock: {cid} APB clock '{apb_clk_c}'{via_txt} "
                 f"depends on {g_cid}.{g_node} ({reason})"
+            )
+        apb_rst_c = c.spec.config.apb_rst_name
+        for h_cid, h_rst, r_crossed, via_rst in _trace_rst_held_at_boot_cross(cid, apb_rst_c):
+            if not r_crossed:
+                continue
+            dedup_k = (cid, f"apb_rst:{apb_rst_c}", h_cid, h_rst, h_cid, h_rst)
+            if dedup_k in seen_boot_err:
+                continue
+            seen_boot_err.add(dedup_k)
+            via_txt = f" via RST TOP_IN {list(via_rst)}" if via_rst else ""
+            boot_errors.append(
+                f"Cross-CRG CSR Boot Deadlock: {cid} APB reset '{apb_rst_c}'{via_txt} "
+                f"depends on upstream SW_HOLD reset '{h_cid}.{h_rst}'"
             )
 
     if boot_errors:

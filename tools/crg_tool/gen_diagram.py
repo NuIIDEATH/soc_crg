@@ -2388,21 +2388,14 @@ def _build_crg_mode_node_map(
                 act_parents = [parent_id_fn(par)]
                 sub = f"{_fmt_freq_short(f)} MHz (sel={sel_i}:{par})"
             else:
-                pol = (n.sta_mux_policy or crg.spec.config.default_mux_policy or "LOCK_MAX").strip().upper()
-                nz = [p for p in n.parents if rm.clk_freqs.get(p, 0.0) > 0.0]
-                if nz:
-                    if pol == "LOCK_FIRST":
-                        par = n.parents[0] if n.parents[0] in nz else nz[0]
-                    elif pol.startswith("LOCK:"):
-                        t = (n.sta_mux_policy or crg.spec.config.default_mux_policy).split(":", 1)[1].strip()
-                        par = t if t in nz else nz[0]
-                    else:
-                        par = max(nz, key=lambda p: (rm.clk_freqs.get(p, 0.0),
-                                  p in crg.clk_sources_map and crg.clk_sources_map[p].src_type in {"PLL", "LOCAL_PLL"}))
-                    active = nz if pol == "EXPAND" else [par]
-                    if pol.startswith("EXPAND:"):
-                        allowed = (n.sta_mux_policy or crg.spec.config.default_mux_policy).split(":", 1)[1]
-                        active = [p for p in nz if p in {t.strip() for t in allowed.split(",")}]
+                _, act_idxs, _ = _resolve_mux_sta_policy(crg, n)
+                active = [n.parents[i] for i in act_idxs if rm.clk_freqs.get(n.parents[i], 0.0) > 0.0]
+                if not active:
+                    nz = [p for p in n.parents if rm.clk_freqs.get(p, 0.0) > 0.0]
+                    if nz:
+                        active = [max(nz, key=lambda p: (rm.clk_freqs.get(p, 0.0),
+                                      p in crg.clk_sources_map and crg.clk_sources_map[p].src_type in {"PLL", "LOCAL_PLL"}))]
+                if active:
                     act_src = ", ".join(active)
                     act_parents = [parent_id_fn(p) for p in active]
                 if not act_parents:
@@ -2782,8 +2775,10 @@ def _build_single_clock_layout(crg: AnalyzedCrg, active_mode: ResolvedMode | Non
                 "Description": s.description,
             },
         }
-        # Place LOCAL_PLL inside the subsystem swimlane if it has a ref_clk
-        if s.src_type == "LOCAL_PLL" and s.ref_clk and s.ref_clk in crg.clk_sources_map:
+        # Place LOCAL_PLL inside the subsystem swimlane if it has an in-block ref_clk (source or node)
+        if s.src_type == "LOCAL_PLL" and s.ref_clk and (
+            s.ref_clk in crg.clk_sources_map or s.ref_clk in crg.clk_nodes_map
+        ):
             info["subsystem"] = cfg.subsys_name
             info["parents"] = [s.ref_clk]
             body_nodes.append(info)
@@ -2819,6 +2814,34 @@ def _build_single_clock_layout(crg: AnalyzedCrg, active_mode: ResolvedMode | Non
             info["meta"]["Sync Peers (Same Domain)"] = ", ".join(summary["async_groups"].get(dom, []))
         body_nodes.append(info)
         topo.append(cname)
+
+    if body_nodes and any(
+        s.src_type == "LOCAL_PLL" and s.ref_clk in crg.clk_nodes_map for s in crg.spec.clk_sources
+    ):
+        from collections import deque
+        b_map = {n["id"]: n for n in body_nodes}
+        b_adj: dict[str, list[str]] = {nid: [] for nid in b_map}
+        b_indeg: dict[str, int] = {nid: 0 for nid in b_map}
+        for n in body_nodes:
+            nid = n["id"]
+            for p_id in n.get("parents", []):
+                if p_id in b_map:
+                    b_adj[p_id].append(nid)
+                    b_indeg[nid] += 1
+        bq = deque([nid for nid in topo if b_indeg.get(nid, 0) == 0])
+        sorted_topo: list[str] = []
+        while bq:
+            cur = bq.popleft()
+            sorted_topo.append(cur)
+            for nxt in b_adj.get(cur, []):
+                b_indeg[nxt] -= 1
+                if b_indeg[nxt] == 0:
+                    bq.append(nxt)
+        for nid in topo:
+            if nid not in sorted_topo:
+                sorted_topo.append(nid)
+        topo = sorted_topo
+        body_nodes = [b_map[nid] for nid in topo if nid in b_map]
 
     title = f"{cfg.module_name.upper()} Clock Tree ({cfg.crg_role} / {cfg.subsys_name})"
     banner = ""
@@ -3225,7 +3248,12 @@ def _build_full_soc_clock_layout(soc: StitchedSoc, active_mode_name: str | None 
         )
         banner = f"Mode: {active_dm['name']} ({active_dm['voltage_mv']}mV) | {sub_s}"
 
-    if soc.has_bidirectional_links and body_nodes:
+    has_node_ref_lpll = any(
+        s.src_type == "LOCAL_PLL" and s.ref_clk in c.clk_nodes_map
+        for c in soc.crgs
+        for s in c.spec.clk_sources
+    )
+    if (soc.has_bidirectional_links or has_node_ref_lpll) and body_nodes:
         # Topological sort of body_nodes so bidirectional cross-CRG edges are never dropped by layer_of!
         from collections import deque
         b_map = {n["id"]: n for n in body_nodes}

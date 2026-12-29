@@ -66,7 +66,7 @@ python3 tools/crg_gen.py <spec1.xlsx|yaml> [spec2.xlsx|yaml ...] [OPTIONS]
 | `--cdc-default-max-delay` | `20.0` ns | 异步组间 Layer 1 双向兜底最大延迟上限。 | 常规保持 `20.0` ns；严格审计漏约束路径时设为 `0` |
 | `--cdc-strict-audit` | 关闭 | `--cdc-default-max-delay 0` 简写，暴露未收紧跨域路径。 | 流片前定期运行确认零漏约束 CDC 路径 |
 | `--cdc-sync-margin` | `0.8` | 多比特握手总线预算比例系数，范围 `(0, 1]`。 | 常规保持 `0.8`，有更严苛裕量要求时按签核规范下调 |
-| `--cdc-target-flow` | `asic` | 已兼容保留（静态三方言模式下始终同步输出 `synopsys/`、`cadence/` ASIC 与 `vivado/` FPGA 三方言 SDC）。 | 无需切换，按目标工具选用对应方言目录即可 |
+| `--cdc-target-flow` | `asic` | 元数据标记与 `*_vc_cdc.sdc` 停传开关（静态三方言模式下始终同时输出 `synopsys/`、`cadence/` 与 `vivado/`）。 | ASIC 流片保持 `asic`；纯 FPGA `*_vc_cdc.sdc` 审计可切 `fpga` |
 | `--emit-manifest / --no-emit-manifest` | 开启 | 控制是否输出 `<scope>_sdc_manifest.yaml`（Schema v1.2）。 | 自动化顶层集成脚本默认保持开启 |
 | `--legacy-sdc` | 关闭 | 兼容保留参数（已废弃，打印提示后仍输出全静态三方言 SDC 与 Manifest v1.2）。 | 新流程无需传入 |
 | `--hier <PATH>` | — | 覆盖单块配套脚本默认实例路径（静态 `*_core.sdc` 与 `dft_modes/*.sdc` 使用 `CRG_HIER_PREFIX` / `CRG_BLK_HIER_PREFIX`）。 | 子系统顶层脚本传 `--hier`；静态核心约束加载时设置 `CRG_HIER_PREFIX` |
@@ -77,7 +77,7 @@ python3 tools/crg_gen.py <spec1.xlsx|yaml> [spec2.xlsx|yaml ...] [OPTIONS]
 
 ---
 
-显式目录只覆盖对应格式。快照保留命令行临时覆盖前的配置。递归导出按格式改写 `spec_file`，使用 `--no-recurse` 时仅导出当前层并保留子表引用。同名规格依次使用源文件名和数字后缀区分。自动导出跳过输入文件路径，显式指定目录时请避开原文件。工作簿不支持 `hw_clk_ack` 和复位树的 `active_low: false`，导出时会告警，请保留 YAML 作为完整规格。
+显式目录只覆盖对应格式。快照保留命令行临时覆盖前的配置。递归导出按格式改写 `spec_file`，使用 `--no-recurse` 时仅导出当前层并保留子表引用。同名规格依次使用源文件名和数字后缀区分。自动导出跳过输入文件路径，显式指定目录时请避开原文件。工作簿不支持 `hw_clk_ack`、`allow_lower_asil: true` 和复位树的 `active_low: false`，导出时会告警，请保留 YAML 作为完整规格。
 
 ## 3. 规格表填写详解（三表工作簿 & YAML SSOT）
 
@@ -130,7 +130,7 @@ python3 tools/crg_gen.py <spec1.xlsx|yaml> [spec2.xlsx|yaml ...] [OPTIONS]
 | `Provider CRG` | `top_crg` 或 `top_crg:up_sig` | 仅 `TOP_IN` 有效。指定上游 CRG ID；若上下游端口名不同，用冒号做别名映射（如 `top_crg:clk_sub_ref`）。 |
 | `Ref Clock` | 时钟名 | 仅 `PLL` / `LOCAL_PLL` 有效。记录参考时钟（用于架构图虚线连接与文档清单）。 |
 | `Lock Gate` | `Y` \| `N` | 适用于 `PLL` / `LOCAL_PLL`（默认 `Y`）及 `PAD`（默认 `N`）。<br>• `Y`：例化 `crg_pll_gate`（导出 `<src>_lock` 端口 + 双级同步门控 + `PLL_STATUS` 寄存器 + At-Speed 静态透传）。<br>• `N`：不加锁门控；PLL 仍插 `u_dft_pll_bypass_*`。 |
-| `Source Pin` | 留空或指定锚点 | 独立验证（`*_standalone.sdc`）使用同名输入端口；核级静态集成（`*_core.sdc`）时 `u_pll/OUT` 相对 `CRG_BLK_HIER_PREFIX` 解析（默认基准为 `CRG_HIER_PREFIX` 的父目录）。拼接视图按实际源位置解析。 |
+| `Source Pin` | 留空或指定锚点 | 独立验证（`*_standalone.sdc`）使用同名输入端口；核级静态集成（`*_core.sdc`）时 `u_pll/OUT` 相对 `CRG_BLK_HIER_PREFIX` 解析（默认为空，不会自动推导 `CRG_HIER_PREFIX` 的父目录）。拼接视图按实际源位置解析。 |
 
 #### `[RST_SOURCES]` 字段说明
 
@@ -267,7 +267,7 @@ read_sdc [file join $CRG_SDC_DIR cadence modes cpu_subsys_crg_default_core.sdc]
 | `--cdc-constraint-mode` | `cdc_constraint_mode` | `layered` 在 ASIC 异步组上使用 `-allow_paths`。`strict-async` 只声明异步组，由外部接管跨域时序。 |
 | `--cdc-default-max-delay` | `cdc_default_max_delay` | 双向兜底预算 20 ns。设为 0 或使用 `--cdc-strict-audit` 暴露未收紧路径。 |
 | `--cdc-sync-margin` | `cdc_sync_margin` | 握手总线系数，默认 0.8，范围 (0, 1]。 |
-| `--cdc-target-flow` | `cdc_target_flow` | 兼容保留字段（默认 `asic`）。静态三方言模式下始终同时输出 `synopsys/`、`cadence/`（ASIC `-ignore_clock_latency` + 保持豁免）与 `vivado/`（FPGA `-datapath_only`，跳过层次停传，因含非空集合保护 `if` 块须使用 `read_xdc -unmanaged <文件名>` 加载）。受约束的时钟对不再额外声明异步切断或保持例外，互斥组和虚拟复位组保留。 |
+| `--cdc-target-flow` | `cdc_target_flow` | 元数据标记与 `*_vc_cdc.sdc` 停传开关（默认 `asic`）。静态三方言模式下始终同时输出 `synopsys/`、`cadence/`（ASIC `-ignore_clock_latency` + 保持豁免）与 `vivado/`（FPGA `-datapath_only`，跳过层次停传，因含非空集合保护 `if` 块须使用 `read_xdc -unmanaged <文件名>` 加载）。受约束的时钟对不再额外声明异步切断或保持例外，互斥组和虚拟复位组保留。 |
 
 单比特同步器预算取源和目标周期的较小值。动态分频、时钟使能和同步分频组的握手总线预算为 `cdc_sync_margin × (cdc_sync_stages − 1) × 目标周期`。模式切换会重新计算预算。同域和互斥时钟对保留原时序关系，独立块的外部输入不参与端点收紧。结构检查使用 `*_vc_cdc.sdc`，其中只保留普通异步分组。
 
@@ -294,7 +294,7 @@ MBIST 中拉低 `dft_rst_n` 会通过 `por_rst_dft_n` 清除锁定同步链，`c
 迁移到硬件仿真平台时，核对奇数分频的双边沿逻辑、负沿门控及低电平锁存器的映射。转换后复查占空比、脉冲数与半周期路径。
 
 1. **配置约定**：规格表中 `CONFIG.dft_occ_mode` 保持默认 **`PLACEHOLDER`**。
-2. **三件套交接包**（位于 `constraints/` 目录）：
+2. **三件套交接包**（位于 `constraints/` 与 `sdc/<dialect>/dft_modes/` 目录）：
    * `*_dft_handoff.yaml`：机器可读清单，完整列出所有 OCC 插入点（`inst_path`、`fast_clk_pin`、`clk_out_pin`、`max_freq_mhz`）、9 个 DFT 控制端口在 6 态（含 `MBIST`）下的真值表、复位旁路映射与非扫链清单。
    * `*_dft_nonscan.tcl` 根据可用命令设置扫描排除项，覆盖时钟、复位、同步器、CBC、复位原因和顶层 APB 跨域逻辑。保留 `u_csr` 配置寄存器的可扫描性。
    * `sdc/<dialect>/dft_modes/<scope>_dft_<mode>.sdc`（单块同时产出裸模块专用的 `*_standalone.sdc`）：5 个纯静态 CRG 内部 `set_case_analysis` 与例外文件（`stuckat_shift`、`stuckat_capture`、`atspeed_shift`、`atspeed_capture`、`mbist`），**绝不定义任何时钟或时钟组**（将时钟定义权 100% 留给 DFT 流程），`dft_scan_en` 行尾标注 `;# @dft_scan_en` 方便按需过滤：

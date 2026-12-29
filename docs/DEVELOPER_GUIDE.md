@@ -27,7 +27,7 @@
 │       ├── gen_rtl.py             # SystemVerilog-2012 RTL 生成器（clk_tree / rst_tree / top / filelist + collect_top_ports SSOT）
 │       ├── script_io.py           # 统一脚本头写出（SOURCE_DATE_EPOCH、Spec-SHA256 溯源摘要、write_script）
 │       ├── gen_sdc.py             # 全静态三方言 SDC/XDC、v1.2 YAML 清单、静态 DFT Mode SDC 与结构 CDC SDC
-│       ├── gen_constraints.py     # 综合/PnR（dont_touch）、CTS（cts_innovus）、CDC/RDC、DFT 扫描排除项、DFT/UPF Handoff YAML
+│       ├── gen_constraints.py     # 综合/PnR（dont_touch）、独立 CTS（constraints/*_cts_*.tcl）、CDC/RDC、DFT 扫描排除项、DFT/UPF Handoff YAML
 │       ├── gen_sva.py             # 零侵入外挂 SVA 断言与功能覆盖率生成器（dv/<mod>_sva.sv & <mod>_sva.f，+define+CRG_SVA_AUTO_BIND）
 │       ├── gen_diagram.py         # 零 CDN 交互式 HTML+SVG、纯 SVG 与可编辑 XML (.drawio) 原理图生成器
 │       └── gen_docs.py            # Markdown 架构文档、固件 Bring-Up 指南与后分析 YAML IR 生成器
@@ -149,9 +149,9 @@ StitchedSoc（多 CRG 拓扑序、CrossLink、Partial Stitch 外部边界引脚�
    ```
    重点覆盖：XLSX $\leftrightarrow$ YAML 双向无损往返、8 路 `GF_MUX` 公式缓存、3 级 `[SUB_CRGS]` + 信号级双向 DAG + `Sub Modes` 跨层重解 + Partial Stitch、极简无 `hwif_in` CRG、无锁门控 PLL（`Lock Gate=N`）、`OSC` 混接 OCC 的 At-Speed 场景、以及 10:1 快慢时钟（200 MHz APB vs 20 MHz 目标时钟）`CLK_EN_STATUS_*` / `RST_STATUS_*` 实机仿真。
 2. **PeakRDL + Verilator `-Wall` 联编回归**：
-   对生成目录执行 `bash csr/gen_csr.sh` 产出 `*_csr_pkg.sv` 与 `*_csr.sv`，再运行：
+   对生成目录执行 `bash csr/gen_csr.sh` 产出 `*_csr_pkg.sv` 与 `*_csr.sv`，再运行（或直接执行 `python3 tools/verify_artifacts.py <out_dir>`）：
    ```bash
-   verilator --lint-only -Wall -f rtl/crg_filelist.f
+   (cd rtl && verilator --lint-only -Wall -Wno-MULTIDRIVEN -Wno-UNUSEDPARAM <repo>/tests/csr_lint.vlt -f crg_filelist.f)
    ```
    确认 **0 Error / 0 Warning**（包括 `UNUSEDSIGNAL` 与 `SYNCASYNCNET`）。
 3. **EDA 实机闭环检查点**（每次大版本发版前必跑）：

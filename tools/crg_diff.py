@@ -150,11 +150,19 @@ def _diff_block_ir(old_ir: dict[str, Any], new_ir: dict[str, Any]) -> tuple[list
     ocfg = old_ir.get("config") or {}
     ncfg = new_ir.get("config") or {}
     if isinstance(ocfg, dict) and isinstance(ncfg, dict):
+        old_exp = bool(ocfg.get("apb_base_addr_explicit", True))
+        new_exp = bool(ncfg.get("apb_base_addr_explicit", True))
         for ck in ("apb_base_addr", "apb_addr_width", "apb_data_width", "csr_cpuif", "module_name", "hier_instance",
-                   "apb_clk_name", "apb_rst_name", "por_rst_name", "dft_occ_mode", "cdc_sync_stages",
-                   "cdc_constraint_mode", "cdc_default_max_delay", "cdc_sync_margin", "cdc_target_flow",
-                   "asil_level", "rst_mask_mode"):
-            if ck == "csr_cpuif":
+                   "apb_clk_name", "apb_rst_name", "por_rst_name", "dft_occ_mode", "auto_clk_anchor",
+                   "cdc_sync_stages", "cdc_constraint_mode", "cdc_default_max_delay", "cdc_sync_margin",
+                   "cdc_target_flow", "asil_level", "rst_mask_mode"):
+            if ck == "apb_base_addr":
+                if ck in ocfg and ck in ncfg and _normalized(ck, ocfg[ck]) != _normalized(ck, ncfg[ck]):
+                    if old_exp:
+                        breaking.append(f"config: '{ck}' changed ({ocfg[ck]} -> {ncfg[ck]})")
+                    elif not new_exp:
+                        non_breaking.append(f"config: SoC-managed placeholder '{ck}' shifted ({ocfg[ck]} -> {ncfg[ck]})")
+            elif ck == "csr_cpuif":
                 ov = _normalized(ck, ocfg.get(ck, "apb3-flat"))
                 nv = _normalized(ck, ncfg.get(ck, "apb3-flat"))
                 if ov != nv:
@@ -171,8 +179,6 @@ def _diff_block_ir(old_ir: dict[str, Any], new_ir: dict[str, Any]) -> tuple[list
                     breaking.append(f"config: 'rst_mask_mode' changed ({ov} -> {nv})")
             elif ck in ocfg and ck in ncfg and _normalized(ck, ocfg[ck]) != _normalized(ck, ncfg[ck]):
                 breaking.append(f"config: '{ck}' changed ({ocfg[ck]} -> {ncfg[ck]})")
-        old_exp = bool(ocfg.get("apb_base_addr_explicit", True))
-        new_exp = bool(ncfg.get("apb_base_addr_explicit", True))
         if old_exp != new_exp:
             o_own = "explicit" if old_exp else "SoC-managed"
             n_own = "explicit" if new_exp else "SoC-managed"
@@ -181,6 +187,27 @@ def _diff_block_ir(old_ir: dict[str, Any], new_ir: dict[str, Any]) -> tuple[list
                 breaking.append(msg + " — removes unconditional C header instance macro")
             else:
                 non_breaking.append(msg)
+
+    old_cnodes = {row["name"]: row for row in (old_ir.get("clk_nodes") or []) if isinstance(row, dict) and "name" in row}
+    new_cnodes = {row["name"]: row for row in (new_ir.get("clk_nodes") or []) if isinstance(row, dict) and "name" in row}
+    for cname, ocn in sorted(old_cnodes.items()):
+        if cname not in new_cnodes:
+            breaking.append(f"clk_nodes: '{cname}' removed")
+            continue
+        ncn = new_cnodes[cname]
+        for fk in ("cell_type", "parents", "anchor_inst", "anchor_pin", "async_groups"):
+            if fk in ocn and fk in ncn and ocn[fk] != ncn[fk]:
+                breaking.append(f"clk_nodes: '{cname}' {fk} changed ({ocn[fk]} -> {ncn[fk]})")
+        if "freq_mhz_max" in ocn and "freq_mhz_max" in ncn:
+            of = float(ocn["freq_mhz_max"] or 0.0)
+            nf = float(ncn["freq_mhz_max"] or 0.0)
+            if nf > of + 1e-6:
+                breaking.append(f"clk_nodes: '{cname}' freq_mhz_max exceeded previous cap ({of} -> {nf} MHz)")
+            elif nf < of - 1e-6:
+                non_breaking.append(f"clk_nodes: '{cname}' freq_mhz_max relaxed ({of} -> {nf} MHz)")
+    for cname in sorted(new_cnodes):
+        if cname not in old_cnodes:
+            non_breaking.append(f"clk_nodes: added '{cname}'")
 
     for section, key in (("rst_nodes", "name"), ("cbc_bindings", "rst_node"), ("sync_div_groups", "group_name")):
         current = {row[key]: row for row in (new_ir.get(section) or [])}
@@ -298,12 +325,26 @@ def _diff_block_ir(old_ir: dict[str, Any], new_ir: dict[str, Any]) -> tuple[list
             for pll_k in sorted(old_pll_ovr.keys() | new_pll_ovr.keys()):
                 old_f = old_pll_ovr.get(pll_k, old_sources.get(pll_k, {}).get("freq_mhz_max"))
                 new_f = new_pll_ovr.get(pll_k, new_sources.get(pll_k, {}).get("freq_mhz_max"))
-                if old_f is None or new_f is None:
+                if old_f is None and new_f is not None and pll_k not in old_sources:
+                    non_breaking.append(f"modes: '{mname}' added PLL '{pll_k}' override ({new_f} MHz)")
+                elif old_f is None or new_f is None:
                     breaking.append(f"modes: '{mname}' PLL '{pll_k}' override changed without nominal frequency")
                 elif float(new_f) > float(old_f) + 1e-6:
                     breaking.append(f"modes: '{mname}' PLL '{pll_k}' freq exceeded previous cap ({old_f} -> {new_f} MHz)")
                 elif float(new_f) < float(old_f) - 1e-6:
                     non_breaking.append(f"modes: '{mname}' PLL '{pll_k}' frequency relaxed ({old_f} -> {new_f} MHz)")
+
+        old_mux_locks = om.get("mux_locks") or {}
+        new_mux_locks = nm.get("mux_locks") or {}
+        if isinstance(old_mux_locks, dict) and isinstance(new_mux_locks, dict):
+            for mk in sorted(old_mux_locks):
+                if mk not in new_mux_locks:
+                    breaking.append(f"modes: '{mname}' mux_lock '{mk}' removed")
+                elif old_mux_locks[mk] != new_mux_locks[mk]:
+                    breaking.append(f"modes: '{mname}' mux_lock '{mk}' changed ({old_mux_locks[mk]} -> {new_mux_locks[mk]})")
+            for mk in sorted(new_mux_locks):
+                if mk not in old_mux_locks:
+                    non_breaking.append(f"modes: '{mname}' added mux_lock '{mk}' ({new_mux_locks[mk]})")
 
         old_chs = {
             str(r["channel"]): r
@@ -335,12 +376,16 @@ def _diff_block_ir(old_ir: dict[str, Any], new_ir: dict[str, Any]) -> tuple[list
                 change = "exceeded previous cap" if after > before else "relaxed"
                 dest.append(f"modes: '{mname}.{name}' freq_mhz {change} ({before} -> {after} MHz)")
         for ch, och in old_chs.items():
-            if ch in om.get("clk_freqs", {}) and ch in nm.get("clk_freqs", {}):
-                continue
             if ch not in new_chs:
                 continue
             nch = new_chs[ch]
             if och.get("off") or nch.get("off"):
+                continue
+            if och.get("source") and nch.get("source") and och.get("source") != nch.get("source"):
+                breaking.append(
+                    f"modes: '{mname}.{ch}' source changed ({och.get('source')} -> {nch.get('source')})"
+                )
+            if ch in om.get("clk_freqs", {}) and ch in nm.get("clk_freqs", {}):
                 continue
             old_f = float(och.get("freq_mhz", 0.0) or 0.0)
             new_f = float(nch.get("freq_mhz", 0.0) or 0.0)
@@ -424,8 +469,16 @@ def _diff_soc_full_ir(old_ir: dict[str, Any], new_ir: dict[str, Any]) -> tuple[l
             breaking.append(f"instances: CRG instance '{iname}' removed")
             continue
         ni = new_inst[iname]
+        old_iexp = bool(oi.get("apb_base_addr_explicit", True))
+        new_iexp = bool(ni.get("apb_base_addr_explicit", True))
         for fk in ("apb_base_addr", "apb_addr_width", "csr_cpuif", "hier_instance", "rtl_module", "asil_level", "rst_mask_mode"):
-            if fk == "csr_cpuif":
+            if fk == "apb_base_addr":
+                if _normalized(fk, oi.get(fk, "")) != _normalized(fk, ni.get(fk, "")):
+                    if old_iexp:
+                        breaking.append(f"instances: '{iname}' {fk} changed ({oi.get(fk)} -> {ni.get(fk)})")
+                    elif not new_iexp:
+                        non_breaking.append(f"instances: '{iname}' SoC-managed placeholder {fk} shifted ({oi.get(fk)} -> {ni.get(fk)})")
+            elif fk == "csr_cpuif":
                 ov = _normalized(fk, oi.get(fk, "apb3-flat"))
                 nv = _normalized(fk, ni.get(fk, "apb3-flat"))
                 if ov != nv:
@@ -442,8 +495,6 @@ def _diff_soc_full_ir(old_ir: dict[str, Any], new_ir: dict[str, Any]) -> tuple[l
                     breaking.append(f"instances: '{iname}' rst_mask_mode changed ({ov} -> {nv})")
             elif _normalized(fk, oi.get(fk, "")) != _normalized(fk, ni.get(fk, "")):
                 breaking.append(f"instances: '{iname}' {fk} changed ({oi.get(fk)} -> {ni.get(fk)})")
-        old_iexp = bool(oi.get("apb_base_addr_explicit", True))
-        new_iexp = bool(ni.get("apb_base_addr_explicit", True))
         if old_iexp != new_iexp:
             o_own = "explicit" if old_iexp else "SoC-managed"
             n_own = "explicit" if new_iexp else "SoC-managed"

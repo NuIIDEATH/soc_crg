@@ -1528,21 +1528,30 @@ def solve_single_mode(
                 else:
                     stk_arb.extend(cn.parents)
 
-    # Check active LOCAL_PLL whose ref_clk is gated OFF in this mode (#11 / 新-01)
+    # Check active PLL / LOCAL_PLL whose ref_clk is gated OFF in this mode (#11 / 新-01 / SCH-1)
     active_pll_consumers: set[str] = set()
     for n in spec.clk_nodes:
         if n.name in gated_off or cur_freq.get(n.name, 0.0) <= 0.0:
             continue
-        if n.cell_type in {"MUX", "GF_MUX"} and n.name in mux_locks:
-            active_parents = [mux_locks[n.name][1]]
+        if n.cell_type in {"MUX", "GF_MUX"}:
+            eff_parents = [mux_locks[n.name][1]] if n.name in mux_locks else active_parents(n, n.parents, cur_freq)
         else:
-            active_parents = list(n.parents)
-        for p in active_parents:
-            if p in clk_sources_map and clk_sources_map[p].src_type == "LOCAL_PLL":
+            eff_parents = list(n.parents)
+        for p in eff_parents:
+            if p in clk_sources_map and clk_sources_map[p].src_type in {"PLL", "LOCAL_PLL"}:
                 active_pll_consumers.add(p)
+    # Transitively propagate active consumption along chained PLL ref_clk edges
+    pll_stack = list(active_pll_consumers)
+    while pll_stack:
+        pname = pll_stack.pop()
+        psrc = clk_sources_map.get(pname)
+        if psrc and psrc.ref_clk in clk_sources_map and clk_sources_map[psrc.ref_clk].src_type in {"PLL", "LOCAL_PLL"}:
+            if psrc.ref_clk not in active_pll_consumers:
+                active_pll_consumers.add(psrc.ref_clk)
+                pll_stack.append(psrc.ref_clk)
     for s in spec.clk_sources:
         if (
-            s.src_type == "LOCAL_PLL"
+            s.src_type in {"PLL", "LOCAL_PLL"}
             and s.ref_clk
             and s.ref_clk in cur_freq
             and s.name in active_pll_consumers
@@ -1550,7 +1559,7 @@ def solve_single_mode(
         ):
             if cur_freq.get(s.ref_clk, 0.0) <= 0.0 or s.ref_clk in gated_off:
                 errors.append(
-                    f"{mod} Mode '{mode.name}': active LOCAL_PLL '{s.name}' depends on ref_clk "
+                    f"{mod} Mode '{mode.name}': active {s.src_type} '{s.name}' depends on ref_clk "
                     f"'{s.ref_clk}' which is gated OFF in this mode"
                 )
 
@@ -1691,6 +1700,18 @@ def analyze_crg(spec: CrgSpec) -> AnalyzedCrg:
     # 2. Topological sort
     clk_topo = _topo_sort(set(clk_sources_map), {n.name: n.parents for n in spec.clk_nodes}, f"{mod} Clock", errors)
     rst_topo = _topo_sort(set(rst_sources_map), {n.name: n.parents for n in spec.rst_nodes}, f"{mod} Reset", errors)
+
+    # 2b. Single-CRG PLL / LOCAL_PLL ref_clk cycle check (mirrors soc_stitch._validate_signal_dag)
+    all_clks_pre = set(clk_sources_map) | set(clk_nodes_map)
+    pll_ref_nodes: dict[str, list[str]] = {n.name: list(n.parents) for n in spec.clk_nodes}
+    pll_ref_roots: set[str] = set()
+    for sname, s in clk_sources_map.items():
+        if s.src_type in {"PLL", "LOCAL_PLL"} and s.ref_clk and s.ref_clk in all_clks_pre:
+            pll_ref_nodes[sname] = [s.ref_clk]
+        else:
+            pll_ref_roots.add(sname)
+    if len(pll_ref_nodes) > len(spec.clk_nodes):
+        _topo_sort(pll_ref_roots, pll_ref_nodes, f"{mod} PLL ref_clk", errors)
 
     # 3. Validate global config & references
     all_clks = set(clk_sources_map) | set(clk_nodes_map)
@@ -2345,6 +2366,19 @@ def check_warm_mux_branches(crgs: dict[str, AnalyzedCrg], *, clocks=None, resets
     warm = {cid: c.spec.config.apb_rst_name != c.spec.config.por_rst_name for cid, c in crgs.items()}
     cold = {cid: {f.signal_name for r in c.registers if r.cold_reset for f in r.fields}
             for cid, c in crgs.items()}
+    apb_rst_ancestors: dict[str, set[str]] = {}
+    for cid, c in crgs.items():
+        anc: set[str] = set()
+        stk_a = [c.spec.config.apb_rst_name]
+        while stk_a:
+            cur_a = stk_a.pop()
+            if cur_a in anc:
+                continue
+            anc.add(cur_a)
+            rn_a = c.rst_nodes_map.get(cur_a)
+            if rn_a is not None:
+                stk_a.extend(rn_a.parents)
+        apb_rst_ancestors[cid] = anc
     errors = []
 
     def cone(start, links, *, reset=False):
@@ -2409,7 +2443,7 @@ def check_warm_mux_branches(crgs: dict[str, AnalyzedCrg], *, clocks=None, resets
                         if not src or src.src_type == "POR" or rst == cfg.por_rst_name:
                             continue
                         external = (src.src_type == "TOP_IN" and
-                                    ((resets is None and warm[rid] and rst == cfg.apb_rst_name)
+                                    ((resets is None and warm[rid] and rst in apb_rst_ancestors[rid])
                                      or (partial and (rid, rst) not in resets)))
                         if external or src.src_type in {"WDT", "DBG", "EXT", "SW_GLB"}:
                             reject(path + trail, f"non-POR {src.src_type} reset can stop CBC clock")

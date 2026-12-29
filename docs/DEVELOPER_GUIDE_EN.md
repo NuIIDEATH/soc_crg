@@ -27,7 +27,7 @@
 │       ├── gen_rtl.py             # SystemVerilog-2012 RTL generator (clk_tree / rst_tree / top / filelist + collect_top_ports SSOT)
 │       ├── script_io.py           # Unified script header writer (SOURCE_DATE_EPOCH, Spec-SHA256 provenance, write_script)
 │       ├── gen_sdc.py             # Static 3-dialect SDC/XDC, v1.2 YAML manifest, static DFT mode SDCs, structural CDC SDC
-│       ├── gen_constraints.py     # Synthesis/PnR (dont_touch), CTS (cts_innovus), CDC/RDC, DFT scan exclusions, DFT/UPF Handoff YAML
+│       ├── gen_constraints.py     # Synthesis/PnR (dont_touch), standalone CTS (constraints/*_cts_*.tcl), CDC/RDC, DFT scan exclusions, DFT/UPF Handoff YAML
 │       ├── gen_sva.py             # Zero-intrusive explicit-port SVA & coverage generator (dv/<mod>_sva.sv & <mod>_sva.f, +define+CRG_SVA_AUTO_BIND)
 │       ├── gen_diagram.py         # Zero-CDN interactive HTML+SVG, pure SVG & editable XML (.drawio) schematic generators
 │       └── gen_docs.py            # Markdown architecture specs, Firmware Bring-Up guides & post-analysis YAML IR
@@ -147,9 +147,9 @@ Every change to the toolchain or `crg_lib` must pass:
    ```
    Must cover: XLSX $\leftrightarrow$ YAML round-trip, 8-way `GF_MUX` formula cache, 3-level `[SUB_CRGS]` + signal-level bidirectional DAG + `Sub Modes` re-solve + Partial Stitch, minimal CRG without `hwif_in`, unlocked PLL (`Lock Gate=N`), mixed `OSC` + OCC At-Speed topologies, and live 10:1 fast-APB vs. slow-clock `CLK_EN_STATUS_*` / `RST_STATUS_*` Verilator + PeakRDL simulation.
 2. **PeakRDL + Verilator `-Wall` Co-Compilation**:
-   Run `bash csr/gen_csr.sh` to emit `*_csr_pkg.sv` / `*_csr.sv`, then verify **0 Errors / 0 Warnings**:
+   Run `bash csr/gen_csr.sh` to emit `*_csr_pkg.sv` / `*_csr.sv`, then verify **0 Errors / 0 Warnings** (or run `python3 tools/verify_artifacts.py <out_dir>`):
    ```bash
-   verilator --lint-only -Wall -f rtl/crg_filelist.f
+   (cd rtl && verilator --lint-only -Wall -Wno-MULTIDRIVEN -Wno-UNUSEDPARAM <repo>/tests/csr_lint.vlt -f crg_filelist.f)
    ```
 3. **EDA Signoff Checkpoints** (before major releases):
    * **Synthesis**: Verify post-synthesis `generate` hierarchy paths (`gen_gf_n/gen_ch[i]`, `gen_sync_50duty/gen_ch[i]`) match SDC pin paths.

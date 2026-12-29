@@ -245,17 +245,24 @@ def generate_sva_sv(crg: AnalyzedCrg) -> str:
             dis_cbc = f"!{p_por_dft} || {p_dft_rb} || {p_dft_sm} || {p_dft_cg}"
             for gclk, w_en in zip(cb.gated_clks, cb.clk_en_wires):
                 p_wen = _add_port(w_en, w_en)
-                if cb.sync_rst_ip:
-                    trig = f"$rose({p_cbc_rst})"
+                if cb.post_cycles == 0:
+                    if cb.sync_rst_ip:
+                        cond = f"$rose({p_cbc_rst}) |-> ($past({p_wen}) == 1'b0)"
+                        desc = "CBC_SYNC_CLKON reset release (POST_CYC=0)"
+                    else:
+                        cond = f"($fell({p_cbc_rst}) |-> ({p_wen} == 1'b0)) and ($rose({p_cbc_rst}) |-> ($past({p_wen}) == 1'b0))"
+                        desc = "CBC_ASYNC reset assert/release (POST_CYC=0)"
+                elif cb.sync_rst_ip:
+                    cond = f"$rose({p_cbc_rst}) |-> ({p_wen} == 1'b0)"
                     desc = "CBC_SYNC_CLKON reset release"
                 else:
-                    trig = f"($fell({p_cbc_rst}) || $rose({p_cbc_rst}))"
+                    cond = f"($fell({p_cbc_rst}) || $rose({p_cbc_rst})) |-> ({p_wen} == 1'b0)"
                     desc = "CBC_ASYNC reset assert/release"
                 body_lines.extend(
                     [
                         f"    property p_cbc_proto_{cb.rst_node}_{gclk};",
                         f"        @(posedge {p_pclk}) disable iff ({dis_cbc})",
-                        f"        {trig} |-> ({p_wen} == 1'b0);",
+                        f"        {cond};",
                         "    endproperty",
                         f"    a_cbc_proto_{cb.rst_node}_{gclk}: assert property (p_cbc_proto_{cb.rst_node}_{gclk})",
                         f'        else $error("[CRG_SVA] {desc} on \'{cb.rst_node}\' occurred while \'{w_en}\' was HIGH!");',
