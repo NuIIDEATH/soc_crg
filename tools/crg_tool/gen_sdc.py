@@ -1864,6 +1864,8 @@ def _solve_view(target: StitchedSoc | AnalyzedCrg, mode: str | ResolvedMode | No
         {
             "clock": r["clock"],
             "owner_crg": r["owner_crg"],
+            "period_ns": r["period_ns"],
+            "duty_cycle": r["duty_cycle"],
             "target_kind": r["target_kind"],
             **({"target": r["target"]} if r.get("target") else {}),
             "pins": list(r["pins"]),
@@ -2326,6 +2328,8 @@ def _view_snapshot_dict(view: _SolvedView) -> dict[str, Any]:
                 {
                     "clock": r["clock"],
                     "owner_crg": r["owner_crg"],
+                    "period_ns": r["period_ns"],
+                    "duty_cycle": r["duty_cycle"],
                     "target_kind": r["target_kind"],
                     **({"target": r["target"]} if r.get("target") else {}),
                     "pins": list(r["pins"]),
@@ -2888,7 +2892,14 @@ def _emit_func_or_mode_body(
                     lines[-1] = lines[-1].replace(tgt_expr, f"[get_pins [list {targets}]]")
                     st.root_targets[cname] = f"[get_pins [list {targets}]]"
                     st.shared_root_records.append(
-                        {"clock": cname, "owner_crg": mod, "target_kind": "crg_pins", "pins": dedup_pins}
+                        {
+                            "clock": cname,
+                            "owner_crg": mod,
+                            "period_ns": per,
+                            "duty_cycle": round(src.duty_cycle, 4),
+                            "target_kind": "crg_pins",
+                            "pins": dedup_pins,
+                        }
                     )
                 else:
                     st.root_targets[cname] = tgt_expr
@@ -2902,6 +2913,8 @@ def _emit_func_or_mode_body(
                         {
                             "clock": cname,
                             "owner_crg": mod,
+                            "period_ns": per,
+                            "duty_cycle": round(src.duty_cycle, 4),
                             "target_kind": t_kind,
                             "target": t_val,
                             "pins": dedup_pins,

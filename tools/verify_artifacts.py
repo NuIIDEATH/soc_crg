@@ -912,9 +912,19 @@ def verify_sdc_dir(block, stem, ir, matcher, scopes, ports, external, *, overvie
                 f"extra={sorted((inst_union | ext_b | sr_clks) - dom_clks)}, "
                 f"missing={sorted(dom_clks - (inst_union | ext_b | sr_clks))}",
             )
+            v_periods = view_d.get("clock_periods_ns", {})
             for sr in sr_list:
                 check(sr.get("owner_crg") in crg_insts,
                       f"{manifest_p} [{vkey}]: shared_root_clocks invalid owner_crg: {sr}")
+                sr_per = sr.get("period_ns")
+                sr_dc = sr.get("duty_cycle")
+                check(isinstance(sr_per, (int, float)) and not isinstance(sr_per, bool) and sr_per > 0,
+                      f"{manifest_p} [{vkey}]: shared_root_clocks invalid period_ns: {sr}")
+                if sr["clock"] in v_periods:
+                    check(abs(float(sr_per) - float(v_periods[sr["clock"]])) < 1e-4,
+                          f"{manifest_p} [{vkey}]: shared_root_clocks period_ns {sr_per} != clock_periods_ns {v_periods[sr['clock']]}")
+                check(isinstance(sr_dc, (int, float)) and not isinstance(sr_dc, bool) and 0 < float(sr_dc) < 100,
+                      f"{manifest_p} [{vkey}]: shared_root_clocks invalid duty_cycle: {sr}")
                 check(sr.get("target_kind", "crg_pins") in {"crg_pins", "port", "macro_pin"},
                       f"{manifest_p} [{vkey}]: shared_root_clocks invalid target_kind: {sr}")
                 sr_pins = sr.get("pins", [])

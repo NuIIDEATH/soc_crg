@@ -70,14 +70,14 @@ def _prune_sdc_for_etm(
                     continue
                 skip_until = "# @crg_shared_root_end"
                 if surviving:
-                    per = float(clock_periods_ns[clk])
-                    half = round(per / 2.0, 4)
+                    per = float(rec["period_ns"])
+                    fall = round(per * float(rec["duty_cycle"]) / 100.0, 4)
                     if len(surviving) == 1:
                         tgt = f'[get_pins "{hp_prefix}{surviving[0]}"]'
                     else:
                         plist = " ".join(f'"{hp_prefix}{p}"' for p in surviving)
                         tgt = f"[get_pins [list {plist}]]"
-                    out.append(f"create_clock -name {clk} -period {per:.4f} -waveform {{0 {half:.4f}}} {tgt}")
+                    out.append(f"create_clock -name {clk} -period {per:.4f} -waveform {{0 {fall:.4f}}} {tgt}")
                 continue
         out.append(line)
     return "\n".join(out) + "\n"
@@ -220,7 +220,7 @@ class TestEtmAnchorsAndHwReq(unittest.TestCase):
             "clk_sources": [
                 {"name": "osc_24m", "src_type": "OSC", "freq_mhz_max": 24, "async_group": "dom_osc"},
                 {"name": "pll_sys", "src_type": "PLL", "freq_mhz_max": 1000, "async_group": "dom_pll"},
-                {"name": "ext_ref", "src_type": "PLL", "freq_mhz_max": 200, "source_pin": "CRG_PIN", "async_group": "dom_ext"},
+                {"name": "ext_ref", "src_type": "PLL", "freq_mhz_max": 200, "duty_cycle": 40, "source_pin": "CRG_PIN", "async_group": "dom_ext"},
             ],
             "rst_sources": [{"name": "por_rst_n", "src_type": "POR", "active_low": True}],
             "clock_tree": [
@@ -308,10 +308,12 @@ class TestEtmAnchorsAndHwReq(unittest.TestCase):
         self.assertEqual(hw_by_port["hw_clk_req_clk_sub_core"]["src_crg_id"], "top_hw_crg")
         self.assertEqual(hw_by_port["hw_clk_req_clk_sub_core"]["src_clk"], "top_hw_crg.clk_apb")
 
-        # Multi-pin shared root `ext_ref` promoted to shared_root_clocks
+        # Multi-pin shared root `ext_ref` promoted to shared_root_clocks with self-contained period_ns + duty_cycle
         sr_clks = man["default_view"]["shared_root_clocks"]
         self.assertEqual([r["clock"] for r in sr_clks], ["ext_ref"])
         self.assertEqual(sr_clks[0]["owner_crg"], "top_hw_crg")
+        self.assertEqual(sr_clks[0]["period_ns"], 5.0)
+        self.assertEqual(sr_clks[0]["duty_cycle"], 40.0)
         self.assertEqual(len(sr_clks[0]["pins"]), 2)
 
         # Verify per-mode hw_req CDC behavior across TURBO (async), MID (same domain), LP (OFF)
@@ -348,7 +350,7 @@ class TestEtmAnchorsAndHwReq(unittest.TestCase):
         )
         self.assertNotIn("u_top_crg", pruned_top)
         self.assertNotIn("@crg_hw_req_cross_begin", pruned_top)
-        self.assertIn('create_clock -name ext_ref', pruned_top)
+        self.assertIn('create_clock -name ext_ref -period 5.0000 -waveform {0 2.0000}', pruned_top)
         self.assertIn('u_sub/u_sub_crg/ext_ref', pruned_top)
         runner = _TclSdcRunner(None, set(), set(), set(), dialect="cadence")
         runner.run(pruned_top, {"CRG_HIER_PREFIX": ""}, {})
