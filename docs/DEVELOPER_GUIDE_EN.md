@@ -84,7 +84,7 @@ Before modifying any generator or `crg_lib` primitive, verify these **4 strict c
 | `u_clk_tree/u_<mux>/gen_gf_n/gen_ch[i]/u_ch_icg/en` | `gen_sdc.py`, `dont_touch.tcl` | `set_case_analysis 0` target for pruned/locked `GF_MUX` branches. |
 | `gen_sync_icg/gen_ch[i]/u_sync_icg` | `gen_sdc.py`, `gen_constraints.py` | Pulse output gate |
 | `gen_sync_50duty/gen_ch[i]/u_sync_out_icg` | `gen_sdc.py`, `gen_constraints.py` | Divided clock gate |
-| `gen_hw_req/u_sync_hw_req` | `gen_sdc.py`, `gen_constraints.py` | Hardware request synchronizer |
+| `gen_hw_req/u_sync_hw_req` | `gen_sdc.py`, `gen_constraints.py` | Hardware request synchronizer (vector bit-order contract: `crg_sync_div_grp` LSB-first `bit_index = idx`, `crg_cbc` MSB-first `bit_index = num_clks - 1 - idx`; `_first_stage_cells_bit()` matches both bracketed and DC underscore-flattened names) |
 | `gen_dynamic/u_sync_load_tgl` | `gen_sdc.py` | Dynamic CLKEN load toggle |
 | `gen_dynamic/u_sync_upd_tgl` | `gen_sdc.py` | Atomic group update toggle |
 | `u_clk_tree/u_<div>/u_div_out_mux/sel`, `u_odd_even_mux/sel` | `gen_sdc.py`, `dont_touch.tcl` | Static `/1` and even/odd `case_analysis` targets for dynamic integer dividers. |
@@ -131,8 +131,10 @@ By default (no macros defined), `crg_lib` uses synthesizable behavioral SystemVe
 * **Cross-CRG DRC**: Add to `stitch_soc_crgs()` in `soc_stitch.py`.
 
 ### 5.3 Modifying STA / CDC / DFT Constraints
-* `_solve_view()` solves clock lineages, domain relations, and snapshots once; `_render_core_sdc()` / `_render_standalone_sdc()` emit static 3-dialect SDCs from `_DIALECT_SPEC`; `_cell_delays()` traces `d_async` and first-stage cells.
-* **6-Mode DFT (incl. MBIST)**: Keep `gen_sdc.py` (`generate_dft_mode_sdc` for 5 static `dft_modes/*.sdc`), `gen_constraints.py` (`generate_dft_handoff_yaml`), and `gen_docs.py` (`DFT 6-Mode Pin Truth Table`) aligned.
+* `_solve_view()` solves clock lineages, domain relations, 3-way clock conservation, and snapshots once; `_render_core_sdc()` / `_render_standalone_sdc()` emit static 3-dialect SDCs and the 4 ETM anchor types (`@crg_inst` / `@crg_ext_root` / `@crg_shared_root` / `@crg_hw_req_cross`) from `_DIALECT_SPEC`; `_cell_delays()` traces `d_async` and first-stage cells.
+* **3-Dialect Sync-Pin `-filter` Contract (never swap)**: `synopsys` uses `pin_direction == in && is_clock_pin == false` (PT/DC `pin` class has no `is_clock`); `cadence` uses `direction == in && is_clock == false` (live-verified 0 errors on Genus 25.11 / Tempus 25.13; `pin_direction`/`is_clock_pin` triggers `TIM-234`); `vivado` uses `DIRECTION == IN && !IS_CLOCK`.
+* **`hw_req_src_clk` Deduplication Invariance**: `soc_stitch._rtl_sig()` must NEVER include `hw_req_src_clk` (pure constraint attribute; must not break multi-instance RTL deduplication).
+* **6-Mode DFT (incl. MBIST)**: Keep `gen_sdc.py` (`generate_dft_mode_sdc` for 5 `@crg_inst`-anchored static `dft_modes/*.sdc`), `gen_constraints.py` (`generate_dft_handoff_yaml`), and `gen_docs.py` (`DFT 6-Mode Pin Truth Table`) aligned.
 * **Backend/CDC/DFT Scripts**: Edit `gen_constraints.py`, always prefixing paths with `$_hp` (`[_crg_hp <crg_id>]`) so standalone and stitched flows stay identical.
 
 ---
@@ -153,26 +155,19 @@ Every change to the toolchain or `crg_lib` must pass:
    ```
 3. **EDA Signoff Checkpoints** (before major releases):
    * **Synthesis**: Verify post-synthesis `generate` hierarchy paths (`gen_gf_n/gen_ch[i]`, `gen_sync_50duty/gen_ch[i]`) match SDC pin paths.
-   * Verify static 3-dialect (`synopsys`/`cadence`/`vivado`) `*_core.sdc`, `*_standalone.sdc`, preamble stripping, and `dft_modes/*.sdc` (including single-block `*_standalone.sdc`).
+   * Verify static 3-dialect (`synopsys`/`cadence`/`vivado`) `*_core.sdc`, `*_standalone.sdc`, ETM anchor pruning, preamble stripping, and `dft_modes/*.sdc` (including single-block `*_standalone.sdc`), all enforced automatically by `tools/verify_artifacts.py` (`_verify_static_anchors()` + Manifest v1.2 3-way clock conservation).
    * **CDC / RDC**: Confirm expected waivers for `crg_clk_mux_n` multi-bit reconvergence (`other_en_sync`, `sel_1hot_sync_ch0`) and `crg_rst_cause` dual POR synchronizers.
 
+### 6.1 CDC Timing Regression
 
-## CDC timing regression
+Check `_cdc_paths()`, `_first_stage_cells_bit()`, and `_cell_delays()` against the RTL. Run `tests/test_gen_sdc.py` and `tests/test_etm_anchors_hw_req.py` to inspect both hierarchy separators and vector bit ordering. For mixed synchronous and asynchronous capture, retain normal setup checks and verify the asynchronous path in a locked mode.
 
-Check `_cdc_paths()` and `_cell_delays()` against the RTL. Run `tests/test_gen_sdc.py` and inspect both hierarchy separators. For mixed synchronous and asynchronous capture, retain normal setup checks and verify the asynchronous path in a locked mode.
+Reset synchronizers use structural detection by default. For explicit mappings, supply `CRG_RST_SYNC_MAP` before loading the check script. Use the target version’s role names for `rst_in_n`, `rst_out_n`, and `clk`. Review recognized synchronizers and stage counts before applying waivers.
 
-Reset synchronizers use structural detection by default. For explicit mappings, supply `CRG_RST_SYNC_MAP` before loading the check script. Use the target version’s role names for `rst_in_n`, `rst_out_n` and `clk`. Review recognized synchronizers and stage counts before applying waivers.
+### 6.2 Primitive Porting & Timing Boundaries
 
-## Clock implementation checks
-
-Use `_compute_sdc_lineages()` for blocks and `_generate_full_soc_func_or_mode(..., lineages_out=...)` for stitched names. Review each post-MUX exclusion against its generated descendants.
-
-Keep GF_MUX channel zero continuously running as the arbitration reference; firmware/PMU must confirm `switch_busy == 0` and `active_sel == (1 << sel)` before gating or relocking an old clock source. Hold the OCC mask stable until the final fast falling edge and completion have settled. A parked-low scan clock is supported.
-
-After `SYNC_50DUTY` reports disabled, the output must be low at the falling parent edge. Review half-cycle timing for four or more channels above 2 GHz. For high-speed FPGA ports, map clock AND, OR and gating logic to dedicated resources. Check buffer limits before enabling `CRG_FPGA_BUF_USE_BUFG`, `CRG_FPGA_ICG_USE_BUFGCE` or `CRG_FPGA_MUX_USE_BUFGMUX`.
-
-### Emulation and programmable clock resources
-
-Preserve the rising-to-falling half-cycle path of odd dividers and the low-phase gate enable window. If emulation uses a faster reference and clock enables, compare edge sequences for odd ratios, bypass changes and stopped inputs. The optional `CRG_FPGA_MUX_USE_BUFGMUX` maps to `BUFGCTRL` with both interlocks disabled. Use a single stage with a verified safe select transition. Avoid cascading it in the observation tree.
-
-MBIST reset reaches `crg_pll_gate` through `por_rst_dft_n`. Resume activity only after synchronized lock and gate enable have recovered. Keep fast OCC synchronizers in clock balancing. Only the scan reset synchronizer of each internal OCC may be ignored.
+- Keep `GF_MUX` channel zero continuously running as the arbitration reference; firmware/PMU must confirm `switch_busy == 0` and `active_sel == (1 << sel)` before gating or relocking an old clock source.
+- Hold the internal OCC mask stable until the final fast falling edge and completion have settled; a parked-low scan clock is supported.
+- After `SYNC_50DUTY` reports disabled, the output must be low at the falling parent edge. Review half-cycle timing for four or more channels above 2 GHz.
+- For high-speed FPGA ports, map clock AND, OR, and gating logic to dedicated resources. Check buffer limits before enabling `CRG_FPGA_BUF_USE_BUFG`, `CRG_FPGA_ICG_USE_BUFGCE`, or `CRG_FPGA_MUX_USE_BUFGMUX`.
+- **Emulation & Programmable Clock Resources**: Preserve the rising-to-falling half-cycle path of odd dividers and the low-phase gate enable window; when emulating with a faster reference and clock enables, compare edge sequences for odd ratios, bypass changes, and stopped inputs. `CRG_FPGA_MUX_USE_BUFGMUX` maps to `BUFGCTRL` with both interlocks disabled — use only for single-stage verified safe switches and avoid cascading in the observation tree. MBIST reset reaches `crg_pll_gate` through `por_rst_dft_n`; resume activity only after synchronized lock and gate enable recover. Keep fast OCC synchronizers in clock balancing; ignore only the scan reset synchronizer per internal OCC instance.

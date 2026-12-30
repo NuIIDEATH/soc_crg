@@ -71,11 +71,11 @@ python3 tools/crg_gen.py <spec1.xlsx|yaml> [spec2.xlsx|yaml ...] [OPTIONS]
 | `--legacy-sdc` | Off | Deprecated compatibility flag (all runs now emit static 3-dialect SDC + Manifest v1.2). | Omit in new flows. |
 | `--hier <PATH>` | — | Overrides instance path for single-block companion scripts; static `*_core.sdc` and `dft_modes/*.sdc` use `CRG_HIER_PREFIX` / `CRG_BLK_HIER_PREFIX`. | Pass `--hier` for subsystem-top scripts; set `CRG_HIER_PREFIX` when sourcing static core SDCs. |
 
-> **IR ABI Drift Audit**: `python3 tools/crg_diff.py old_ir.yaml new_ir.yaml [--fail-on-breaking] [--json]` compares both `crg_block_ir` and `soc_full_crg_ir` snapshots, classifying changes into `BREAKING` vs `NON-BREAKING`.
+> **Snapshot Export Notes**: Explicit `--export-yaml` / `--export-xlsx` directories override only that format and capture the source spec before temporary CLI overrides. Recursive exports rewrite `spec_file` links per format (`--no-recurse` exports only the current level). Automatic exports skip input paths; choose separate explicit directories to avoid overwriting originals. YAML-only fields without workbook columns (`hw_clk_ack`, `hw_req_src_clk`, `allow_lower_asil: true`, and active-high reset outputs `active_low: false`) emit a warning when exporting `.xlsx` — keep YAML as the complete SSOT.
+>
+> **IR ABI Drift Audit**: `python3 tools/crg_diff.py old_ir.yaml new_ir.yaml [--fail-on-breaking] [--json]` compares both `crg_block_ir` and `soc_full_crg_ir` snapshots, classifying changes into `BREAKING` vs `NON-BREAKING` (including `hw_req_src_clk` and root duty-cycle drift).
 
 ---
-
-Each explicit export directory overrides only that format. A snapshot reflects the source before temporary CLI overrides. Recursive exports update `spec_file` links by format. With `--no-recurse`, only the current level is exported and its child references stay unchanged. Automatic exports skip source paths. Explicit destinations can overwrite originals. Keep YAML for `hw_clk_ack`, `allow_lower_asil: true`, and active-high reset outputs, which the workbook omits with a warning.
 
 ## 3. Specification Guide (3-Sheet XLSX & YAML SSOT)
 
@@ -115,7 +115,7 @@ Each row is automatically lowered into atomic hardware stages in strict tapeout 
   * `CLKEN` / `CLKEN_ALIGN`: 1-cycle synchronous enable pulse (no generated clock tree; preserves the `/N` pulse interval in At-Speed capture to protect N-cycle MCPs).
   * `INV`: 180-degree balanced clock inverter.
 * **`Async Group`** overrides require a clock-generating stage. Locked MUXes, gates, buffers and OCCs inherit the upstream domain.
-* **`ICG Mode`**: `NONE`, `FIXED_ON`, `SW_ON` / `SW_OFF` (boot 1/0, atomic `_SET`/`_CLR` + RO `CLK_EN_STATUS_*` CSRs), or `SW_ON_HW` / `SW_OFF_HW` (exposes `hw_clk_req_<ch>`). Optional YAML `hw_clk_ack: true` exports a synchronized `hw_clk_ack_<ch>` port.
+* **`ICG Mode`**: `NONE`, `FIXED_ON`, `SW_ON` / `SW_OFF` (boot 1/0, atomic `_SET`/`_CLR` + RO `CLK_EN_STATUS_*` CSRs), or `SW_ON_HW` / `SW_OFF_HW` (exposes `hw_clk_req_<ch>`). Optional YAML-only fields: `hw_clk_ack: true` exports a synchronized `hw_clk_ack_<ch>` port; `hw_req_src_clk` (`EXTERNAL`, `<local_clk>`, or `<src_crg_id>.<clk_name>`) closes Layer 2 CDC on `hw_clk_req_*` at compile time with bit-exact vector expansion.
 * **`DFT OCC`**: `Y` inserts an At-Speed OCC at the channel output (after MUX & DIV).
 * **`Reg Offset`**: Optional ECO lock: `0x0040` (register offset), `bit:5` (bit position in `CLK_EN_<SUBSYS>`), or `0x0040, bit:5`.
 * **`Mode: <NAME>` columns**: Pick achievable `<freq> MHz (<src>/<div_ratio>)` from live dropdowns, or type custom MHz, `pll@1600/1`, `/4`, or `OFF`.
@@ -155,12 +155,17 @@ python3 tools/verify_artifacts.py build/crg
 
 During at-speed capture and MBIST, the divider starts at `div_default`. A standalone programmable DIV with minimum ratio 1 uses bypass. MBIST retains functional APB clocking with the scan clock parked.
 
-### 4.3 Static 3-dialect timing integration
+### 4.3 Static 3-Dialect Timing Integration & ETM Anchors
 
 Every generation emits compile-time fully static constraints under `sdc/{synopsys,cadence,vivado}/modes/` and `dft_modes/`:
 
-* **Standalone (`*_standalone.sdc`)**: Load `<scope>_{default|mode_<m>}_standalone.sdc` directly for self-contained verification (includes root clocks, static clock groups, Layer 1/2 bounds, `vclk_async_rst`, and 0 ns standalone boundary budgets).
-* **Top-level integration (`*_core.sdc` + Manifest v1.2)**: Omits `set_clock_groups` and `vclk_async_rst`; contains root/generated clocks, mode `set_case_analysis`/clock stops, internal reset exceptions, and Layer 2 synchronizer/shadow-bus bounds. Set `CRG_HIER_PREFIX` (and `CRG_BLK_HIER_PREFIX` for single-block external macro pins) before loading, or strip `# @crg_preamble_begin`..`# @crg_preamble_end` for literal path substitution. External `TOP_IN` roots in single-CRG or partial-stitch cores are marked with `# @crg_ext_root_begin <port>` / `# @crg_ext_root_end` and `scope: external_top_in` in the manifest.
+* **Standalone (`*_standalone.sdc`)**: Load `<scope>_{default|mode_<m>}_standalone.sdc` directly for self-contained verification (includes root clocks, static clock groups, Layer 1/2 bounds, `vclk_async_rst`, and 0 ns standalone boundary budgets; locally resolved `hw_req_src_clk` ports bind `set_input_delay` directly to their launch clock).
+* **Top-level integration (`*_core.sdc` + Manifest v1.2)**: Omits `set_clock_groups` and `vclk_async_rst`; contains root/generated clocks, mode `set_case_analysis`/clock stops, internal reset exceptions, and Layer 2 synchronizer/shadow-bus bounds. Set `CRG_HIER_PREFIX` (and `CRG_BLK_HIER_PREFIX` for single-block external macro pins) before loading, or strip `# @crg_preamble_begin`..`# @crg_preamble_end` for literal path substitution.
+* **Zero-Regex ETM Pruning Anchors (all 3 dialects, `modes/*` & `dft_modes/*`)**:
+  * `# @crg_inst_begin <crg_id> <rel_hier>` .. `# @crg_inst_end <crg_id>`: wraps per-CRG constraints without nesting;
+  * `# @crg_ext_root_begin <port>` .. `# @crg_ext_root_end`: Partial-Stitch container-level external clocks or single-CRG `TOP_IN` roots (`scope: external_top_in`);
+  * `# @crg_shared_root_begin <clock>` .. `# @crg_shared_root_end`: container-level shared roots outside `owner_crg`'s `@crg_inst` (paired with `shared_root_clocks` carrying `period_ns`, `duty_cycle`, `target_kind`, `target`, and consumer `pins`);
+  * `# @crg_hw_req_cross_begin <dst_crg_id> <src_crg_id> <port>` .. `# @crg_hw_req_cross_end ...`: container-level cross-CRG `hw_req` Layer 2 CDC blocks (preventing dangling `-from` clocks when the launch CRG is pruned as an ETM).
 
 ```tcl
 # Subsystem core integration (read_sdc for Synopsys/Cadence; read_xdc -unmanaged for Vivado)
@@ -168,7 +173,7 @@ set CRG_HIER_PREFIX u_cpu_sub/u_cpu_crg
 read_sdc [file join $CRG_SDC_DIR cadence modes cpu_subsys_crg_default_core.sdc]
 ```
 
-`--emit-manifest` writes a version **1.2** per-mode clock manifest by default (`default_view` and `modes[]` snapshots with `clock_periods_ns`, `clock_sources`, `output_clocks`, `domains`, `exclusive_pairs`, `explicit_async_pairs`, `gated_off_outputs`, `output_periods_ns`, `clken_ratios`, `clken_parent_clocks`, plus `artifacts.sdc.dialects`, `domain_metadata`, `hw_req_inputs` with `is_vector`/`data_pin_suffixes`/`sync_inst_variants`, `reset_inputs`, and `internal_cdc_pairs`). All static `*_core.sdc`, `*_standalone.sdc`, and `dft_modes/*.sdc` files contain zero `proc`/`foreach`/`switch`/`::CRG_*`/`$_view`. Vivado XDC files unconditionally require `read_xdc -unmanaged <file>`. Use `--no-emit-manifest` to disable the manifest. A cell exception also affects synchronous capture alternatives on the same register. The generator preserves synchronous timing for such mixed endpoints and emits a comment. Check asynchronous budgets in a mode that selects a single MUX branch.
+`--emit-manifest` writes a version **1.2** manifest by default, exporting `crg_instances` (`rel_hier`, `all_clocks`, `drives_clocks`), per-mode snapshots (`default_view` and `modes[]` with `clock_periods_ns`, `clock_sources`, `output_clocks`, `domains`, `inst_clocks`, `hw_req_dst_clocks`, `external_boundary_clocks`, `shared_root_clocks`, `exclusive_pairs`, `explicit_async_pairs`, `gated_off_outputs`, `output_periods_ns`, `clken_ratios`, `clken_parent_clocks` enforcing 3-way clock conservation), `artifacts.sdc.dialects`, `domain_metadata`, `hw_req_inputs` (`crg_id`, `resolved_in_crg`, `src_clk`, `src_crg_id`, `is_vector`, `bit_index`, `data_pin_suffixes`, `sync_inst_variants`), `reset_inputs`, and `internal_cdc_pairs`. All static `*_core.sdc`, `*_standalone.sdc`, and `dft_modes/*.sdc` files contain zero `proc`/`foreach`/`switch`/`::CRG_*`/`$_view`. Vivado XDC files unconditionally require `read_xdc -unmanaged <file>`. Use `--no-emit-manifest` to disable the manifest. When a cell exception also affects synchronous capture alternatives on the same register, the generator preserves synchronous timing and emits a comment; verify asynchronous budgets in a mode selecting a single MUX branch.
 
 #### Inline CDC timing and hierarchy checks
 
@@ -214,7 +219,7 @@ Use `dft_occ_mode = PLACEHOLDER` for downstream OCC insertion. The DFT flow defi
 
 ### 4.5 CDC / RDC signoff
 Initialize crossing checks before elaboration. Follow the working directory instructions in the generated scripts. Verify clock pairs, reset polarity, synchronizer depth, quasi-static signals and divider handshakes.
-Save the unfiltered report and review each waiver by instance before applying it. Both `constraints/*_vc_cdc_waiver.tcl` and `constraints/*_jg_cdc_waiver.tcl` are emitted fully commented and never auto-sourced. See the [verification checklist](EDA_REFERENCE_REVIEW.md).
+Save the unfiltered report and review each waiver by instance before applying it. Both `constraints/*_vc_cdc_waiver.tcl` and `constraints/*_jg_cdc_waiver.tcl` are emitted fully commented and never auto-sourced.
 * *Expected Waiver Note*: `crg_clk_mux_n` multi-bit synchronizer reconvergence (`other_en_sync`, `sel_1hot_sync_ch0`) is glitch-safe by design via mutual exclusion and ICG negative-level latching; `crg_rst_cause` dual-POR release skew (`u_rst_cause/u_sync_por_rst`) and async cause capture (`SETUP_RESET_ASSERT_MISSING`) are listed with concrete paths in the waiver templates.
 
 ### 4.6 Embedded Firmware (FW)

@@ -49,9 +49,10 @@ Clock and reset topologies stay cleanly decoupled (supporting 1:1, 1:N, N:1, and
   - Lock-free atomic W1S/W1C `_SET` / `_CLR` strobes (`singlepulse` -> `hwset`/`hwclr`), cold-POR `cold_arst_n` separation (`activelow; async;`), pinned `reg_offset`, standalone `csr/gen_csr.sh` fallback, and full-chip aggregated `soc_overview/csr/soc_crg_top.rdl`.
   - **Paired Settled Status Registers (default `Y`)**: `CLK_EN_STATUS_<SUBSYS>` (`enable_clk_en_status`) & `RST_STATUS_<SUBSYS>` (`enable_rst_status`) sample a 1-cycle settled FF Q-pin in the target clock/CBC domain and synchronize via `crg_cdc_sync` (`cdc_sync_stages=2..4`) into APB — matching `CLK_EN_<SUBSYS>` / `SW_RST_<SUBSYS>` bit-for-bit (including ECO `bit:N` locks) so polling `== 0` guarantees zero subsequent clock edges before power-down/ISO and `== 1` confirms reset deassertion.
   - **Signal-Level Bidirectional DAG & HW Integration**: Signal-level DAG stitching supports bidirectional Top $\leftrightarrow$ PHY/Sub-CRG clocks/resets (e.g. PHY-recovered clocks returning to Top CRG) and `clk_obs_out` cascading, plus optional `export_hw_status` (PMU/GIC hardware status pins) and cross-CRG DFT port consistency DRC.
-- **Compile-Time Static 3-Dialect SDC (`synopsys` / `cadence` / `vivado`) & Manifest v1.2**
+- **Compile-Time Static 3-Dialect SDC (`synopsys` / `cadence` / `vivado`), ETM Anchors & Manifest v1.2**
   - Emits fully static per-dialect SDCs under `sdc/{synopsys,cadence,vivado}/modes/<scope>_{default|mode_<m>}_{core|standalone}.sdc` and 5 static DFT mode files under `sdc/{synopsys,cadence,vivado}/dft_modes/<scope>_dft_{stuckat_shift,stuckat_capture,atspeed_shift,atspeed_capture,mbist}.sdc` (plus bare-module `<mod>_dft_<mode>_standalone.sdc` for standalone blocks; zero `proc`/`foreach`/`switch`/`::CRG_*`/`$_view`), parameterized only by `CRG_HIER_PREFIX` / `CRG_BLK_HIER_PREFIX` (`# @crg_preamble_begin`..`# @crg_preamble_end`). Vivado XDC files unconditionally document `read_xdc -unmanaged`.
-  - `<scope>_sdc_manifest.yaml` (schema `1.2`) exports per-mode snapshots (`default_view` + `modes[]`: `clock_periods_ns`, `clock_sources`, `output_clocks`, `domains`, `exclusive_pairs`, `explicit_async_pairs`, `gated_off_outputs`, `output_periods_ns`, `clken_ratios`, `clken_parent_clocks`), `domain_metadata`, `hw_req_inputs` (`is_vector`, `data_pin_suffixes`, `sync_inst_variants`), `reset_inputs`, `internal_cdc_pairs`, and `artifacts.sdc.dialects`. Use `--no-emit-manifest` to omit it; `<scope>_vc_cdc.sdc` remains unchanged for CDC/RDC signoff.
+  - **Zero-Regex ETM Pruning Anchors & `hw_req_src_clk` CDC Closure**: Wraps per-CRG constraints in non-nested `# @crg_inst_begin/end <crg_id> <rel_hier>`, lifts Partial-Stitch external roots (`# @crg_ext_root_begin/end`), shared roots (`# @crg_shared_root_begin/end`), and cross-CRG `hw_req` CDC (`# @crg_hw_req_cross_begin/end`) to the container top level, and supports YAML-only `hw_req_src_clk` with bit-exact vector synchronizer expansion (`crg_sync_div_grp` LSB-first, `crg_cbc` MSB-first).
+  - `<scope>_sdc_manifest.yaml` (schema `1.2`) exports `crg_instances`, per-mode snapshots (`default_view` + `modes[]`: `clock_periods_ns`, `clock_sources`, `output_clocks`, `domains`, `inst_clocks`, `hw_req_dst_clocks`, `external_boundary_clocks`, `shared_root_clocks` with `period_ns`/`duty_cycle`/`target_kind`, `exclusive_pairs`, `explicit_async_pairs`, `gated_off_outputs`, `output_periods_ns`, `clken_ratios`, `clken_parent_clocks`), `domain_metadata`, `hw_req_inputs` (`crg_id`, `resolved_in_crg`, `bit_index`, `data_pin_suffixes`, `sync_inst_variants`), `reset_inputs`, `internal_cdc_pairs`, and `artifacts.sdc.dialects`. Use `--no-emit-manifest` to omit it; `<scope>_vc_cdc.sdc` remains unchanged for CDC/RDC signoff.
   - **Implementation and test** — `*_dont_touch.tcl` protects clock and reset boundaries, while `*_cts_innovus.tcl` provides standalone PnR/CTS skew groups and ignore pins. DFT handoff provides `*_dft_nonscan.tcl`, `*_dft_handoff.yaml`, and the 5 static `dft_modes/*.sdc` files (`# @dft_scan_en` tagged). Separate files describe power domains and CDC/RDC checks.
   - **Zero-Intrusive Auto SVA (`dv/<mod>_sva.sv` & `<mod>_sva.f`)**: 10 categories of concurrent assertions & coverage (`GF_MUX` `$onehot0`, MUX OOB clamp, dynamic divider CDC stability/clamp, CBC clock-gate/reset protocol, `RST_CAUSE` stickiness, `RST_MASK` masking, APB OOB/X-guard, PLL lock-gate zero-leakage, `CLK_EN_STATUS_*` physical stop safety, `RST_STATUS_*` settled consistency) guarded by `` `ifndef SYNTHESIS `` / `` `ifndef VERILATOR ``, with opt-in `bind` gated by `` `ifdef CRG_SVA_AUTO_BIND `` (disabled by default; excluded from synthesis `crg_filelist.f`).
 - **Interactive Schematics, Per-Mode DVFS SVGs & CSR Overlay**:
@@ -121,37 +122,25 @@ A normal build exports both YAML and XLSX for each distinct source file. Look in
 
 Use `--no-export-specs` to skip both defaults. `--check-only` also skips them. Explicit `--export-yaml <dir>` and `--export-xlsx <dir>` select independent destinations and still work with either flag. Automatic exports skip input paths. Choose separate explicit directories to avoid overwriting originals. Keep YAML for fields without workbook columns.
 
-## Regression and integration
+## Regression & Integration Notes
 
-See [automated verification](docs/VERIFICATION.md) for the artifact checker, reproducible matrix, stress simulation and formal assumptions.
-
-Load one static default or mode SDC per timing view (`*_core.sdc` for top-level integration, `*_standalone.sdc` for standalone verification) from `sdc/<dialect>/modes/`. The default `layered` policy combines asynchronous groups, a 20 ns ceiling and tighter endpoint budgets. Use `--cdc-strict-audit` to expose uncovered paths or `--strict-async-groups` for external timing ownership. Structural checks use `*_vc_cdc.sdc`. See the [user guide](docs/USER_GUIDE_EN.md) for flow selection and verification.
-
-
-Use `crg_filelist.f` from the generated `rtl/` directory. From other directories, use `crg_filelist_abs.f` or `soc_overview/rtl/soc_full_crg_filelist_abs.f`. Regenerate absolute paths after moving the design or library.
-
-Source `*_dont_touch.tcl` after elaboration to protect clock anchors and again after mapping to protect leaf cells. Check skipped constraints against the mapped netlist.
-
-For formal verification, define `FORMAL` to omit the simulation-only APB X/Z check. Use 1 ns / 1 ps for the library, generated RTL, CSR, SVA and testbench.
-
-Run the CPU MBIST test and the four-block clock propagation test from the repository root.
+- **Cross-Artifact Verification**: Run `.venv/bin/python tools/verify_artifacts.py <out_dir>` to cross-check RTL (`verilator --lint-only`), SVA bind syntax, SystemRDL/CSR manifests, static 3-dialect SDCs & ETM anchors, Manifest v1.2 clock conservation, and synthesis/CTS/CDC/DFT Tcl paths.
+- **Timing & CDC Loading**: Load one static default or mode SDC per timing view (`*_core.sdc` for top-level integration, `*_standalone.sdc` for standalone verification) from `sdc/<dialect>/modes/` (`read_xdc -unmanaged` for Vivado). The default `layered` policy combines asynchronous groups, a 20 ns ceiling, and tighter endpoint budgets; use `--cdc-strict-audit` to expose uncovered paths or `--strict-async-groups` for external timing ownership. Structural CDC/RDC checks use `*_vc_cdc.sdc` and leave waiver templates unloaded.
+- **Filelists & Preservation**: Use `crg_filelist.f` from the generated `rtl/` directory, or `crg_filelist_abs.f` / `soc_overview/rtl/soc_full_crg_filelist_abs.f` from other working directories (regenerate after moving paths). Source `*_dont_touch.tcl` after elaboration and again after mapping; load `*_cts_*.tcl` during PnR/CTS after clocks are defined.
+- **Formal & Timescale**: Define `FORMAL` during formal runs to omit the simulation-only APB X/Z guard. Use `1ns / 1ps` across `crg_lib`, generated RTL, CSR, SVA, and testbenches.
+- **Focused Simulation Smoke Tests** (MBIST override with `dft_scan_mode=1, dft_atpg_mode=0, dft_atspeed_mode=1, dft_occ_bypass=1`, and 4-CRG clock propagation):
 
 ```bash
 .venv/bin/python -m unittest discover -s tests -p test_crg_flow.py -k mbist_with_generated_peakrdl
 .venv/bin/python -m unittest discover -s tests -p test_crg_flow.py -k four_crg_test_clock_propagation
 ```
 
-The CPU smoke test clears the debug clock enable via APB and checks the clock and reset overrides. The MBIST code is `dft_scan_mode=1`, `dft_atpg_mode=0`, `dft_atspeed_mode=1`, `dft_occ_bypass=1`. Keep these controls static during test. The normal handoff also drives `dft_cg_en=1` and `dft_rst_bypass=1`. The smoke test holds both low to exercise the internal override. Per-channel DFT opt-outs, PLL lock protection and divider timing still apply.
-
-For a stitched run, elaborate the integration wrapper with the full-chip filelist. Check instance paths, clock domains, resets, synchronizer depths and divider handshakes. Review each finding before applying a waiver. The main CDC flow leaves waiver templates unloaded.
-
 ## Documentation
 
-- [Verification results and signoff checklist (中文)](docs/EDA_REFERENCE_REVIEW.md)
-- [Automated verification & artifact checker (中文)](docs/VERIFICATION.md)
-- [LLM YAML SSOT contract](docs/CRG_LLM_YAML_CONTRACT.md)
 - User Guide: [docs/USER_GUIDE.md](docs/USER_GUIDE.md) | [docs/USER_GUIDE_EN.md](docs/USER_GUIDE_EN.md)
 - Developer Guide: [docs/DEVELOPER_GUIDE.md](docs/DEVELOPER_GUIDE.md) | [docs/DEVELOPER_GUIDE_EN.md](docs/DEVELOPER_GUIDE_EN.md)
+- [LLM YAML SSOT Contract](docs/CRG_LLM_YAML_CONTRACT.md)
+- [Example SoC Instance Map](examples/README.md)
 
 ## License & Ownership of Generated Artifacts
 

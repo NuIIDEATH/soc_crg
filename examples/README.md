@@ -25,7 +25,7 @@
 | npu | npu_subsys_crg | u_npu_sub/u_npu_crg | 0x40020000 |
 | peri | peri_subsys_crg | u_peri_sub/u_peri_crg | 0x40030000 |
 
-在输出目录的 `soc_overview/docs/soc_full_ir.yaml` 中查看 `instances`、`sdc_clock_inputs` 及 `external_pin_bindings`。子表的本地基址均为零（也可留空交由顶层 `soc_csr_gen` Map 统一分配），表中的实例基址由父表的 `APB Offset` 指定。两个 CPU 实例共用 `cpu_subsys_crg/rtl/` 下的一份模块定义。
+在输出目录的 `soc_overview/docs/soc_full_ir.yaml` 中查看 `instances`、`sdc_clock_inputs` 及 `external_pin_bindings`，并在 `soc_overview/sdc/soc_full_sdc_manifest.yaml`（Schema v1.2）查看 `crg_instances`、按 Mode 快照及 ETM 静态锚点覆盖清单。子表的本地基址均为零（也可留空交由顶层 `soc_csr_gen` Map 统一分配），表中的实例基址由父表的 `APB Offset` 指定。两个 CPU 实例共用 `cpu_subsys_crg/rtl/` 下的一份模块定义。
 
 ## 2. 其他常用工作流
 

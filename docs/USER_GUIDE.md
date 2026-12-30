@@ -71,13 +71,11 @@ python3 tools/crg_gen.py <spec1.xlsx|yaml> [spec2.xlsx|yaml ...] [OPTIONS]
 | `--legacy-sdc` | 关闭 | 兼容保留参数（已废弃，打印提示后仍输出全静态三方言 SDC 与 Manifest v1.2）。 | 新流程无需传入 |
 | `--hier <PATH>` | — | 覆盖单块配套脚本默认实例路径（静态 `*_core.sdc` 与 `dft_modes/*.sdc` 使用 `CRG_HIER_PREFIX` / `CRG_BLK_HIER_PREFIX`）。 | 子系统顶层脚本传 `--hier`；静态核心约束加载时设置 `CRG_HIER_PREFIX` |
 
-导出规格时会同步导出递归加载的子表，更新文件引用，并保留规格中的原始时序配置。临时命令行覆盖只影响本次生成。指定库路径时可使用绝对路径。
-
-> **ABI 防漂移审计**：`python3 tools/crg_diff.py old_ir.yaml new_ir.yaml [--fail-on-breaking] [--json]` 支持单块 `crg_block_ir` 与全芯片 `soc_full_crg_ir`，自动区分 `BREAKING` 与 `NON-BREAKING` 变更。
+> **规格快照导出说明**：显式 `--export-yaml` / `--export-xlsx` 仅覆盖对应格式，导出结果保留临时 CLI 覆盖前的源规格配置。递归导出按格式改写 `spec_file`（使用 `--no-recurse` 时仅导出当前层并保留子表引用）；同名规格依次使用源文件名与数字后缀区分。自动导出跳过输入路径，显式目录请避开原文件。工作簿不提供列映射的 YAML-only 字段（`hw_clk_ack`、`hw_req_src_clk`、`allow_lower_asil: true`、复位树 `active_low: false`）在导出 `.xlsx` 时会输出告警，请保留 YAML 作为完整 SSOT。
+>
+> **ABI 防漂移审计**：`python3 tools/crg_diff.py old_ir.yaml new_ir.yaml [--fail-on-breaking] [--json]` 支持单块 `crg_block_ir` 与全芯片 `soc_full_crg_ir`，自动区分 `BREAKING` 与 `NON-BREAKING` 变更（含 `hw_req_src_clk` 与根时钟占空比漂移）。
 
 ---
-
-显式目录只覆盖对应格式。快照保留命令行临时覆盖前的配置。递归导出按格式改写 `spec_file`，使用 `--no-recurse` 时仅导出当前层并保留子表引用。同名规格依次使用源文件名和数字后缀区分。自动导出跳过输入文件路径，显式指定目录时请避开原文件。工作簿不支持 `hw_clk_ack`、`allow_lower_asil: true` 和复位树的 `active_low: false`，导出时会告警，请保留 YAML 作为完整规格。
 
 ## 3. 规格表填写详解（三表工作簿 & YAML SSOT）
 
@@ -178,7 +176,7 @@ python3 tools/crg_gen.py <spec1.xlsx|yaml> [spec2.xlsx|yaml ...] [OPTIONS]
 | `Div Type` | `NONE` \| `INT` \| `ICG` \| `SYNC_ICG` \| `SYNC_50DUTY` \| `CLKEN` \| `CLKEN_ALIGN` \| `INV` | • `INT`：50% 占空比奇偶整数分频器（静态用 `crg_clk_div_fixed`，动态用 `crg_clk_div_int`，0° 上升沿对齐）。<br>• `ICG`：单通道脉冲门控分频（自动封装为单成员 `SYNC_ICG`）。<br>• `SYNC_ICG` / `SYNC_50DUTY`：多通道**相对齐同步分频组**（`crg_sync_div_grp`，LCM 边界原子更新，自动生成 CTS Skew Group）。<br>• `CLKEN` / `CLKEN_ALIGN`：同步时钟使能脉冲（前导沿/对齐沿），**不产生新时钟树**，SDC 自动输出消费者 FF 的 MCP 模板注释。<br>• `INV`：180° 时钟反相器（`crg_clk_inv`）。 |
 | `Div Ratio` | 固定：`3` 或 `/3`<br>动态：`2-8 3` 或 `2-8` | 固定整数生成无 CSR 的定比硬件；范围 `min-max [default]` 生成带 `CLK_DIV_*` / `DIV_STATUS_*` 寄存器与 1-bit Toggle CDC 握手的动态分频器（硬件自带 `[min, max]` 钳位）。 |
 | `Sync Group` | 标识符 | 仅 `SYNC_ICG` / `SYNC_50DUTY` 必填。同组所有成员必须共享同一上游时钟源与同一 `Div Type`。 |
-| `ICG Mode` | `NONE` \| `FIXED_ON` \| `SW_ON` \| `SW_OFF` \| `SW_ON_HW` \| `SW_OFF_HW` | • `NONE`：不插门控。<br>• `FIXED_ON`：常开 ICG（无 CSR）。<br>• `SW_ON` / `SW_OFF`：带 `CLK_EN_*` 原子 SET/CLR 与 `CLK_EN_STATUS_*` 只读稳态状态寄存器，复位默认开/关。<br>• `*_HW`：额外引出 `hw_clk_req_<channel>` 顶层端口，与软件使能相或实现硬件自动门控。<br>• 可选 YAML 字段 `hw_clk_ack: true`：额外导出 `hw_clk_ack_<channel>` 硬件时钟使能应答端口。 |
+| `ICG Mode` | `NONE` \| `FIXED_ON` \| `SW_ON` \| `SW_OFF` \| `SW_ON_HW` \| `SW_OFF_HW` | • `NONE`：不插门控。<br>• `FIXED_ON`：常开 ICG（无 CSR）。<br>• `SW_ON` / `SW_OFF`：带 `CLK_EN_*` 原子 SET/CLR 与 `CLK_EN_STATUS_*` 只读稳态状态寄存器，复位默认开/关。<br>• `*_HW`：额外引出 `hw_clk_req_<channel>` 顶层端口，与软件使能相或实现硬件自动门控。<br>• 可选 YAML-only 字段：`hw_clk_ack: true` 导出 `hw_clk_ack_<channel>` 应答端口；`hw_req_src_clk`（`EXTERNAL` / `<local_clk>` / `<src_crg_id>.<clk_name>`）声明 `hw_clk_req_*` 发射时钟，在编译期静态闭合 Layer 2 CDC（含向量同步器按位精确展开）。 |
 | `DFT OCC` | `N` \| `Y` | `Y` 时在通道输出边界插入 OCC（具体形态由 `CONFIG.dft_occ_mode` 决定）。`CLKEN` 通道不可设 `Y`。 |
 | `Export` | `Y` \| `N` | `Y` 导出为 CRG 顶层输出端口；`N` 仅作内部时钟节点。 |
 | `Reg Offset` | `0x0040` \| `bit:5` \| `0x0040, bit:5` | 可选 ECO 锁定：`0xXXXX` 锁定 `CLK_SEL_*`/`CLK_DIV_*` 寄存器偏移；`bit:N` 锁定在 `CLK_EN_<SUBSYS>` 中的比特位。 |
@@ -241,12 +239,17 @@ python3 tools/crg_gen.py specs/pcie_sub_crg.xlsx -o build/pcie_partial
 
 * 工具自动识别为 Partial Stitch：自动计算各子 CRG 的最近公共祖先（LCA）相对层次路径，自动合并共享外部 `TOP_IN` 边界时钟/复位为单条 `create_clock` / `create_reset`，并在控制台打印外部边界引脚清单。
 
-### 场景 D　全静态三方言 SDC 与顶层集成
+### 场景 D：全静态三方言 SDC、ETM 锚点与顶层集成
 
 工具在编译期完成全静态展开，按 `sdc/{synopsys,cadence,vivado}/modes/` 一次性输出三种方言的默认与各 Mode 约束：
 
-* **独立验证（`*_standalone.sdc`）**：直接加载 `<scope>_{default|mode_<m>}_standalone.sdc`，自包含根时钟、异步/互斥分组、Layer 1/2 CDC 约束与 `vclk_async_rst`（独立块使用 0 ns 边界预算，实际板级或系统预算由集成方校核）。
-* **顶层集成（`*_core.sdc` + Manifest v1.2）**：不含 `set_clock_groups` 与 `vclk_async_rst`，仅保留根/派生时钟、Mode `set_case_analysis` / 停传、内部复位例外与 Layer 2 同步器/阴影总线约束。集成时直接设置 `CRG_HIER_PREFIX`（单块含外部宏引脚时可选设置 `CRG_BLK_HIER_PREFIX`），或由上层工具剥离 `# @crg_preamble_begin`~`# @crg_preamble_end` 后做字面路径替换；单 CRG / 局部拼接中的外部 `TOP_IN` 根用 `# @crg_ext_root_begin <port>` / `# @crg_ext_root_end` 标定并在清单中标记 `scope: external_top_in`。
+* **独立验证（`*_standalone.sdc`）**：直接加载 `<scope>_{default|mode_<m>}_standalone.sdc`，自包含根时钟、异步/互斥分组、Layer 1/2 CDC 约束与 `vclk_async_rst`（单块中本块已解析 `hw_req_src_clk` 的 `hw_clk_req_*` 自动绑定到实际发射时钟；其余异步输入默认 0 ns 边界预算）。
+* **顶层集成（`*_core.sdc` + Manifest v1.2）**：不含 `set_clock_groups` 与 `vclk_async_rst`，仅保留根/派生时钟、Mode `set_case_analysis` / 停传、内部复位例外与 Layer 2 同步器/阴影总线约束。集成时直接设置 `CRG_HIER_PREFIX`（单块含外部宏引脚时可选设置 `CRG_BLK_HIER_PREFIX`），或由上层工具剥离 `# @crg_preamble_begin`~`# @crg_preamble_end` 后做字面路径替换。
+* **零正则 ETM 裁剪锚点（三方言 `modes/*` 与 `dft_modes/*` 统一覆盖）**：
+  * `# @crg_inst_begin <crg_id> <rel_hier>` ~ `# @crg_inst_end <crg_id>`：包裹单个 CRG 独有约束，严格不嵌套；
+  * `# @crg_ext_root_begin <port>` ~ `# @crg_ext_root_end`：Partial Stitch 外部边界时钟（位于容器顶层）或单块 `TOP_IN` 根（标注 `scope: external_top_in`）；
+  * `# @crg_shared_root_begin <clock>` ~ `# @crg_shared_root_end`：跨多 CRG 共享根时钟（位于容器顶层，独立于 `owner_crg` 锚点之外，配合清单 `shared_root_clocks` 的 `period_ns`、`duty_cycle`、`target_kind`、`pins` 支持零反查重发或保留）；
+  * `# @crg_hw_req_cross_begin <dst_crg_id> <src_crg_id> <port>` ~ `# @crg_hw_req_cross_end ...`：跨 CRG `hw_req` Layer 2 CDC 块（位于容器顶层，避免裁掉发射方 ETM 后残留悬空 `-from` 时钟）。
 
 ```tcl
 # 示例：子系统核级静态集成（Cadence / Synopsys 方言用 read_sdc，Vivado 方言用 read_xdc -unmanaged）
@@ -256,7 +259,7 @@ read_sdc [file join $CRG_SDC_DIR cadence modes cpu_subsys_crg_default_core.sdc]
 
 仅当读取器限制诊断命令时才设置 `CRG_WARN_EMPTY=0`，并另行核查同步器和握手端点。
 
-`--emit-manifest` 默认启用。清单版本 **1.2** 按 Mode 导出完整快照（`default_view` 与 `modes[]` 均包含 `clock_periods_ns`、`clock_sources`、`output_clocks`、`domains`、`exclusive_pairs`、`explicit_async_pairs`、`gated_off_outputs`、`output_periods_ns`、`clken_ratios`、`clken_parent_clocks`），并记录 `artifacts.sdc.dialects`（`synopsys`/`cadence`/`vivado` 三方言 `modes` 与 `dft_modes` 路径）、`domain_metadata`、`hw_req_inputs`（含 `is_vector`、`data_pin_suffixes`、`sync_inst_variants`）、`reset_inputs` 与 `internal_cdc_pairs`。所有静态 `*_core.sdc`、`*_standalone.sdc` 与 `dft_modes/*.sdc` 零 `proc`/`foreach`/`switch`/`::CRG_*`/`$_view`，Vivado 产物统一使用 `read_xdc -unmanaged <file>` 加载。`--no-emit-manifest` 关闭清单。一个寄存器同时存在同步和异步捕获分支时，单元级例外无法区分捕获时钟。生成器会保留同步检查并输出注释。请用确定 MUX 选择的模式复核异步预算。
+`--emit-manifest` 默认启用。清单版本 **1.2** 导出顶层 `crg_instances`（含 `rel_hier`、`all_clocks`、`drives_clocks`）、按 Mode 完整快照（`default_view` 与 `modes[]` 均包含 `clock_periods_ns`、`clock_sources`、`output_clocks`、`domains`、`inst_clocks`、`hw_req_dst_clocks`、`external_boundary_clocks`、`shared_root_clocks`、`exclusive_pairs`、`explicit_async_pairs`、`gated_off_outputs`、`output_periods_ns`、`clken_ratios`、`clken_parent_clocks`，满足三路时钟守恒），并记录 `artifacts.sdc.dialects`、`domain_metadata`、`hw_req_inputs`（含 `crg_id`、`resolved_in_crg`、`src_clk`、`src_crg_id`、`is_vector`、`bit_index`、`data_pin_suffixes`、`sync_inst_variants`）、`reset_inputs` 与 `internal_cdc_pairs`。所有静态 `*_core.sdc`、`*_standalone.sdc` 与 `dft_modes/*.sdc` 零 `proc`/`foreach`/`switch`/`::CRG_*`/`$_view`，Vivado 产物统一使用 `read_xdc -unmanaged <file>` 加载。`--no-emit-manifest` 关闭清单。当同一寄存器同时存在同步和异步捕获分支时，单元级例外无法区分捕获时钟，生成器会保留同步检查并输出注释，请在确定 MUX 选择的 Mode 下复核异步预算。
 
 #### CDC 延迟配置
 
@@ -327,7 +330,7 @@ MBIST 中拉低 `dft_rst_n` 会通过 `por_rst_dft_n` 清除锁定同步链，`c
 
 使用 `*_vc_spyglass.tcl` 时，在读取和展开设计前启用 CDC、RDC。展开后只加载一次该脚本，脚本内含 RDC 配置。所有时钟、复位和同步器配置都应在首次检查前完成。脚本默认相对自身定位 SDC 目录，也可显式设置 `CRG_SDC_DIR`。核对 CBC 的先关钟再复位顺序，以及子复位与 POR 的关系。若系统允许复位独立断言，应按实际协议修订顺序约束。
 
-* 设计展开前初始化跨域检查。展开后按脚本头部的路径说明加载约束，核对时钟域配对、根复位极性、同步级数、准静态信号和动态分频握手。先保存未豁免的报告，再按实例逐项审阅豁免模板。详见[验证结果和签核检查表](EDA_REFERENCE_REVIEW.md)。
+* 设计展开前初始化跨域检查。展开后按脚本头部的路径说明加载约束，核对时钟域配对、根复位极性、同步级数、准静态信号和动态分频握手；先保存未豁免的报告，再按实例逐项审阅豁免模板。
 * **实机常见预期 Waiver（按设计意图确认即可）**：
   * 工具链在 `constraints/` 下同时生成**默认全注释、绝不自动 `source`** 的精确实例级豁免模板（`*_vc_cdc_waiver.tcl` 与 `*_jg_cdc_waiver.tcl`），请务必先保存未豁免报告再逐项审阅启用：
   1. `crg_clk_mux_n` 内 `other_en_sync` 与 `sel_1hot_sync_ch0` 的多比特同步后重汇聚（硬件由通道 0 互斥授权与负电平锁存 ICG 保证无毛刺）；

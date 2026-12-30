@@ -86,7 +86,7 @@ StitchedSoc（多 CRG 拓扑序、CrossLink、Partial Stitch 外部边界引脚�
 | `u_clk_tree/u_<mux>/gen_gf_n/gen_ch[i]/u_ch_icg/en` | `gen_sdc.py`, `dont_touch.tcl` | `GF_MUX` 锁定/剪枝支路时的 `set_case_analysis 0` 路径。 |
 | `gen_sync_icg/gen_ch[i]/u_sync_icg` | `gen_sdc.py`, `gen_constraints.py` | 脉冲输出门控 |
 | `gen_sync_50duty/gen_ch[i]/u_sync_out_icg` | `gen_sdc.py`, `gen_constraints.py` | 分频输出门控 |
-| `gen_hw_req/u_sync_hw_req` | `gen_sdc.py`, `gen_constraints.py` | 硬件请求同步器 |
+| `gen_hw_req/u_sync_hw_req` | `gen_sdc.py`, `gen_constraints.py` | 硬件请求同步器（向量位序契约：`crg_sync_div_grp` LSB 起 `bit_index = idx`，`crg_cbc` MSB 起 `bit_index = num_clks - 1 - idx`；`_first_stage_cells_bit()` 同时匹配方括号与 DC 下划线展开） |
 | `gen_dynamic/u_sync_load_tgl` | `gen_sdc.py` | 动态 CLKEN 装载请求 |
 | `gen_dynamic/u_sync_upd_tgl` | `gen_sdc.py` | 同步分频组原子更新请求 |
 | `u_clk_tree/u_<div>/u_div_out_mux/sel`, `u_odd_even_mux/sel` | `gen_sdc.py`, `dont_touch.tcl` | 动态分频器 `/1` 与奇偶分频的静态 `case_analysis` 路径。 |
@@ -133,8 +133,10 @@ StitchedSoc（多 CRG 拓扑序、CrossLink、Partial Stitch 外部边界引脚�
 * **跨块级 DRC**（如跨 CRG 频率/极性/APB 地址冲突）：添加到 `soc_stitch.py` 的 `stitch_soc_crgs()` 中。
 
 ### 5.3 新增或修改 STA / CDC / DFT 约束
-* `_solve_view()` 单次求解时钟拓扑、域关系与快照，`_render_core_sdc()` / `_render_standalone_sdc()` 按 `_DIALECT_SPEC` 渲染三方言静态 SDC，`_cell_delays()` 通过 `d_async` 和首级寄存器单元定位数据路径。
-* **DFT 6-Mode（含 MBIST）交接**：同步维护 `gen_sdc.py`（`generate_dft_mode_sdc` 产出 5 个静态 `dft_modes/*.sdc`）、`gen_constraints.py`（`generate_dft_handoff_yaml`）与 `gen_docs.py`（`DFT 6-Mode Pin Truth Table`）。
+* `_solve_view()` 单次求解时钟拓扑、域关系、三路时钟守恒与快照，`_render_core_sdc()` / `_render_standalone_sdc()` 按 `_DIALECT_SPEC` 渲染三方言静态 SDC 与 4 类 ETM 锚点（`@crg_inst` / `@crg_ext_root` / `@crg_shared_root` / `@crg_hw_req_cross`），`_cell_delays()` 通过 `d_async` 和首级寄存器单元定位数据路径。
+* **三方言同步器引脚 `-filter` 契约（严禁互换）**：`synopsys` 为 `pin_direction == in && is_clock_pin == false`（PT/DC `pin` 类无 `is_clock`）；`cadence` 为 `direction == in && is_clock == false`（实机 Genus 25.11 / Tempus 25.13 0 error，写 `pin_direction`/`is_clock_pin` 会报 `TIM-234`）；`vivado` 为 `DIRECTION == IN && !IS_CLOCK`。
+* **`hw_req_src_clk` 复用不变性**：`soc_stitch._rtl_sig()` 严禁纳入 `hw_req_src_clk`（纯约束属性，不影响多实例 RTL 复用）。
+* **DFT 6-Mode（含 MBIST）交接**：同步维护 `gen_sdc.py`（`generate_dft_mode_sdc` 产出 5 个带 `@crg_inst` 锚点的静态 `dft_modes/*.sdc`）、`gen_constraints.py`（`generate_dft_handoff_yaml`）与 `gen_docs.py`（`DFT 6-Mode Pin Truth Table`）。
 * **综合/PnR/CDC/DFT 脚本**：修改 `gen_constraints.py`，注意所有路径必须通过 `$_hp`（`[_crg_hp <crg_id>]`）拼接，保持单块与多块模式一致。
 
 ---
@@ -156,25 +158,19 @@ StitchedSoc（多 CRG 拓扑序、CrossLink、Partial Stitch 外部边界引脚�
    确认 **0 Error / 0 Warning**（包括 `UNUSEDSIGNAL` 与 `SYNCASYNCNET`）。
 3. **EDA 实机闭环检查点**（每次大版本发版前必跑）：
    * **综合**：核对 `gen_gf_n/gen_ch[i]` 与 `gen_sync_50duty/gen_ch[i]` 综合后的实际网表路径名是否与 SDC 一致。
-   * 分别验证三方言（`synopsys`/`cadence`/`vivado`）静态 `*_core.sdc`、`*_standalone.sdc`、preamble 剥离替换与 `dft_modes/*.sdc`（含单块 `*_standalone.sdc`）。
+   * 分别验证三方言（`synopsys`/`cadence`/`vivado`）静态 `*_core.sdc`、`*_standalone.sdc`、ETM 锚点裁剪、preamble 剥离替换与 `dft_modes/*.sdc`（含单块 `*_standalone.sdc`），均由 `tools/verify_artifacts.py`（含 `_verify_static_anchors()` 与 Manifest v1.2 三路守恒校验）自动化把关。
    * **CDC / RDC**：核对 `crg_clk_mux_n` 多 bit 同步重汇聚（`other_en_sync`、`sel_1hot_sync_ch0`）及 `crg_rst_cause` 双 POR 同步器的预期 waiver 清单。
 
+### 6.1 CDC 时序回归
 
-## CDC 时序回归
-
-修改同步器后，核对 `_cdc_paths()` 和 `_cell_delays()` 与 RTL 的连接。运行 `tests/test_gen_sdc.py`，检查两种层次分隔符。同一捕获端混合同步和异步时钟时，保留正常建立时间检查，在锁定模式复核异步路径。
+修改同步器后，核对 `_cdc_paths()`、`_first_stage_cells_bit()` 与 `_cell_delays()` 与 RTL 的连接。运行 `tests/test_gen_sdc.py` 与 `tests/test_etm_anchors_hw_req.py`，检查两种层次分隔符与向量位序。同一捕获端混合同步和异步时钟时，保留正常建立时间检查，在锁定模式复核异步路径。
 
 复位同步器默认按结构识别。若目标环境要求显式映射，可在加载检查脚本前设置 `CRG_RST_SYNC_MAP`，按当前版本的角色定义绑定 `rst_in_n`、`rst_out_n` 和 `clk`。在报告中核对识别结果和同步级数，确认后再应用豁免。
 
-## 原语移植与时序边界
+### 6.2 原语移植与时序边界
 
 - GF_MUX 的第 0 路作为仲裁参考时钟必须持续运行。正常切换由通道 0 串行授权，切钟期间当前源、目标源与通道 0 均需保持有效；通用原语不提供失钟强制截断回退，计划关源前软件/PMU 必须先切离并确认 `switch_busy == 0` 且 `active_sel == (1 << sel)`。
 - 内部 OCC 在扫描时钟低电平接收移位请求。捕获期间保持掩码不变，等最后一个快速脉冲下降且完成标志稳定后再恢复移位。扫描时钟可停低或连续运行。
 - `SYNC_ICG` 的高电平宽度为输入高脉宽。`SYNC_50DUTY` 在低相位关断，状态降到零后，父时钟下降沿采样的输出应为低。仿真覆盖 /1 至 /6 的停钟相位。根频率超过 2 GHz 且通道数至少为 4 时应单独检查半周期路径。
 - FPGA 默认采用直连缓冲和逻辑选择。高速时钟树应将 `crg_clk_and2`、`crg_clk_or2` 及逻辑门控映射为目标器件的专用时钟资源，检查级联和时钟区域限制。仅在确认资源充足后启用 `CRG_FPGA_BUF_USE_BUFG`、`CRG_FPGA_ICG_USE_BUFGCE` 或 `CRG_FPGA_MUX_USE_BUFGMUX`。
-
-### 硬件仿真与可编程时钟资源
-
-奇数分频依赖上升沿到下降沿的半周期路径，门控使能需满足低电平窗口。若仿真平台改用高频参考时钟与时钟使能，逐沿对比奇数分频、旁路切换及停钟恢复。`CRG_FPGA_MUX_USE_BUFGMUX` 选用关闭两路互锁的 `BUFGCTRL`。仅建议用于能保证安全切换的单级选择，避免在观测树中级联。
-
-MBIST 复位经 `por_rst_dft_n` 传入 `crg_pll_gate`，恢复事务前应确认同步锁定和门控使能均已恢复。内部 OCC 的高速同步器参与时钟平衡，仅按实例忽略扫描域的复位同步器。
+- **硬件仿真与可编程资源**：奇数分频依赖上升沿到下降沿的半周期路径，门控使能需满足低电平窗口；若仿真平台改用高频参考时钟与时钟使能，逐沿对比奇数分频、旁路切换及停钟恢复。`CRG_FPGA_MUX_USE_BUFGMUX` 选用关闭两路互锁的 `BUFGCTRL`，仅建议用于能保证安全切换的单级选择，避免在观测树中级联。MBIST 复位经 `por_rst_dft_n` 传入 `crg_pll_gate`，恢复事务前应确认同步锁定和门控使能均已恢复；内部 OCC 高速同步器参与时钟平衡，仅按实例忽略扫描域复位同步器。
