@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="1200" height="328" viewBox="0 0 1200 328"
+     role="img" aria-labelledby="arch-title arch-desc">
+  <title id="arch-title">Hardware Safety Order and Static ETM Anchor Architecture</title>
+  <desc id="arch-desc">Left panel shows strict channel lowering order with OCC placed last and paired settled status registers; right panel shows zero-regex ETM pruning anchors and Manifest v1.2 clock conservation.</desc>
+
+  <!-- Crisp Light Silicon Paper Canvas -->
+  <rect width="1200" height="328" rx="18" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+
+  <!-- LEFT PANEL: Hardware Guarantees (x=36..592, w=556) -->
+  <g transform="translate(36 32)">
+    <rect x="0" y="0" width="556" height="264" rx="14" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+    <text x="24" y="36"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="18" font-weight="700" letter-spacing="0.8" fill="#0F172A">
+      SILICON HARDWARE GUARANTEES
+    </text>
+    <line x1="24" y1="50" x2="532" y2="50" stroke="#E2E8F0" stroke-width="1.2"/>
+
+    <!-- Strict Stage Chain (508px total across x=24..532) -->
+    <g transform="translate(24 68)">
+      <rect x="0" y="0" width="108" height="48" rx="9" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.6"/>
+      <text x="54" y="31" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="18" font-weight="700" fill="#1E40AF">GF-MUX</text>
+
+      <line x1="108" y1="24" x2="128" y2="24" stroke="#475569" stroke-width="2.2"/>
+
+      <rect x="128" y="0" width="108" height="48" rx="9" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.6"/>
+      <text x="182" y="31" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="18" font-weight="700" fill="#1E40AF">DIV / ÷</text>
+
+      <line x1="236" y1="24" x2="256" y2="24" stroke="#475569" stroke-width="2.2"/>
+
+      <rect x="256" y="0" width="112" height="48" rx="9" fill="#ECFDF5" stroke="#0D9488" stroke-width="1.6"/>
+      <text x="312" y="31" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="18" font-weight="700" fill="#065F46">ICG/CBC</text>
+
+      <line x1="368" y1="24" x2="388" y2="24" stroke="#475569" stroke-width="2.2"/>
+
+      <rect x="388" y="0" width="120" height="48" rx="9" fill="#FFF1F2" stroke="#BE123C" stroke-width="1.6"/>
+      <text x="448" y="31" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="18" font-weight="700" fill="#9F1239">OCC Last</text>
+    </g>
+
+    <!-- 3 Key Bullet Guarantees (crisp 18px sans, >=40px right padding) -->
+    <g transform="translate(24 142)">
+      <circle cx="8" cy="8" r="5" fill="#2563EB"/>
+      <text x="22" y="14"
+            font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+            font-size="18" font-weight="600" fill="#1E293B">OCC after DIV — preserves 2-pulse At-Speed bursts</text>
+
+      <circle cx="8" cy="48" r="5" fill="#0D9488"/>
+      <text x="22" y="54"
+            font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+            font-size="18" font-weight="600" fill="#1E293B">Settled CLK_EN &amp; RST status — 0 leak edges on stop</text>
+
+      <circle cx="8" cy="88" r="5" fill="#BE123C"/>
+      <text x="22" y="94"
+            font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+            font-size="18" font-weight="600" fill="#1E293B">Lock-free _SET/_CLR strobes &amp; cold-POR isolation</text>
+    </g>
+  </g>
+
+  <!-- RIGHT PANEL: Static ETM Pruning Anchors & Manifest v1.2 (x=608..1164, w=556) -->
+  <g transform="translate(608 32)">
+    <rect x="0" y="0" width="556" height="264" rx="14" fill="#0F172A" stroke="#334155" stroke-width="1.5"/>
+    <text x="24" y="36"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="18" font-weight="700" letter-spacing="0.8" fill="#38BDF8">
+      STATIC SDC ANCHORS &amp; MANIFEST V1.2
+    </text>
+    <line x1="24" y1="50" x2="532" y2="50" stroke="#1E293B" stroke-width="1.2"/>
+
+    <!-- Anchor Code Specimen -->
+    <g transform="translate(24 68)"
+       font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+       font-size="18">
+      <text x="0" y="16" fill="#5EEAD4"># @crg_shared_root_begin pll_sys</text>
+      <text x="16" y="42" fill="#E2E8F0">create_clock -name pll_sys ...</text>
+      <text x="0" y="68" fill="#5EEAD4"># @crg_shared_root_end</text>
+
+      <text x="0" y="100" fill="#38BDF8"># @crg_inst_begin npu u_npu/u_crg</text>
+      <text x="16" y="126" fill="#94A3B8">... per-CRG clocks, cases, L2 CDC ...</text>
+      <text x="0" y="152" fill="#38BDF8"># @crg_inst_end npu</text>
+    </g>
+
+    <!-- Footer Metadata -->
+    <line x1="24" y1="232" x2="532" y2="232" stroke="#1E293B" stroke-width="1.2"/>
+    <text x="24" y="253"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="15.5" fill="#94A3B8">
+      Manifest v1.2 · period_ns · duty_cycle · ETM-ready
+    </text>
+  </g>
+</svg>

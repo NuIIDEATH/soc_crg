@@ -1,0 +1,161 @@
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="1200" height="396" viewBox="0 0 1200 396"
+     role="img" aria-labelledby="pipe-title pipe-desc">
+  <title id="pipe-title">soc_crg Single Source of Truth Compilation Pipeline</title>
+  <desc id="pipe-desc">3-sheet Excel or YAML 1.2 specifications flow through the DAG graph, DVFS, and DRC engine to produce synchronized SystemVerilog RTL, PeakRDL CSRs, static 3-dialect SDCs, backend and DFT scripts, CDC/RDC configs, and interactive diagrams.</desc>
+
+  <defs>
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563EB"/>
+    </marker>
+    <marker id="arr-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+    </marker>
+  </defs>
+
+  <!-- Crisp Light Silicon Paper Canvas (44px outer margins all around) -->
+  <rect width="1200" height="396" rx="18" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="44" y="46"
+        font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+        font-size="18" font-weight="700" letter-spacing="1.0" fill="#2563EB">
+    SINGLE SOURCE OF TRUTH → FULL TAPEOUT HANDOFF
+  </text>
+  <line x1="44" y1="62" x2="1156" y2="62" stroke="#E2E8F0" stroke-width="1.5"/>
+
+  <!-- STAGE 1: SSOT Input (x=44..308, w=264, h=260) -->
+  <g transform="translate(44 90)">
+    <rect x="0" y="0" width="264" height="260" rx="14" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.8"/>
+    <rect x="0" y="0" width="264" height="44" rx="14" fill="#0F172A"/>
+    <rect x="0" y="28" width="264" height="16" fill="#0F172A"/>
+    <text x="20" y="29"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="19" font-weight="700" fill="#F8FAFC">1. SSOT INPUT</text>
+
+    <rect x="18" y="60" width="228" height="42" rx="9" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1.4"/>
+    <text x="132" y="88" text-anchor="middle"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="20" font-weight="700" fill="#1E3A8A">3-Sheet XLSX</text>
+
+    <rect x="18" y="112" width="228" height="42" rx="9" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1.4"/>
+    <text x="132" y="140" text-anchor="middle"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="20" font-weight="700" fill="#065F46">YAML 1.2 SSOT</text>
+
+    <text x="20" y="186"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="18" font-weight="600" fill="#334155">• 1_Overview &amp; SUB_CRGS</text>
+    <text x="20" y="214"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="18" font-weight="600" fill="#334155">• 2_Clock_Tree &amp; Modes</text>
+    <text x="20" y="242"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="18" font-weight="600" fill="#334155">• 3_Reset_Tree &amp; CBC</text>
+  </g>
+
+  <!-- Arrow 1 -> 2 (x=310..344) -->
+  <line x1="310" y1="220" x2="342" y2="220" stroke="#2563EB" stroke-width="3" marker-end="url(#arr-blue)"/>
+
+  <!-- STAGE 2: Analysis & Stitch Engine (x=348..594, w=246, h=260, equal 72px slots) -->
+  <g transform="translate(348 90)">
+    <rect x="0" y="0" width="246" height="260" rx="14" fill="#FFFFFF" stroke="#2563EB" stroke-width="2"/>
+    <rect x="0" y="0" width="246" height="44" rx="14" fill="#1E3A8A"/>
+    <rect x="0" y="28" width="246" height="16" fill="#1E3A8A"/>
+    <text x="20" y="29"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="19" font-weight="700" fill="#F8FAFC">2. SOLVER &amp; DRC</text>
+
+    <!-- Slot 1 (44..116) -->
+    <text x="20" y="75"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="20" font-weight="700" fill="#0F172A">Multi-CRG DAG</text>
+    <text x="20" y="100"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="18" fill="#475569">Bidirectional &amp; LCA</text>
+    <line x1="20" y1="116" x2="226" y2="116" stroke="#E2E8F0" stroke-width="1.2"/>
+
+    <!-- Slot 2 (116..188) -->
+    <text x="20" y="147"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="20" font-weight="700" fill="#0F172A">Cross-CRG DVFS</text>
+    <text x="20" y="172"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="18" fill="#475569">Auto div/mux re-solve</text>
+    <line x1="20" y1="188" x2="226" y2="188" stroke="#E2E8F0" stroke-width="1.2"/>
+
+    <!-- Slot 3 (188..260) -->
+    <text x="20" y="219"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="20" font-weight="700" fill="#0F172A">Tapeout DRC Gate</text>
+    <text x="20" y="244"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="18" fill="#475569">Deadlock · OCC · ASIL</text>
+  </g>
+
+  <!-- Arrow 2 -> 3 (x=596..630) -->
+  <line x1="596" y1="220" x2="628" y2="220" stroke="#475569" stroke-width="3" marker-end="url(#arr-slate)"/>
+
+  <!-- STAGE 3: 6 Synchronized Deliverables (x=634..1156, 2 cols x 254 + 14 gap) -->
+  <g transform="translate(634 90)">
+    <!-- Row 1, Col 1: RTL & SVA -->
+    <rect x="0" y="0" width="254" height="78" rx="11" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.6"/>
+    <rect x="10" y="14" width="5" height="50" rx="2.5" fill="#2563EB"/>
+    <text x="26" y="34"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="20" font-weight="700" fill="#0F172A">RTL &amp; Auto SVA</text>
+    <text x="26" y="61"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="18" fill="#475569">SV-2012 · 10-Cat SVA</text>
+
+    <!-- Row 1, Col 2: CSRs -->
+    <rect x="268" y="0" width="254" height="78" rx="11" fill="#FFFFFF" stroke="#7C3AED" stroke-width="1.6"/>
+    <rect x="278" y="14" width="5" height="50" rx="2.5" fill="#7C3AED"/>
+    <text x="294" y="34"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="20" font-weight="700" fill="#0F172A">CSRs via PeakRDL</text>
+    <text x="294" y="61"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="18" fill="#475569">RDL · APB/AXI · RAL</text>
+
+    <!-- Row 2, Col 1: Static SDC -->
+    <rect x="0" y="91" width="254" height="78" rx="11" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.6"/>
+    <rect x="10" y="105" width="5" height="50" rx="2.5" fill="#0D9488"/>
+    <text x="26" y="125"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="20" font-weight="700" fill="#0F172A">Static 3-Dialect SDC</text>
+    <text x="26" y="152"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="18" fill="#475569">PT · Tempus · Vivado</text>
+
+    <!-- Row 2, Col 2: Backend & DFT -->
+    <rect x="268" y="91" width="254" height="78" rx="11" fill="#FFFFFF" stroke="#BE123C" stroke-width="1.6"/>
+    <rect x="278" y="105" width="5" height="50" rx="2.5" fill="#BE123C"/>
+    <text x="294" y="125"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="20" font-weight="700" fill="#0F172A">PnR, CTS &amp; DFT</text>
+    <text x="294" y="152"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="18" fill="#475569">5 DFT Modes · OCC</text>
+
+    <!-- Row 3, Col 1: CDC / RDC / UPF -->
+    <rect x="0" y="182" width="254" height="78" rx="11" fill="#FFFFFF" stroke="#D97706" stroke-width="1.6"/>
+    <rect x="10" y="196" width="5" height="50" rx="2.5" fill="#D97706"/>
+    <text x="26" y="216"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="20" font-weight="700" fill="#0F172A">CDC / RDC &amp; UPF</text>
+    <text x="26" y="243"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="18" fill="#475569">SpyGlass · JasperGold</text>
+
+    <!-- Row 3, Col 2: Schematics & IR -->
+    <rect x="268" y="182" width="254" height="78" rx="11" fill="#FFFFFF" stroke="#334155" stroke-width="1.6"/>
+    <rect x="278" y="196" width="5" height="50" rx="2.5" fill="#334155"/>
+    <text x="294" y="216"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="20" font-weight="700" fill="#0F172A">Interactive Visuals</text>
+    <text x="294" y="243"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="18" fill="#475569">HTML · Draw.io · IR</text>
+  </g>
+</svg>
