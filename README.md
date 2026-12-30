@@ -1,5 +1,9 @@
 <p align="center">
-  <img src="./assets/readme/hero.svg" width="100%" alt="soc_crg — One 3-sheet Excel or YAML specification compiled into hierarchical SystemVerilog CRG RTL, SystemRDL PeakRDL CSRs, static 3-dialect SDCs, and interactive clock/reset schematics">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/hero-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/hero-light.svg">
+    <img src="./assets/readme/hero-light.svg" width="100%" alt="soc_crg — One 3-sheet Excel or YAML specification compiled into hierarchical SystemVerilog CRG RTL, SystemRDL PeakRDL CSRs, static 3-dialect SDCs, and interactive clock/reset schematics">
+  </picture>
 </p>
 
 <p align="center">
@@ -27,11 +31,19 @@
 ## Architecture & Pipeline
 
 <p align="center">
-  <img src="./assets/readme/pipeline.svg" width="100%" alt="soc_crg compilation pipeline from 3-sheet Excel or YAML SSOT through multi-CRG DAG stitching, DVFS solver, and DRC gate to RTL, CSRs, static 3-dialect SDCs, PnR/DFT, CDC/RDC, and interactive diagrams">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/pipeline-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/pipeline-light.svg">
+    <img src="./assets/readme/pipeline-light.svg" width="100%" alt="soc_crg compilation pipeline from 3-sheet Excel or YAML SSOT through multi-CRG DAG stitching, DVFS solver, and DRC gate to RTL, CSRs, static 3-dialect SDCs, PnR/DFT, CDC/RDC, and interactive diagrams">
+  </picture>
 </p>
 
 <p align="center">
-  <img src="./assets/readme/channel-architecture.svg" width="100%" alt="Strict clock channel stage order (GF-MUX to DIV to ICG/CBC to OCC last), settled status guarantees, and static ETM pruning anchors in Manifest v1.2">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/channel-architecture-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/channel-architecture-light.svg">
+    <img src="./assets/readme/channel-architecture-light.svg" width="100%" alt="Strict clock channel stage order (GF-MUX to DIV to ICG/CBC to OCC last), settled status guarantees, and static ETM pruning anchors in Manifest v1.2">
+  </picture>
 </p>
 
 ## Visual Showcase

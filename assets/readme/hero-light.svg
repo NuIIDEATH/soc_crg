@@ -1,0 +1,168 @@
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="1200" height="390" viewBox="0 0 1200 390"
+     role="img" aria-labelledby="hero-l-title hero-l-desc">
+  <title id="hero-l-title">soc_crg — SoC Clock and Reset Generator Automation Toolchain</title>
+  <desc id="hero-l-desc">One 3-sheet Excel or YAML specification compiled into hierarchical SystemVerilog CRG RTL, SystemRDL PeakRDL CSRs, static Synopsys/Cadence/Vivado SDCs, and interactive clock/reset schematics.</desc>
+
+  <defs>
+    <linearGradient id="bg-light" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#F1F5F9"/>
+    </linearGradient>
+    <linearGradient id="clk-accent-l" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#0D9488"/>
+    </linearGradient>
+    <pattern id="timing-grid-l" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#E2E8F0" stroke-width="0.9" opacity="0.7"/>
+    </pattern>
+  </defs>
+
+  <!-- Main Crisp Silicon Paper Canvas -->
+  <rect width="1200" height="390" rx="20" fill="url(#bg-light)"/>
+  <rect width="1200" height="390" rx="20" fill="url(#timing-grid-l)"/>
+  <rect x="1" y="1" width="1198" height="388" rx="19" fill="none" stroke="#CBD5E1" stroke-width="1.5"/>
+
+  <!-- Subtle top registration rail -->
+  <rect x="48" y="28" width="1104" height="2" rx="1" fill="#E2E8F0"/>
+  <rect x="48" y="28" width="144" height="2" rx="1" fill="url(#clk-accent-l)"/>
+
+  <!-- LEFT COLUMN: Identity & Plain-Language Value -->
+  <g id="title-block" transform="translate(48 54)">
+    <text x="0" y="18"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="17" font-weight="700" letter-spacing="1.2" fill="#2563EB">
+      SOC CLOCK &amp; RESET AUTOMATION · V2.2.2
+    </text>
+
+    <text x="0" y="92"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
+          font-size="64" font-weight="800" letter-spacing="-1.2" fill="#0F172A">
+      soc_crg
+    </text>
+
+    <text x="0" y="140"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
+          font-size="22" font-weight="500" fill="#1E293B">
+      One 3-sheet Excel or YAML spec into
+    </text>
+    <text x="0" y="172"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
+          font-size="22" font-weight="500" fill="#475569">
+      tapeout-ready RTL, CSRs, SDC &amp; schematics.
+    </text>
+
+    <!-- Compact Factual Spec Chips -->
+    <g transform="translate(0 208)">
+      <rect x="0" y="0" width="232" height="40" rx="9" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.4"/>
+      <circle cx="20" cy="20" r="5" fill="#2563EB"/>
+      <text x="34" y="26"
+            font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+            font-size="18" font-weight="600" fill="#0F172A">23 crg_lib Primitives</text>
+
+      <rect x="246" y="0" width="274" height="40" rx="9" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.4"/>
+      <circle cx="266" cy="20" r="5" fill="#0D9488"/>
+      <text x="280" y="26"
+            font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+            font-size="18" font-weight="600" fill="#0F172A">3 Static SDC Dialects</text>
+
+      <rect x="0" y="52" width="260" height="40" rx="9" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.4"/>
+      <circle cx="20" cy="72" r="5" fill="#7C3AED"/>
+      <text x="34" y="78"
+            font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+            font-size="18" font-weight="600" fill="#0F172A">SystemRDL + PeakRDL</text>
+
+      <rect x="274" y="52" width="246" height="40" rx="9" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.4"/>
+      <circle cx="294" cy="72" r="5" fill="#BE123C"/>
+      <text x="308" y="78"
+            font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+            font-size="18" font-weight="600" fill="#0F172A">ETM Anchors · v1.2</text>
+    </g>
+  </g>
+
+  <!-- RIGHT COLUMN: Native CRG Silicon Schematic & CBC Timing Waveform -->
+  <g id="project-proof" transform="translate(612 52)">
+    <rect x="0" y="0" width="540" height="308" rx="14" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+
+    <text x="22" y="30"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="17" font-weight="700" letter-spacing="0.8" fill="#475569">
+      ATOMIC CHANNEL STAGE ORDER &amp; CBC HANDSHAKE
+    </text>
+    <line x1="20" y1="44" x2="520" y2="44" stroke="#E2E8F0" stroke-width="1.2"/>
+
+    <!-- Atomic Clock Pipeline Schematic -->
+    <g transform="translate(20 60)">
+      <line x1="84" y1="28" x2="106" y2="28" stroke="#2563EB" stroke-width="2.5"/>
+      <line x1="204" y1="28" x2="226" y2="28" stroke="#2563EB" stroke-width="2.5"/>
+      <line x1="316" y1="28" x2="338" y2="28" stroke="#0D9488" stroke-width="2.5"/>
+      <line x1="410" y1="28" x2="432" y2="28" stroke="#BE123C" stroke-width="2.5"/>
+
+      <rect x="0" y="4" width="84" height="48" rx="9" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.8"/>
+      <text x="42" y="34" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="20" font-weight="700" fill="#1E3A8A">PLL</text>
+
+      <rect x="106" y="4" width="98" height="48" rx="9" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.8"/>
+      <text x="155" y="34" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="20" font-weight="700" fill="#1E3A8A">GF-MUX</text>
+
+      <rect x="226" y="4" width="90" height="48" rx="9" fill="#EFF6FF" stroke="#3B82F6" stroke-width="1.8"/>
+      <text x="271" y="34" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="20" font-weight="700" fill="#1E40AF">SYNC÷</text>
+
+      <rect x="338" y="4" width="72" height="48" rx="9" fill="#ECFDF5" stroke="#0D9488" stroke-width="1.8"/>
+      <text x="374" y="34" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="20" font-weight="700" fill="#065F46">ICG</text>
+
+      <rect x="432" y="4" width="68" height="48" rx="9" fill="#FFF1F2" stroke="#BE123C" stroke-width="1.8"/>
+      <text x="466" y="34" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="20" font-weight="700" fill="#9F1239">OCC</text>
+    </g>
+
+    <!-- Waveform Section: Glitch-Free CBC Gate-Before-Reset -->
+    <g transform="translate(22 138)">
+      <line x1="0" y1="0" x2="496" y2="0" stroke="#E2E8F0" stroke-width="1.2"/>
+
+      <!-- Phase Shading: PRE / HOLD / POST -->
+      <rect x="196" y="10" width="52" height="142" rx="4" fill="#0D9488" opacity="0.10"/>
+      <rect x="248" y="10" width="112" height="142" rx="4" fill="#BE123C" opacity="0.09"/>
+      <rect x="360" y="10" width="52" height="142" rx="4" fill="#2563EB" opacity="0.09"/>
+
+      <text x="222" y="28" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="16" font-weight="700" fill="#0F766E">PRE</text>
+      <text x="304" y="28" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="16" font-weight="700" fill="#BE123C">RST HOLD</text>
+      <text x="386" y="28" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="16" font-weight="700" fill="#1D4ED8">POST</text>
+
+      <!-- Row 1: clk_out -->
+      <text x="0" y="64"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="18" font-weight="700" fill="#1D4ED8">clk_out</text>
+      <path d="M 108 68 L 108 46 L 122 46 L 122 68 L 136 68 L 136 46 L 150 46 L 150 68 L 164 68 L 164 46 L 178 46 L 178 68 L 192 68 L 412 68 L 412 46 L 426 46 L 426 68 L 440 68 L 440 46 L 454 46 L 454 68 L 468 68 L 468 46 L 482 46 L 482 68 L 494 68"
+            fill="none" stroke="#2563EB" stroke-width="2.4" stroke-linejoin="miter"/>
+
+      <!-- Row 2: rst_n -->
+      <text x="0" y="102"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="18" font-weight="700" fill="#BE123C">rst_n</text>
+      <path d="M 108 86 L 248 86 L 248 106 L 360 106 L 360 86 L 494 86"
+            fill="none" stroke="#BE123C" stroke-width="2.4" stroke-linejoin="miter"/>
+
+      <!-- Row 3: en_stat -->
+      <text x="0" y="138"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="18" font-weight="700" fill="#0F766E">en_stat</text>
+      <path d="M 108 122 L 210 122 L 210 140 L 426 140 L 426 122 L 494 122"
+            fill="none" stroke="#0D9488" stroke-width="2.4" stroke-linejoin="miter"/>
+    </g>
+  </g>
+</svg>
