@@ -6,7 +6,9 @@
 //                   * Rising edge strictly on master posedge (edge 1) for BOTH
 //                     even and odd ratios -> matches PrimeTime/Tempus
 //                     `create_generated_clock -divide_by N` with 0° phase error!
-//               - DIV_RATIO <= 1 instantiates a pure `crg_clk_buf` (no silent /2).
+//               - DIV_RATIO == 1 instantiates a pure `crg_clk_buf` (no silent /2).
+//               - DIV_RATIO < 1 triggers an elaboration-time `$error` (catches
+//                 illegal <= 0 and signed 32-bit int overflow such as 2^31).
 //               - DFT Stuck-At Scan (`scan_mode=1, atspeed_mode=0`) bypasses to
 //                 `clk_in`; At-Speed (`atspeed_mode=1`) keeps dividing when
 //                 `BYPASS_IN_ATSPEED=0`.
@@ -31,7 +33,10 @@ module crg_clk_div_fixed #(
 );
 
     generate
-        if (DIV_RATIO <= 1) begin : gen_div1_buf
+        if (DIV_RATIO < 1) begin : gen_div_illegal
+            // Elaboration-time diagnostic: catches <= 0 and signed 32-bit int overflow (e.g. 2^31).
+            $error("crg_clk_div_fixed: illegal DIV_RATIO (must be in [1, 2147483647]; check signed 32-bit int overflow)");
+        end else if (DIV_RATIO == 1) begin : gen_div1_buf
             /* verilator lint_off UNUSEDSIGNAL */
             logic unused_div1;
             assign unused_div1 = &{1'b0, rst_n, scan_mode, atspeed_mode, scan_en, dft_rst_bypass, dft_rst_n};

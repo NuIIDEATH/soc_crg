@@ -1607,6 +1607,18 @@ def analyze_crg(spec: CrgSpec) -> AnalyzedCrg:
     warnings: list[str] = []
     mod = spec.config.module_name
 
+    max_div_limit = (1 << 31) - 1
+    for m in spec.modes:
+        if m.voltage_mv < 0:
+            errors.append(f"{mod}: Mode '{m.name}' voltage_mv ({m.voltage_mv}) must be non-negative (>= 0)")
+    for n in spec.clk_nodes:
+        if n.cell_type in {"DIV", "SYNC_DIV", "CLKEN"}:
+            if n.div_min < 1 or n.div_default < 1 or n.div_max > max_div_limit or n.div_default > max_div_limit:
+                errors.append(
+                    f"{mod}: divider '{n.name}' ratio bounds [{n.div_min}, {n.div_max}] (default {n.div_default}) "
+                    f"must lie within [1, {max_div_limit}]"
+                )
+
     # 1. Duplicate checks
     clk_sources_map: dict[str, ClkSource] = {}
     for s in spec.clk_sources:

@@ -290,6 +290,7 @@ class OperatingMode:
     sub_modes: dict[str, str] = field(default_factory=dict)  # mount_id -> child mode name
     description: str = ""
     excel_row: int = 0
+    auto_registered: bool = False
 
 
 @dataclass
@@ -557,6 +558,9 @@ def _check_ident(name: str, ctx: str, errors: list[str]) -> None:
         errors.append(f"{ctx}: identifier '{name}' is a reserved SystemVerilog/SystemRDL keyword")
 
 
+_MAX_DIV_RATIO = (1 << 31) - 1
+
+
 def _parse_div_ratio(
     div_type: str, ratio_str: str, ctx: str, errors: list[str]
 ) -> tuple[bool, int, int, int, bool]:
@@ -582,8 +586,8 @@ def _parse_div_ratio(
             dmin = 1
         if dmax < 2 or dmax < dmin:
             errors.append(f"{ctx}: dynamic divider max ({dmax}) must be >= max(2, min={dmin})")
-        if dmax >= (1 << 31):
-            errors.append(f"{ctx}: dynamic divider max ({dmax}) exceeds 31-bit CSR limit ({(1 << 31) - 1})")
+        if dmax > _MAX_DIV_RATIO:
+            errors.append(f"{ctx}: dynamic divider max ({dmax}) exceeds 31-bit signed int/CSR limit ({_MAX_DIV_RATIO})")
         if not (dmin <= ddef <= dmax):
             errors.append(f"{ctx}: divider default ({ddef}) must be within [{dmin}, {dmax}]")
         return (True, dmin, max(2, dmax), ddef, True)
@@ -594,6 +598,11 @@ def _parse_div_ratio(
         if dval < 1:
             errors.append(f"{ctx}: divider ratio ({dval}) must be >= 1")
             return (False, 1, 1, 1, False)
+        if dval > _MAX_DIV_RATIO:
+            errors.append(
+                f"{ctx}: fixed divider ratio ({dval}) exceeds 31-bit signed int limit ({_MAX_DIV_RATIO})"
+            )
+            return (False, 1, 1, 1, False)
         if dval < 2 and div_type not in {"CLKEN", "CLKEN_ALIGN", "SYNC_ICG", "SYNC_50DUTY"}:
             return (False, 1, 1, 1, False)
         return (True, dval, dval, dval, False)
@@ -602,12 +611,30 @@ def _parse_div_ratio(
     return (False, 1, 1, 1, False)
 
 
+def _parse_mode_voltage_mv(raw: Any, ctx: str, errors: list[str]) -> int:
+    """Shared non-negative voltage_mv parser for Excel [MODES] and YAML modes[]."""
+    s = _str_val(raw)
+    if not s:
+        return 800
+    vmv = _parse_int(s, 800, f"{ctx}.voltage_mv", errors)
+    if vmv < 0:
+        errors.append(f"{ctx}.voltage_mv: voltage_mv ({vmv}) must be non-negative (>= 0)")
+    return vmv
+
+
 def _ensure_mode_registered(spec: CrgSpec, mname: str) -> None:
     mu = mname.strip().upper()
     if not mu:
         return
     if not any(m.name == mu for m in spec.modes):
-        spec.modes.append(OperatingMode(name=mu, voltage_mv=0, description="Auto-registered from 2_Clock_Tree"))
+        spec.modes.append(
+            OperatingMode(
+                name=mu,
+                voltage_mv=0,
+                description="Auto-registered from 2_Clock_Tree",
+                auto_registered=True,
+            )
+        )
 
 
 def _parse_sectioned_overview(
@@ -1438,7 +1465,7 @@ def _load_crg_spec_xlsx(path_obj: Path) -> CrgSpec:
             errors.append(f"{ctx}: duplicate mode '{mname}'")
             continue
         seen_modes.add(mname)
-        vmv = _parse_int(r.get("voltage_mv", "800") or "800", 800, f"{ctx}.voltage_mv", errors)
+        vmv = _parse_mode_voltage_mv(r.get("voltage_mv", ""), ctx, errors)
         sub_m = _parse_sub_modes(r.get("sub_modes", ""), ctx, errors)
         spec.modes.append(OperatingMode(name=mname, voltage_mv=vmv, sub_modes=sub_m, description=r.get("description", ""), excel_row=row_num))
 
@@ -1719,7 +1746,7 @@ def load_crg_spec_yaml(yaml_path: str | Path) -> CrgSpec:
             errors.append(f"{ctx}: duplicate mode '{mname}'")
             continue
         seen_yaml_modes.add(mname)
-        vmv = _parse_int(_str_val(entry.get("voltage_mv", 800)), 800, f"{ctx}.voltage_mv", errors)
+        vmv = _parse_mode_voltage_mv(entry.get("voltage_mv"), ctx, errors)
         sub_m = _parse_sub_modes(entry.get("sub_modes"), ctx, errors)
         spec.modes.append(OperatingMode(name=mname, voltage_mv=vmv, sub_modes=sub_m, description=_str_val(entry.get("description")), excel_row=idx))
 

@@ -841,10 +841,12 @@ def stitch_soc_crgs(crgs: list[AnalyzedCrg], *, entry_crg_id: str = "") -> Stitc
                         inh_parent_cid = parent_c.spec.config.crg_id
                         inh_parent_m = parent_rm.mode.name if parent_rm is not None else pmode
                         inh_mv = parent_rm.mode.voltage_mv if parent_rm is not None else rm_entry.mode.voltage_mv
+                        inh_auto = parent_rm.mode.auto_registered if parent_rm is not None else rm_entry.mode.auto_registered
                         syn_mode = OperatingMode(
                             name=pmode,
                             voltage_mv=inh_mv,
                             description=f"Inherited from {inh_parent_cid}.{inh_parent_m}",
+                            auto_registered=inh_auto,
                         )
                         mapping[cid] = solve_single_mode(
                             child_c.spec,

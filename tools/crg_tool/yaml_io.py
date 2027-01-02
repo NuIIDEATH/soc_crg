@@ -52,7 +52,9 @@ def _fmt_scalar(val: Any) -> str:
             return ".nan"
         if math.isinf(val):
             return ".inf" if val > 0 else "-.inf"
-        return f"{val:g}"
+        if val == 0.0:
+            return "0.0"
+        return repr(val)
     s = str(val)
     if _needs_quotes(s):
         esc = (
